@@ -442,17 +442,21 @@ jobs:
         with: { name: "bin-${{ runner.arch }}" }
       - run: tar -xf bin.tar                              # restores exec bits
       - run: sudo ./bin/cargo-tokio-tune env setup        # netns, veth, netem module, cpusets
-      - run: ./bin/cargo-tokio-tune explore --shard ${{ matrix.shard }} --out trials.jsonl
-      - run: ./bin/cargo-tokio-tune summary --shard trials.jsonl >> "$GITHUB_STEP_SUMMARY"
+      # Unique per shard × arch: fit downloads with merge-multiple, where
+      # colliding filenames are last-writer-wins.
+      - run: echo "TRIALS=trials-${{ matrix.shard }}-${{ runner.arch }}.jsonl" >> "$GITHUB_ENV"
+      - run: ./bin/cargo-tokio-tune explore --shard ${{ matrix.shard }} --out "$TRIALS"
+      - run: ./bin/cargo-tokio-tune summary --shard "$TRIALS" >> "$GITHUB_STEP_SUMMARY"
         if: always()
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: "explore-${{ matrix.shard }}-${{ runner.arch }}", path: trials.jsonl }
+        with: { name: "explore-${{ matrix.shard }}-${{ runner.arch }}", path: "${{ env.TRIALS }}" }
 
   # Every job below that runs the harness starts with the same
   # download-artifact bin-${{ runner.arch }} + `tar -xf bin.tar` steps.
-  fit:      # download pattern explore-*, merge-multiple → candidates.json
-  confirm:  # same shape as explore; runs paired A/B for the matching class
+  fit:      # download pattern explore-*, merge-multiple → trials-*.jsonl (one per shard × arch)
+            # → cross-checks files against the plan; missing shards are reported, never silently dropped
+  confirm:  # same shape as explore (confirm-<shard>-<arch>.jsonl); paired A/B for the matching class
   emit:     # download confirm-* → profile.toml, sysctl/, report.md
             # → summary >> $GITHUB_STEP_SUMMARY → gh pr create (tune) / fail on regression (verify)
 ```
@@ -620,14 +624,23 @@ clients = [
       "Action": ["lightsail:GetBundles", "lightsail:GetBlueprints", "lightsail:GetRegions",
                  "lightsail:GetInstances", "lightsail:GetInstance", "lightsail:GetInstanceMetricData"] },
     { "Sid": "CreateOnlyTagged", "Effect": "Allow", "Resource": "*",
-      "Action": ["lightsail:CreateInstances", "lightsail:TagResource"],
-      "Condition": { "StringEquals": { "aws:RequestTag/tokio-tune": "true" } } },
+      "Action": ["lightsail:CreateInstances"],
+      "Condition": { "StringEquals": { "aws:RequestTag/tokio-tune": "true" },
+                     "ForAllValues:StringEquals": { "aws:TagKeys": ["tokio-tune", "run_id", "topology", "expires_at"] } } },
+    { "Sid": "TagOnlyOwned", "Effect": "Allow", "Resource": "*",
+      "Action": ["lightsail:TagResource"],
+      "Condition": { "StringEquals": { "aws:RequestTag/tokio-tune": "true",
+                                       "aws:ResourceTag/tokio-tune": "true" },
+                     "ForAllValues:StringEquals": { "aws:TagKeys": ["tokio-tune", "run_id", "topology", "expires_at"] } } },
     { "Sid": "MutateOnlyTagged", "Effect": "Allow", "Resource": "*",
       "Action": ["lightsail:DeleteInstance", "lightsail:PutInstancePublicPorts"],
       "Condition": { "StringEquals": { "aws:ResourceTag/tokio-tune": "true" } } }
   ]
 }
 ```
+
+- **The ownership tag can't be self-assigned.** Tags are only ever supplied in the `CreateInstances` request, never in a separate `TagResource` call afterwards. Lightsail authorizes tag-on-create through `lightsail:TagResource` as well, so `TagOnlyOwned` requires the **target resource to already carry** `tokio-tune=true` (`aws:ResourceTag`) in addition to the request tag. A newly created instance satisfies this from its creation-time tags. A pre-existing instance without the tag doesn't, so it can't be adopted and then deleted through `MutateOnlyTagged`. `UntagResource` isn't granted, and `aws:TagKeys` limits tags to the harness's four keys. Verify during rollout that Lightsail populates `aws:ResourceTag` for tag-on-create, as other services do. If it doesn't, `TagOnlyOwned` would deny creation. In that case, the tier **requires** a dedicated account (below), where a `RequestTag`-only grant is safe because there are no unrelated instances to adopt.
+- **Prefer a dedicated AWS account** (or Organizations member account) for the Lightsail tier. Tags are then defense in depth rather than the only boundary between the harness and unrelated resources.
 
 - **Tags on every node**: `tokio-tune=true`, `run_id`, `topology`, `expires_at`.
 - **SSH without stored secrets.** The job generates an ephemeral client keypair **and** an ephemeral host keypair, and injects both via `user-data`. The runner then connects with `StrictHostKeyChecking=yes` against the known host key. No Lightsail key pairs are used and nothing is persisted.
