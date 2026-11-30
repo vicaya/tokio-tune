@@ -38,12 +38,32 @@ async fn entry_env_only(profile: tokio_tune::Profile) -> Option<u32> {
     resolved.runtime["main"].event_interval
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct DemoServer(Option<u32>);
+
+impl DemoServer {
+    #[tokio_tune::main(runtime = "main", embed = "tests/fixtures/macro_profile.toml")]
+    async fn start(profile: tokio_tune::Profile) -> Self {
+        let resolved = profile.resolve_for_current_host().unwrap();
+        Self(resolved.runtime["main"].event_interval)
+    }
+}
+
+#[tokio_tune::main(runtime = "control", embed = "tests/fixtures/macro_profile.toml")]
+async fn entry_cfg_stripped_param(
+    #[cfg(target_os = "windows")] _profile: tokio_tune::Profile,
+) -> &'static str {
+    "cfg-ok"
+}
+
 #[test]
 fn main_macro_executes_embedded_profile_variants() {
     if std::env::var_os("TOKIO_TUNE_PROFILE").is_none() {
         assert_eq!(entry_with_profile().expect("embedded run"), Some(61));
         assert_eq!(entry_zero_args(), "control-ok");
         assert_eq!(entry_default_runtime_and_early_return(), Some(61));
+        assert_eq!(DemoServer::start(), DemoServer(Some(61)));
+        assert_eq!(entry_cfg_stripped_param(), "cfg-ok");
     }
 }
 

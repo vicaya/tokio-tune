@@ -129,20 +129,36 @@ pub(crate) fn expand_main(
     let attrs = &func.attrs;
     let vis = &func.vis;
     let ident = &func.sig.ident;
-    let inputs = &func.sig.inputs;
     let output = &func.sig.output;
     let block = &func.block;
 
-    let call_arg = match inputs.len() {
-        0 => quote!(),
-        1 => quote!(__tokio_tune_profile),
-        _ => unreachable!("validated inputs.len() <= 1"),
+    let closure_ret = match output {
+        syn::ReturnType::Default => quote!(-> ()),
+        syn::ReturnType::Type(_, _) => quote!(#output),
+    };
+
+    let body_closure = match func.sig.inputs.first() {
+        None => quote! {
+            async move || #closure_ret #block
+        },
+        Some(FnArg::Typed(pat_type)) => {
+            let param_attrs = &pat_type.attrs;
+            let pat = &pat_type.pat;
+            let ty = &pat_type.ty;
+            quote! {
+                async move || #closure_ret {
+                    #(#param_attrs)*
+                    let #pat: #ty = __tokio_tune_profile;
+                    #block
+                }
+            }
+        }
+        Some(FnArg::Receiver(_)) => unreachable!("validated no `self` receiver"),
     };
 
     Ok(quote! {
         #(#attrs)*
         #vis fn #ident() #output {
-            async fn __tokio_tune_entry(#inputs) #output #block
             let (__tokio_tune_profile, _) = #crate_path::Profile::discover(#embed_expr)
                 .unwrap_or_else(|err| {
                     ::core::panic!("tokio-tune failed to load profile: {err}")
@@ -155,7 +171,8 @@ pub(crate) fn expand_main(
                         #runtime_lit
                     )
                 });
-            __tokio_tune_rt.block_on(__tokio_tune_entry(#call_arg))
+            let __tokio_tune_body = #body_closure;
+            __tokio_tune_rt.block_on(__tokio_tune_body())
         }
     })
 }
@@ -251,9 +268,10 @@ mod tests {
         assert!(text.contains("Profile :: discover"));
         assert!(text.contains("Option :: None"));
         assert!(text.contains("build_runtime (\"main\")"));
-        assert!(text.contains("__tokio_tune_entry ()"));
+        assert!(text.contains("async move || -> ()"));
+        assert!(text.contains("__tokio_tune_body ()"));
 
-        // Explicit runtime, relative embed, crate path override, 1 parameter, Result return.
+        // Explicit runtime, relative embed, crate path override, cfg-gated parameter, Self return.
         let dir = temp_dir("rel");
         let prof_rel = "tuning/api/profile.toml";
         let prof_abs = dir.join(prof_rel);
@@ -268,9 +286,9 @@ mod tests {
             ),
             quote!(
                 /// Doc comment preserved.
-                pub async fn main(profile: my_tune::Profile) -> Result<(), String> {
+                pub async fn main(#[cfg(unix)] profile: my_tune::Profile) -> Result<Self, String> {
                     let _ = profile;
-                    Ok(())
+                    Ok(Self)
                 }
             ),
             Some(&dir),
@@ -281,7 +299,10 @@ mod tests {
         assert!(text.contains("CARGO_MANIFEST_DIR"));
         assert!(text.contains("tuning/api/profile.toml"));
         assert!(text.contains("build_runtime (\"api\")"));
-        assert!(text.contains("__tokio_tune_entry (__tokio_tune_profile)"));
+        assert!(
+            text.contains("# [cfg (unix)] let profile : my_tune :: Profile = __tokio_tune_profile")
+        );
+        assert!(text.contains("async move || -> Result < Self , String >"));
 
         // String-form crate path + absolute embed path.
         let abs_str = prof_abs.to_str().unwrap();
