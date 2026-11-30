@@ -7,7 +7,9 @@
 # review feedback starts a review round (the agent addresses it, the fix is
 # pushed and the agent's reply posted), and once no feedback arrives for
 # AI_MAINTENANCE_QUIET_MINUTES the watch ends and the nightly schedule
-# carries on.
+# carries on. The nightly schedule is opt-in: it does nothing until the
+# repository variable AI_MAINTENANCE_SCHEDULE is "true" (manual dispatch
+# always works).
 #
 # Isolation: the agent job holds the API keys and a read-only token, but
 # the agent itself runs in a container per attempt that receives only that
@@ -109,11 +111,15 @@ jobs:
           trusted-bots: ${{ vars.AI_MAINTENANCE_TRUSTED_BOTS }}
 
   # The agent: API keys, read-only token, result as an artifact.
+  # Scheduled runs are opt-in (AI_MAINTENANCE_SCHEDULE=true), so a
+  # repository that only wants the Rust build doesn't fail every night on
+  # unset secrets; manual dispatch works regardless, for setup.
   maintain:
     name: agent run
     needs: watch
     if: >-
       always() && !cancelled() &&
+      (github.event_name != 'schedule' || vars.AI_MAINTENANCE_SCHEDULE == 'true') &&
       (inputs.mode != 'review' || needs.watch.outputs.status == 'feedback')
     runs-on: ubuntu-24.04
     timeout-minutes: 180

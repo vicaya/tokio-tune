@@ -19,7 +19,9 @@
 # a newer one. A branch that has moved past SHA only by documentation
 # changes (scripts/ci/docs-only.sh) still counts as at SHA: CI skips the
 # coverage job for those, so these are the newest figures it will get. A
-# branch that no longer exists on the remote counts as superseded.
+# branch that no longer exists on the remote counts as superseded; a
+# remote that can't be queried (network or authentication failure) is an
+# error, so a transient failure never silently keeps stale badges.
 #
 # Every publication is generated on top of the current tip of the badges
 # branch and pushed with a plain fast-forward. If the push is rejected
@@ -43,9 +45,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 # Exits 0 (nothing to do) unless the source branch on the remote still
 # points at the commit these figures were measured at, or has moved past
-# it only by documentation changes.
+# it only by documentation changes. Exits 1 if the remote can't be queried:
+# only a successful, empty answer means the branch is gone.
 source_is_current() {
-    current=$(git ls-remote "$remote" "refs/heads/$branch" | awk 'NR == 1 { print $1 }')
+    if ! refs=$(git ls-remote "$remote" "refs/heads/$branch"); then
+        echo "publish-badges: could not query $remote for $branch; not publishing" >&2
+        exit 1
+    fi
+    current=$(printf '%s\n' "$refs" | awk 'NR == 1 { print $1 }')
     if [ "$current" = "$source_sha" ]; then
         return 0
     fi

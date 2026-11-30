@@ -212,6 +212,10 @@ with spending limits.
    requests** (needed when `AI_MAINTENANCE_TOKEN` is unset).
 5. Run it once by hand: Actions → *AI maintenance* → *Run workflow*. Turn on
    *dry-run* to run the agent without publishing anything.
+6. Turn on the nightly schedule by setting the repository variable
+   `AI_MAINTENANCE_SCHEDULE` to `true` (Settings → Secrets and variables →
+   Actions → Variables). Until then, scheduled runs skip the agent, so a
+   repository that hasn't set this up doesn't fail every night.
 
 ### Key pool
 
@@ -346,6 +350,7 @@ All optional (Settings → Secrets and variables → Actions → Variables):
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `AI_MAINTENANCE_SCHEDULE` | | `true` enables the nightly scheduled run. Unset (the default), scheduled runs do nothing, so the workflow is inert until set up; manual dispatch and review rounds work either way. |
 | `AI_MAINTENANCE_ROUTING` | `ordered` | Routing strategy. |
 | `AI_MAINTENANCE_FALLBACK_ON` | `exhausted` | `exhausted` falls back only on exhaustion errors. `any` also falls back after other failures, including timeouts. |
 | `AI_MAINTENANCE_PRIVATE_INSTRUCTIONS` | `false` | `true` publishes none of the agent's own text: the PR description and replies are a fixed text, the agent's output stays off the job log and no transcripts are uploaded ([Isolation](#isolation)). |
