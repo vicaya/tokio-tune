@@ -493,7 +493,7 @@ fn explain_reports_host_bdp_matched_when_expressions_and_warnings() {
     assert!(text.contains("[runtime.main]"));
     assert!(text.contains("- [0]"));
     assert!(text.contains("worker_threads = 8 (from `cgroup * 2`)"));
-    assert!(text.contains("global_queue_interval = auto (Tokio adaptive default)"));
+    assert!(text.contains("global_queue_interval = auto (Tokio multi-thread adaptive default)"));
     assert!(text.contains("event_interval = 31"));
     assert!(text.contains("[runtime.control]"));
     assert!(text.contains("flavor = current_thread"));
@@ -506,7 +506,7 @@ fn explain_reports_host_bdp_matched_when_expressions_and_warnings() {
     assert!(text.contains("[http1.rest]"));
     assert!(text.contains("Warnings:"));
 
-    // Also cover unclamped BDP and no-kernel-release Display formatting.
+    // Also cover unclamped BDP, current_thread auto global_queue_interval, and no-kernel-release.
     let unclamped_profile = Profile::from_toml_str(
         r#"
         schema_version = 2
@@ -515,6 +515,9 @@ fn explain_reports_host_bdp_matched_when_expressions_and_warnings() {
         target_bandwidth = "1Gbit"
         [runtime.main]
         worker_threads = 4
+        [runtime.single]
+        flavor = "current_thread"
+        global_queue_interval = "auto"
         "#,
     )
     .unwrap();
@@ -533,6 +536,7 @@ fn explain_reports_host_bdp_matched_when_expressions_and_warnings() {
     let unclamped_text = unclamped_explain.to_string();
     assert!(unclamped_text.contains("kernel: 6.1.0"));
     assert!(unclamped_text.contains("worker_threads = 4"));
+    assert!(unclamped_text.contains("global_queue_interval = auto (Tokio current-thread default)"));
     assert!(!unclamped_text.contains("Warnings:"));
 
     // Also confirm current-host Profile::explain works and ProfileExplain serializes cleanly.

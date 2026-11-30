@@ -291,11 +291,20 @@ impl fmt::Display for ProfileExplain {
                 writeln!(f, "  event_interval = {v}")?;
             }
             if let Some(v) = rt.global_queue_interval {
-                match v {
-                    AutoOr::Auto => {
-                        writeln!(f, "  global_queue_interval = auto (Tokio adaptive default)")?;
+                match (rt.flavor, v) {
+                    (RuntimeFlavor::MultiThread, AutoOr::Auto) => {
+                        writeln!(
+                            f,
+                            "  global_queue_interval = auto (Tokio multi-thread adaptive default)"
+                        )?;
                     }
-                    AutoOr::Value(n) => writeln!(f, "  global_queue_interval = {n}")?,
+                    (RuntimeFlavor::CurrentThread, AutoOr::Auto) => {
+                        writeln!(
+                            f,
+                            "  global_queue_interval = auto (Tokio current-thread default)"
+                        )?;
+                    }
+                    (_, AutoOr::Value(n)) => writeln!(f, "  global_queue_interval = {n}")?,
                 }
             }
             if let Some(v) = rt.max_io_events_per_tick {

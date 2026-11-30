@@ -122,9 +122,9 @@ pub struct SocketVerification {
 /// Evaluate whether `getsockopt` indicates kernel clamping of a requested
 /// buffer size.
 ///
-/// On Linux, `setsockopt(SO_RCVBUF / SO_SNDBUF, N)` clamps `N` against
-/// `net.core.{r,w}mem_max` and stores `2 * clamped_N` in the socket for
-/// `sk_buff` bookkeeping; `getsockopt` returns that doubled figure. Passing
+/// On Linux (including Android), `setsockopt(SO_RCVBUF / SO_SNDBUF, N)` clamps
+/// `N` against `net.core.{r,w}mem_max` and stores `2 * clamped_N` in the socket
+/// for `sk_buff` bookkeeping; `getsockopt` returns that doubled figure. Passing
 /// `linux_doubling = true` computes `effective = reported / 2` so clamping is
 /// caught even when `rmem_max < requested < 2 * rmem_max`.
 #[must_use]
@@ -152,7 +152,7 @@ pub fn evaluate_buffer_clamping(
 }
 
 const fn platform_uses_linux_buffer_doubling() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", target_os = "android"))
 }
 
 fn domain_for_addr(addr: SocketAddr) -> Domain {
