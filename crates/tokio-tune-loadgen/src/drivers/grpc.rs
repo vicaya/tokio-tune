@@ -199,8 +199,14 @@ impl GrpcDriver {
 
         // RFC 9113 header-list size for outgoing unary gRPC request headers:
         // `:method: POST` (43), `:scheme: http` (43), `:authority: <auth>` (42 + auth),
-        // `:path: <path>` (37 + path), `content-type: application/grpc` (60), `te: trailers` (42).
+        // `:path: <path>` (37 + path), `content-type: application/grpc` (60),
+        // `te: trailers` (42), plus Tonic's channel `UserAgent` middleware header
+        // `user-agent: tonic/<ver>` (10 + up to 16 bytes + 32 = 58, conservatively
+        // covering `tonic/0.14.9` through multi-digit versions so normal RPCs never
+        // underreport request metadata).
+        const TONIC_USER_AGENT_HEADER_BYTES: u64 = 10 + 16 + 32;
         let req_header_bytes = 267u64
+            .saturating_add(TONIC_USER_AGENT_HEADER_BYTES)
             .saturating_add(authority_len as u64)
             .saturating_add(method_uri.path().len() as u64);
 
@@ -248,16 +254,28 @@ impl GrpcDriver {
     }
 }
 
+/// RFC 9113 header-list size of Hyper's auto-inserted `content-length: <len>`
+/// header for an exact-size `Full<Bytes>` request body (`14 + digits(len) + 32`).
+fn content_length_header_bytes(body_len: usize) -> u64 {
+    let digits = if body_len == 0 {
+        1
+    } else {
+        (body_len.ilog10() as u64) + 1
+    };
+    46u64.saturating_add(digits)
+}
+
 impl Workload for GrpcDriver {
     fn name(&self) -> &str {
         &self.name
     }
 
     fn max_request_bytes(&self) -> Option<u64> {
+        let max_framed = self.payload.max_bytes.saturating_add(5);
         let tx_max = self
             .req_header_bytes
-            .saturating_add(5)
-            .saturating_add(self.payload.max_bytes as u64);
+            .saturating_add(content_length_header_bytes(max_framed))
+            .saturating_add(max_framed as u64);
         // `Endpoint::http2_max_header_list_size` configures RFC 9113
         // `SETTINGS_MAX_HEADER_LIST_SIZE`, and `h2` hard-aborts (`GOAWAY`) any
         // initial or trailing header block exceeding `4x` that ceiling.
@@ -284,6 +302,7 @@ impl Workload for GrpcDriver {
             let framed_bytes = framed.freeze();
             let tx_bytes = self
                 .req_header_bytes
+                .saturating_add(content_length_header_bytes(framed_bytes.len()))
                 .saturating_add(framed_bytes.len() as u64);
 
             let req = match Request::builder()

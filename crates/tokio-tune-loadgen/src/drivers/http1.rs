@@ -1,16 +1,21 @@
 //! Hyper HTTP/1.1 persistent keep-alive workload driver.
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request};
+use http::{HeaderMap, HeaderValue, Method, Request};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1::{Builder as Http1ClientBuilder, SendRequest};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_tune::Profile;
 use tokio_tune_hyper::TcpConnector;
@@ -108,7 +113,114 @@ impl Http1DriverConfig {
     }
 }
 
-type Http1ConnSlot = Arc<Mutex<Option<SendRequest<Full<Bytes>>>>>;
+/// Minimum RFC 9112 serialized size of an HTTP/1.1 response status-line + header
+/// block (`HTTP/1.1 XXX\r\n` + `\r\n` = 16 bytes, plus `k:v\r\n` = `k + v + 3`
+/// per header field). Guaranteed `<=` actual raw bytes received on the wire.
+fn http1_head_bytes(headers: &HeaderMap) -> u64 {
+    16u64.saturating_add(
+        headers
+            .iter()
+            .map(|(k, v)| (k.as_str().len() + v.as_bytes().len() + 3) as u64)
+            .sum::<u64>(),
+    )
+}
+
+struct Http1IoState {
+    abort_on_1xx: AtomicBool,
+    head_done: AtomicBool,
+    req_raw_rx: AtomicU64,
+}
+
+impl Http1IoState {
+    fn new() -> Self {
+        Self {
+            abort_on_1xx: AtomicBool::new(false),
+            head_done: AtomicBool::new(false),
+            req_raw_rx: AtomicU64::new(0),
+        }
+    }
+
+    fn reset_for_request(&self) {
+        self.abort_on_1xx.store(false, Ordering::Release);
+        self.head_done.store(false, Ordering::Release);
+        self.req_raw_rx.store(0, Ordering::Release);
+    }
+}
+
+/// Safe `TcpStream` wrapper that aborts immediately if Hyper observes an
+/// unexpected `1xx` informational response head, caps per-read chunk size while
+/// parsing response headers to `max_head_bytes`, and tracks raw bytes read per
+/// request so `1xx` floods cannot bypass `--max-bytes`.
+struct BoundedHttp1Io {
+    inner: TcpStream,
+    max_head_bytes: usize,
+    state: Arc<Http1IoState>,
+}
+
+impl AsyncRead for BoundedHttp1Io {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.state.abort_on_1xx.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP/1.1 connection aborted after unexpected 1xx informational response",
+            )));
+        }
+        let poll = if !self.state.head_done.load(Ordering::Acquire)
+            && buf.remaining() > self.max_head_bytes
+        {
+            let slice = buf.initialize_unfilled_to(self.max_head_bytes);
+            let mut sub = ReadBuf::new(slice);
+            let res = Pin::new(&mut self.inner).poll_read(cx, &mut sub);
+            let n = sub.filled().len();
+            buf.advance(n);
+            res.map_ok(|()| n)
+        } else {
+            let before = buf.filled().len();
+            let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+            let n = buf.filled().len().saturating_sub(before);
+            res.map_ok(|()| n)
+        };
+        match poll {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    self.state.req_raw_rx.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncWrite for BoundedHttp1Io {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct Http1Conn {
+    sender: SendRequest<Full<Bytes>>,
+    io_state: Arc<Http1IoState>,
+}
+
+type Http1ConnSlot = Arc<Mutex<Option<Http1Conn>>>;
 
 /// Open-loop HTTP/1.1 workload driver using `hyper` / `tokio-tune-hyper`.
 pub struct Http1Driver {
@@ -243,8 +355,14 @@ impl Http1Driver {
 
         let mut pool = Vec::with_capacity(config.connections);
         for _ in 0..config.connections {
-            let sender = open_http1_connection(&connector, &builder, config.target).await?;
-            pool.push(Arc::new(Mutex::new(Some(sender))));
+            let conn = open_http1_connection(
+                &connector,
+                &builder,
+                config.target,
+                max_response_header_bytes,
+            )
+            .await?;
+            pool.push(Arc::new(Mutex::new(Some(conn))));
         }
 
         Ok(Self {
@@ -284,6 +402,15 @@ impl Http1Driver {
             .saturating_add(self.host_header.as_bytes().len() as u64)
             .saturating_add(64)
     }
+
+    fn rx_head_max(&self) -> u64 {
+        // Hyper caps each response head buffer at `max_response_header_bytes`,
+        // and `BoundedHttp1Io` caps each pre-head socket read at
+        // `max_response_header_bytes` while aborting immediately on the first
+        // `1xx` head. Therefore all `1xx` + final heads combined are strictly
+        // bounded by `2 * max_response_header_bytes`.
+        (self.max_response_header_bytes as u64).saturating_mul(2)
+    }
 }
 
 impl Workload for Http1Driver {
@@ -297,12 +424,8 @@ impl Workload for Http1Driver {
             HttpMethod::Get => 0,
         };
         let tx_max = self.request_overhead_bytes().saturating_add(req_body_max);
-        // Hyper enforces `max_buf_size = max_response_header_bytes` on the raw
-        // response status-line + header block and `max_headers = 100`, so
-        // `resp_header_bytes` (`16 + sum(k + v + 4)`) is strictly bounded by
-        // `max_response_header_bytes + MAX_RESPONSE_HEADERS` (<= +128).
-        let rx_max = (self.max_response_header_bytes as u64)
-            .saturating_add(128)
+        let rx_max = self
+            .rx_head_max()
             .saturating_add(self.max_response_bytes as u64);
         Some(tx_max.saturating_add(rx_max))
     }
@@ -320,7 +443,7 @@ impl Workload for Http1Driver {
                 .saturating_add(32)
                 .saturating_add(body_bytes.len() as u64);
 
-            let req = match Request::builder()
+            let mut req = match Request::builder()
                 .method(http_method)
                 .uri(&path)
                 .header(http::header::HOST, self.host_header.clone())
@@ -332,41 +455,87 @@ impl Workload for Http1Driver {
 
             let slot = &self.pool[(seq as usize) % self.pool.len()];
             let mut guard = slot.lock().await;
-            let needs_connect = guard.as_ref().is_none_or(SendRequest::is_closed);
+            let needs_connect = guard.as_ref().is_none_or(|c| c.sender.is_closed());
             if needs_connect {
-                match open_http1_connection(&self.connector, &self.builder, self.target).await {
-                    Ok(s) => *guard = Some(s),
+                match open_http1_connection(
+                    &self.connector,
+                    &self.builder,
+                    self.target,
+                    self.max_response_header_bytes,
+                )
+                .await
+                {
+                    Ok(c) => *guard = Some(c),
                     Err(e) => return RequestOutcome::err(0, 0, e.to_string()),
                 }
             }
 
-            let sender = guard.as_mut().expect("connection slot initialized");
-            if let Err(e) = sender.ready().await {
+            let conn = guard.as_mut().expect("connection slot initialized");
+            if let Err(e) = conn.sender.ready().await {
                 *guard = None;
                 return RequestOutcome::err(0, 0, format!("HTTP/1.1 connection not ready: {e}"));
             }
-            let resp = match sender.send_request(req).await {
-                Ok(r) => r,
+
+            let io_state = Arc::clone(&conn.io_state);
+            io_state.reset_for_request();
+            let info_rx_bytes = Arc::new(AtomicU64::new(0));
+            let info_count = Arc::new(AtomicU64::new(0));
+            let info_rx_cb = Arc::clone(&info_rx_bytes);
+            let info_cnt_cb = Arc::clone(&info_count);
+            let io_state_cb = Arc::clone(&io_state);
+            hyper::ext::on_informational(&mut req, move |res| {
+                let bytes = http1_head_bytes(res.headers());
+                info_rx_cb.fetch_add(bytes, Ordering::Relaxed);
+                info_cnt_cb.fetch_add(1, Ordering::Relaxed);
+                io_state_cb.abort_on_1xx.store(true, Ordering::Release);
+            });
+
+            let rx_head_max = self.rx_head_max();
+            let resp = match conn.sender.send_request(req).await {
+                Ok(r) => {
+                    io_state.head_done.store(true, Ordering::Release);
+                    r
+                }
                 Err(e) => {
                     *guard = None;
-                    // Conservatively charge up to the enforced header buffer limit because
-                    // Hyper may abort on `max_buf_size` after reading oversized headers.
+                    let info_bytes = info_rx_bytes.load(Ordering::Relaxed);
+                    let raw_rx = io_state.req_raw_rx.load(Ordering::Relaxed);
+                    // Conservatively charge observed 1xx/raw bytes (and at least
+                    // `max_response_header_bytes`) up to `rx_head_max` so oversized
+                    // headers or aborted 1xx floods cannot bypass `--max-bytes`.
+                    let charged_rx = info_bytes
+                        .max(raw_rx)
+                        .max(self.max_response_header_bytes as u64)
+                        .min(rx_head_max);
                     return RequestOutcome::err(
                         tx_bytes,
-                        self.max_response_header_bytes as u64,
+                        charged_rx,
                         format!("HTTP/1.1 send_request failed: {e}"),
                     );
                 }
             };
+
             let status = resp.status();
-            // Approximate serialized HTTP/1.1 status line + headers so header-only
-            // (e.g. `204 No Content`) responses are not recorded as zero application RX bytes.
-            let resp_header_bytes: u64 = 16u64.saturating_add(
-                resp.headers()
-                    .iter()
-                    .map(|(k, v)| (k.as_str().len() + v.as_bytes().len() + 4) as u64)
-                    .sum::<u64>(),
-            );
+            let resp_header_bytes = http1_head_bytes(resp.headers());
+            let seen_1xx = info_count.load(Ordering::Relaxed);
+            if seen_1xx > 0 {
+                // One or more `1xx` heads arrived in the same read buffer as the final
+                // response; close the connection, reject the response, and charge all
+                // observed informational + final header bytes (bounded by `rx_head_max`).
+                *guard = None;
+                let info_bytes = info_rx_bytes.load(Ordering::Relaxed);
+                let raw_rx = io_state.req_raw_rx.load(Ordering::Relaxed);
+                let charged_rx = info_bytes
+                    .saturating_add(resp_header_bytes)
+                    .max(raw_rx)
+                    .min(rx_head_max);
+                return RequestOutcome::err(
+                    tx_bytes,
+                    charged_rx,
+                    format!("HTTP/1.1 unexpected 1xx informational response(s) ({seen_1xx})"),
+                );
+            }
+
             // Enforce `max_response_bytes` directly while reading the body so an oversized
             // application payload aborts promptly. Transport-level TCP/IP/TLS bytes sit below
             // Hyper and require OS/interface-level accounting for hard cloud egress (§10.5).
@@ -404,12 +573,18 @@ async fn open_http1_connection(
     connector: &TcpConnector,
     builder: &Http1ClientBuilder,
     target: SocketAddr,
-) -> Result<SendRequest<Full<Bytes>>, Error> {
+    max_head_bytes: usize,
+) -> Result<Http1Conn, Error> {
     let stream = connector.connect(target).await.map_err(|e| Error::Driver {
         driver: "http1",
         reason: format!("TCP connect to {target}: {e}"),
     })?;
-    let io = TokioIo::new(stream);
+    let io_state = Arc::new(Http1IoState::new());
+    let io = TokioIo::new(BoundedHttp1Io {
+        inner: stream,
+        max_head_bytes,
+        state: Arc::clone(&io_state),
+    });
     let (sender, conn) =
         builder
             .handshake::<_, Full<Bytes>>(io)
@@ -421,5 +596,5 @@ async fn open_http1_connection(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    Ok(sender)
+    Ok(Http1Conn { sender, io_state })
 }

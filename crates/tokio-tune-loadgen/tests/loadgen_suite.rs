@@ -1716,3 +1716,246 @@ async fn grpc_metadata_bound_and_accounting_enforced() {
         Err(Error::InvalidConfig { ref field, .. }) if field == "grpc.max_response_header_bytes"
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ref_server_grpc_trailers_and_driver_request_header_accounting() {
+    use http_body_util::BodyExt;
+    use tower::{Service, ServiceExt};
+
+    // 1. Codex 4739309334: ref-server MUST send `grpc-status: 0` in response trailers
+    //    (not initial headers) on successful echo calls for grpc-go/ghz interoperability.
+    let server = RefServerHandle::start(RefServerConfig::ephemeral_loopback())
+        .await
+        .expect("start ref-server");
+    let grpc_addr = server.ready_info().grpc_addr;
+    let mut ch = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .expect("connect tonic");
+    let req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("/api.V1/Get")
+        .header(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/grpc"),
+        )
+        .header(http::header::TE, http::HeaderValue::from_static("trailers"))
+        .body(tonic::body::Body::new(http_body_util::Full::new(
+            bytes::Bytes::from_static(&[0, 0, 0, 0, 3, b'a', b'b', b'c']),
+        )))
+        .unwrap();
+    ch.ready().await.unwrap();
+    let resp = ch.call(req).await.expect("raw tonic call");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert!(
+        resp.headers().get("grpc-status").is_none(),
+        "successful gRPC echo with DATA must send grpc-status in trailers, not initial headers: {:?}",
+        resp.headers()
+    );
+    let collected = resp.into_body().collect().await.unwrap();
+    let trailers = collected
+        .trailers()
+        .expect("successful gRPC response must include trailing HEADERS");
+    assert_eq!(
+        trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        collected.to_bytes().as_ref(),
+        &[0, 0, 0, 0, 3, b'a', b'b', b'c']
+    );
+    server.shutdown().await;
+
+    // 2. Astra 4739313867: Compare GrpcDriver's reported request header-list bytes
+    //    against the actual RFC 9113 header-list size (including Tonic's `user-agent`)
+    //    observed by a loopback HTTP/2 server.
+    let observed_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let saw_tonic_ua = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let obs_clone = Arc::clone(&observed_bytes);
+    let ua_clone = Arc::clone(&saw_tonic_ua);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h2_srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let svc =
+                hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let obs = Arc::clone(&obs_clone);
+                    let ua = Arc::clone(&ua_clone);
+                    async move {
+                        // Compute exact RFC 9113 uncompressed header-list size of the request:
+                        // pseudo-headers (`:method`, `:scheme`, `:authority`, `:path`) + regular headers.
+                        let method_sz = ":method".len() + req.method().as_str().len() + 32;
+                        let scheme_sz =
+                            ":scheme".len() + req.uri().scheme_str().unwrap_or("http").len() + 32;
+                        let auth_sz = ":authority".len()
+                            + req.uri().authority().map(|a| a.as_str().len()).unwrap_or(0)
+                            + 32;
+                        let path_sz = ":path".len()
+                            + req
+                                .uri()
+                                .path_and_query()
+                                .map(|p| p.as_str().len())
+                                .unwrap_or(0)
+                            + 32;
+                        let regular_sz: usize = req
+                            .headers()
+                            .iter()
+                            .map(|(k, v)| k.as_str().len() + v.as_bytes().len() + 32)
+                            .sum();
+                        if req
+                            .headers()
+                            .get(http::header::USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.starts_with("tonic/"))
+                        {
+                            ua.store(true, Ordering::Release);
+                        }
+                        obs.store(
+                            method_sz + scheme_sz + auth_sz + path_sz + regular_sz,
+                            Ordering::Release,
+                        );
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        let body =
+                            http_body_util::Full::new(bytes::Bytes::from_static(&[0, 0, 0, 0, 0]))
+                                .map_err(|never| -> std::io::Error { match never {} })
+                                .with_trailers(std::future::ready(Some(Ok(trailers))));
+                        let mut resp = http::Response::new(body);
+                        resp.headers_mut().insert(
+                            http::header::CONTENT_TYPE,
+                            http::HeaderValue::from_static("application/grpc"),
+                        );
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+            let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await;
+        }
+    });
+
+    let mut g_cfg = GrpcDriverConfig::new(format!("http://{addr}"), "api.V1/Get");
+    g_cfg.payload = PayloadRange::fixed(32);
+    g_cfg.connections = 1;
+    let g_driver = GrpcDriver::connect(g_cfg).await.expect("connect h2 obs");
+    let out = g_driver.execute(1).await;
+    assert!(out.ok, "gRPC call failed: {out:?}");
+    assert!(
+        saw_tonic_ua.load(Ordering::Acquire),
+        "loopback server must observe Tonic's user-agent header"
+    );
+    let observed_hdr = observed_bytes.load(Ordering::Acquire) as u64;
+    let reported_hdr = out.bytes_tx.saturating_sub(5 + 32);
+    assert!(
+        reported_hdr >= observed_hdr,
+        "GrpcDriver reported request headers ({reported_hdr}) must not underreport observed server headers ({observed_hdr})"
+    );
+    assert!(
+        reported_hdr <= observed_hdr + 8,
+        "GrpcDriver reported request headers ({reported_hdr}) should closely track observed server headers ({observed_hdr})"
+    );
+    h2_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http1_1xx_informational_flood_is_aborted_and_charged() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Case A: Streamed flood of 20 x 2 KiB `103 Early Hints` blocks followed by 200 OK.
+    // BoundedHttp1Io must abort right after the first `1xx` block, charge conservatively,
+    // and stay strictly within `max_request_bytes()`.
+    let flood_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flood_addr = flood_listener.local_addr().unwrap();
+    let flood_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = flood_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let hint = format!(
+                "HTTP/1.1 103 Early Hints\r\nLink: {}\r\n\r\n",
+                "a".repeat(2048)
+            );
+            for _ in 0..20 {
+                if stream.write_all(hint.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = stream.flush().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let mut cfg = Http1DriverConfig::new(flood_addr);
+    cfg.connections = 1;
+    let driver = Http1Driver::connect(cfg).await.expect("connect 1xx flood");
+    let bound = driver.max_request_bytes().unwrap();
+    let out = driver.execute(1).await;
+    assert!(
+        !out.ok,
+        "1xx informational flood must be rejected rather than accepted: {out:?}"
+    );
+    assert!(
+        out.bytes_rx >= 2048,
+        "1xx informational flood must charge received informational head bytes (>= 2048), got {}",
+        out.bytes_rx
+    );
+    assert!(
+        out.bytes_tx + out.bytes_rx <= bound,
+        "aborted 1xx bytes ({} + {}) must not exceed bound ({bound})",
+        out.bytes_tx,
+        out.bytes_rx
+    );
+    let _ = flood_srv.await;
+
+    // Case B: 3 x 1 KiB `103 Early Hints` + `200 OK` coalesced in a single TCP write.
+    // All 3 informational blocks must be accounted, response rejected, and <= bound.
+    let burst_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let burst_addr = burst_listener.local_addr().unwrap();
+    let burst_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = burst_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let one_hint = format!(
+                "HTTP/1.1 103 Early Hints\r\nLink: {}\r\n\r\n",
+                "b".repeat(1024)
+            );
+            let mut payload = String::new();
+            for _ in 0..3 {
+                payload.push_str(&one_hint);
+            }
+            payload.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = stream.write_all(payload.as_bytes()).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    let mut burst_cfg = Http1DriverConfig::new(burst_addr);
+    burst_cfg.connections = 1;
+    let burst_driver = Http1Driver::connect(burst_cfg)
+        .await
+        .expect("connect 1xx burst");
+    let burst_bound = burst_driver.max_request_bytes().unwrap();
+    let burst_out = burst_driver.execute(1).await;
+    assert!(
+        !burst_out.ok,
+        "coalesced 1xx + 200 response must be rejected: {burst_out:?}"
+    );
+    assert!(
+        burst_out.bytes_rx >= 3 * 1024,
+        "coalesced 3 x 1 KiB 1xx heads must all be charged (>= 3072), got {}",
+        burst_out.bytes_rx
+    );
+    assert!(
+        burst_out.bytes_tx + burst_out.bytes_rx <= burst_bound,
+        "coalesced 1xx bytes ({} + {}) must not exceed bound ({burst_bound})",
+        burst_out.bytes_tx,
+        burst_out.bytes_rx
+    );
+    let _ = burst_srv.await;
+}

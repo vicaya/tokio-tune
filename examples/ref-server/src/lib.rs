@@ -629,13 +629,16 @@ async fn echo_grpc_request(req: Request<Body>) -> Result<Response<Body>, Infalli
     match body_res {
         Ok(collected) => {
             let bytes = collected.to_bytes();
-            let mut resp = Response::new(Body::new(Full::new(bytes)));
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", HeaderValue::from_static("0"));
+            let body = Full::new(bytes)
+                .map_err(|never| -> std::io::Error { match never {} })
+                .with_trailers(std::future::ready(Some(Ok(trailers))));
+            let mut resp = Response::new(Body::new(body));
             resp.headers_mut().insert(
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/grpc"),
             );
-            resp.headers_mut()
-                .insert("grpc-status", HeaderValue::from_static("0"));
             Ok(resp)
         }
         Err(_) => {
@@ -644,7 +647,7 @@ async fn echo_grpc_request(req: Request<Body>) -> Result<Response<Body>, Infalli
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/grpc"),
             );
-            // gRPC code 8 = RESOURCE_EXHAUSTED
+            // Trailers-only error response (gRPC code 8 = RESOURCE_EXHAUSTED).
             resp.headers_mut()
                 .insert("grpc-status", HeaderValue::from_static("8"));
             Ok(resp)
