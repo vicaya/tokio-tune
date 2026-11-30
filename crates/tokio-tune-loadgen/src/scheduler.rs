@@ -389,9 +389,9 @@ impl ByteBudget {
     fn finish(&mut self, estimate: u64, tx: u64, rx: u64, timed_out: bool) {
         self.reserved = self.reserved.saturating_sub(estimate);
         if timed_out {
-            // A timed-out or canceled request may still have sent up to `estimate`
-            // bytes on the wire before being dropped; charge conservatively so
-            // timeouts cannot bypass `--max-bytes` (§10.5).
+            // A timed-out or canceled request may still have transferred up to
+            // `estimate` application-layer bytes before being dropped; charge
+            // conservatively so timeouts cannot bypass `--max-bytes`.
             self.timed_out_estimated = self.timed_out_estimated.saturating_add(estimate);
         } else {
             self.actual_tx = self.actual_tx.saturating_add(tx);

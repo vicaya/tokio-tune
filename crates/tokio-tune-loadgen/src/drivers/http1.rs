@@ -31,6 +31,18 @@ pub enum HttpMethod {
     Post,
 }
 
+/// Default enforced upper bound on HTTP/1.1 response status-line + headers
+/// (8 KiB, matching Hyper's minimum `max_buf_size`).
+pub const DEFAULT_MAX_RESPONSE_HEADER_BYTES: usize = tokio_tune::MIN_HTTP1_MAX_BUF_SIZE as usize;
+
+/// Hyper's built-in default `max_buf_size` (`8192 + 4096 * 100 = 417_792` bytes),
+/// inherited when a [`Profile`] section omits `max_buf_size`.
+const HYPER_DEFAULT_MAX_BUF_SIZE: usize = 8192 + 4096 * 100;
+
+/// Enforced maximum number of HTTP/1.1 response header fields (matches Hyper's
+/// default of 100), bounding per-header formatting headroom in `max_request_bytes()`.
+const MAX_RESPONSE_HEADERS: usize = 100;
+
 /// Configuration for [`Http1Driver`].
 #[derive(Debug, Clone)]
 pub struct Http1DriverConfig {
@@ -52,8 +64,18 @@ pub struct Http1DriverConfig {
     /// When `None`, defaults to `payload.max_bytes` for `POST` and
     /// `max(payload.max_bytes, query ?bytes= hint, 1024)` for `GET`.
     /// Responses exceeding this limit are aborted immediately so `--max-bytes`
-    /// reservations strictly bound wire transfer.
+    /// reservations strictly bound reported application transfer.
     pub max_response_bytes: Option<usize>,
+    /// Explicit enforced upper bound on HTTP/1.1 response status-line + headers,
+    /// configured directly on Hyper via `Builder::max_buf_size` (validated in
+    /// `8192..=MAX_FRAME_PAYLOAD`).
+    ///
+    /// When `None`:
+    /// - Without a [`Profile`], defaults to [`DEFAULT_MAX_RESPONSE_HEADER_BYTES`]
+    ///   (8 KiB) and sets `Builder::max_buf_size(8192)`.
+    /// - With a [`Profile`], inherits `[http1.<section>].max_buf_size` (or Hyper's
+    ///   417,792-byte default if omitted) without clobbering profile buffer tuning.
+    pub max_response_header_bytes: Option<usize>,
     /// Number of persistent keep-alive HTTP/1.1 connections in the pool.
     pub connections: usize,
     /// `TCP_NODELAY` applied on client sockets when no `Profile` overrides it.
@@ -77,6 +99,7 @@ impl Http1DriverConfig {
             path_template: "/items/{rand}".to_owned(),
             payload: PayloadRange::fixed(1024),
             max_response_bytes: None,
+            max_response_header_bytes: None,
             connections: 16,
             tcp_nodelay: true,
             seed: 0x4854_5450_315F_4745,
@@ -96,6 +119,7 @@ pub struct Http1Driver {
     path_template: String,
     payload: PayloadRange,
     max_response_bytes: usize,
+    max_response_header_bytes: usize,
     seed: u64,
     connector: TcpConnector,
     builder: Http1ClientBuilder,
@@ -165,6 +189,16 @@ impl Http1Driver {
                 HttpMethod::Get => config.payload.max_bytes.max(query_hint).max(1024),
             },
         };
+        if let Some(limit) = config.max_response_header_bytes
+            && !(DEFAULT_MAX_RESPONSE_HEADER_BYTES..=MAX_FRAME_PAYLOAD).contains(&limit)
+        {
+            return Err(Error::InvalidConfig {
+                field: "http1.max_response_header_bytes".to_owned(),
+                reason: format!(
+                    "max_response_header_bytes {limit} must be in {DEFAULT_MAX_RESPONSE_HEADER_BYTES}..={MAX_FRAME_PAYLOAD}"
+                ),
+            });
+        }
 
         let host_str = config
             .host_header
@@ -174,17 +208,38 @@ impl Http1Driver {
             reason: format!("invalid Host header `{host_str}`: {e}"),
         })?;
 
-        let (builder, connector) = if let Some((ref profile, ref section)) = config.profile {
-            let resolved = profile.resolve_for_current_host()?;
-            let b = tokio_tune_hyper::http1_client_from_resolved(&resolved, section)?;
-            let c = TcpConnector::from_http1_resolved(&resolved, section)?;
-            (b, c)
-        } else {
-            (
-                Http1ClientBuilder::new(),
-                TcpConnector::new(Some(config.tcp_nodelay)),
-            )
-        };
+        let (mut builder, connector, max_response_header_bytes) =
+            if let Some((ref profile, ref section)) = config.profile {
+                let resolved = profile.resolve_for_current_host()?;
+                let mut b = tokio_tune_hyper::http1_client_from_resolved(&resolved, section)?;
+                let c = TcpConnector::from_http1_resolved(&resolved, section)?;
+                let header_limit = if let Some(limit) = config.max_response_header_bytes {
+                    b.max_buf_size(limit);
+                    limit
+                } else if let Some(sz) = resolved.http1.get(section).and_then(|h1| h1.max_buf_size)
+                {
+                    // `http1_client_from_resolved` already validated `sz` fits in `usize` and `>= 8192`.
+                    usize::try_from(sz.as_bytes()).map_err(|_| Error::InvalidConfig {
+                        field: "http1.max_response_header_bytes".to_owned(),
+                        reason: format!(
+                            "profile max_buf_size {} exceeds usize::MAX",
+                            sz.as_bytes()
+                        ),
+                    })?
+                } else {
+                    b.max_buf_size(HYPER_DEFAULT_MAX_BUF_SIZE);
+                    HYPER_DEFAULT_MAX_BUF_SIZE
+                };
+                (b, c, header_limit)
+            } else {
+                let header_limit = config
+                    .max_response_header_bytes
+                    .unwrap_or(DEFAULT_MAX_RESPONSE_HEADER_BYTES);
+                let mut b = Http1ClientBuilder::new();
+                b.max_buf_size(header_limit);
+                (b, TcpConnector::new(Some(config.tcp_nodelay)), header_limit)
+            };
+        builder.max_headers(MAX_RESPONSE_HEADERS);
 
         let mut pool = Vec::with_capacity(config.connections);
         for _ in 0..config.connections {
@@ -200,6 +255,7 @@ impl Http1Driver {
             path_template: config.path_template,
             payload: config.payload,
             max_response_bytes,
+            max_response_header_bytes,
             seed: config.seed,
             connector,
             builder,
@@ -241,7 +297,13 @@ impl Workload for Http1Driver {
             HttpMethod::Get => 0,
         };
         let tx_max = self.request_overhead_bytes().saturating_add(req_body_max);
-        let rx_max = (self.max_response_bytes as u64).saturating_add(512);
+        // Hyper enforces `max_buf_size = max_response_header_bytes` on the raw
+        // response status-line + header block and `max_headers = 100`, so
+        // `resp_header_bytes` (`16 + sum(k + v + 4)`) is strictly bounded by
+        // `max_response_header_bytes + MAX_RESPONSE_HEADERS` (<= +128).
+        let rx_max = (self.max_response_header_bytes as u64)
+            .saturating_add(128)
+            .saturating_add(self.max_response_bytes as u64);
         Some(tx_max.saturating_add(rx_max))
     }
 
@@ -287,9 +349,11 @@ impl Workload for Http1Driver {
                 Ok(r) => r,
                 Err(e) => {
                     *guard = None;
+                    // Conservatively charge up to the enforced header buffer limit because
+                    // Hyper may abort on `max_buf_size` after reading oversized headers.
                     return RequestOutcome::err(
                         tx_bytes,
-                        0,
+                        self.max_response_header_bytes as u64,
                         format!("HTTP/1.1 send_request failed: {e}"),
                     );
                 }

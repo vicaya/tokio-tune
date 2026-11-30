@@ -6,7 +6,7 @@ pub mod http1;
 pub mod quinn;
 
 pub use grpc::{GrpcDriver, GrpcDriverConfig};
-pub use http1::{Http1Driver, Http1DriverConfig, HttpMethod};
+pub use http1::{DEFAULT_MAX_RESPONSE_HEADER_BYTES, Http1Driver, Http1DriverConfig, HttpMethod};
 pub use quinn::{QuinnDriver, QuinnDriverConfig, REF_QUIC_ALPN};
 
 /// Hard upper bound on a single response payload (16 MiB) to prevent memory

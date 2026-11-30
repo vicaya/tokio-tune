@@ -39,8 +39,9 @@ pub struct QuinnDriverConfig {
     /// 4-byte length header; validated `<= MAX_FRAME_PAYLOAD`).
     ///
     /// Defaults to `payload.max_bytes`. Oversized responses are aborted via
-    /// QUIC `STOP_SENDING` before reading the payload so `--max-bytes`
-    /// reservations strictly bound wire transfer.
+    /// QUIC `STOP_SENDING` before reading the payload so application-layer
+    /// `--max-bytes` reservations strictly bound reported application transfer
+    /// (excluding QUIC/TLS/UDP packet overhead and retransmissions).
     pub max_response_bytes: Option<usize>,
     /// Number of persistent QUIC connections in the client pool.
     pub connections: usize,

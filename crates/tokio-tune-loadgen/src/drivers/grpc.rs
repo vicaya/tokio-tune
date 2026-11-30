@@ -31,8 +31,9 @@ pub struct GrpcDriverConfig {
     /// (excluding the 5-byte gRPC frame header; validated `<= MAX_FRAME_PAYLOAD`).
     ///
     /// Defaults to `payload.max_bytes`. Responses exceeding this limit are
-    /// aborted immediately so `--max-bytes` reservations strictly bound wire
-    /// transfer.
+    /// aborted immediately so application-layer `--max-bytes` reservations
+    /// strictly bound reported application transfer (excluding lower-layer
+    /// HTTP/2/TCP/IP framing and retransmissions).
     pub max_response_bytes: Option<usize>,
     /// Number of independent HTTP/2 channels in the client pool.
     pub connections: usize,

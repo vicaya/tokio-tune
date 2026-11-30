@@ -1432,8 +1432,12 @@ async fn quinn_partial_write_charges_transmitted_bytes_and_http_204_counts_heade
     let mut h_cfg = Http1DriverConfig::new(http_addr);
     h_cfg.connections = 1;
     let h_driver = Arc::new(Http1Driver::connect(h_cfg).await.expect("connect 204 srv"));
-    let mut cfg_204 = LoadConfig::new(20.0, Duration::from_millis(80));
-    cfg_204.max_bytes = Some(100_000);
+    let h_bound = h_driver
+        .max_request_bytes()
+        .expect("Http1Driver declares enforced reservation");
+    // Exact single-request budget MUST admit 1 request and bound reported bytes <= h_bound!
+    let mut cfg_204 = LoadConfig::new(20.0, Duration::from_millis(120));
+    cfg_204.max_bytes = Some(h_bound);
     let rep_204 = run_load(cfg_204, vec![WeightedWorkload::new(1.0, h_driver)])
         .await
         .expect("run 204 load");
@@ -1441,14 +1445,80 @@ async fn quinn_partial_write_charges_transmitted_bytes_and_http_204_counts_heade
         rep_204.byte_accounting_scope,
         tokio_tune_loadgen::ByteAccountingScope::ApplicationLayer
     );
-    assert!(rep_204.aggregate.ok >= 1);
+    assert_eq!(
+        rep_204.aggregate.ok, 1,
+        "exact single-request budget must admit exactly 1 request: {:?}",
+        rep_204.aggregate
+    );
     assert!(
-        rep_204.total_bytes_rx >= 2048 * rep_204.aggregate.ok,
-        "204 response with 2 KiB header must charge >= 2048 rx_bytes per request, got {} across {} ok",
-        rep_204.total_bytes_rx,
-        rep_204.aggregate.ok
+        rep_204.total_bytes_rx >= 2048,
+        "204 response with 2 KiB header must charge >= 2048 rx_bytes, got {}",
+        rep_204.total_bytes_rx
+    );
+    assert!(
+        rep_204.total_bytes_tx + rep_204.total_bytes_rx <= h_bound,
+        "reported bytes ({} + {}) must not exceed reserved bound ({h_bound})",
+        rep_204.total_bytes_tx,
+        rep_204.total_bytes_rx
     );
     let _ = http_srv.await;
+
+    // 1b. Codex 4738925852: HTTP server sending a 16 KiB response header against
+    //     default Http1Driver (max_response_header_bytes = 8192) MUST be aborted
+    //     by Hyper (`!out.ok`), charge conservatively, and remain `<= max_request_bytes()`.
+    let big_hdr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let big_hdr_addr = big_hdr_listener.local_addr().unwrap();
+    let big_hdr_srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = big_hdr_listener.accept().await {
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let svc = hyper::service::service_fn(
+                |_req: http::Request<hyper::body::Incoming>| async move {
+                    let mut resp =
+                        http::Response::new(http_body_util::Full::new(bytes::Bytes::new()));
+                    *resp.status_mut() = http::StatusCode::NO_CONTENT;
+                    resp.headers_mut().insert(
+                        "x-huge-header",
+                        http::HeaderValue::from_str(&"x".repeat(16 * 1024)).unwrap(),
+                    );
+                    Ok::<_, std::convert::Infallible>(resp)
+                },
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await;
+        }
+    });
+    let mut big_cfg = Http1DriverConfig::new(big_hdr_addr);
+    big_cfg.connections = 1;
+    let big_driver = Http1Driver::connect(big_cfg)
+        .await
+        .expect("connect big-header srv");
+    let big_bound = big_driver.max_request_bytes().unwrap();
+    let big_out = big_driver.execute(1).await;
+    assert!(
+        !big_out.ok,
+        "16 KiB response header must be aborted by default 8 KiB max_buf_size: {big_out:?}"
+    );
+    assert!(
+        big_out.bytes_rx >= tokio_tune_loadgen::DEFAULT_MAX_RESPONSE_HEADER_BYTES as u64,
+        "aborted oversized-header response must conservatively charge header limit, got {}",
+        big_out.bytes_rx
+    );
+    assert!(
+        big_out.bytes_tx + big_out.bytes_rx <= big_bound,
+        "aborted oversized-header bytes ({} + {}) must not exceed bound ({big_bound})",
+        big_out.bytes_tx,
+        big_out.bytes_rx
+    );
+    let _ = big_hdr_srv.await;
+
+    // 1c. Reject invalid `max_response_header_bytes` below Hyper's 8 KiB minimum.
+    let mut bad_hdr_cfg = Http1DriverConfig::new(big_hdr_addr);
+    bad_hdr_cfg.max_response_header_bytes = Some(4096);
+    assert!(matches!(
+        Http1Driver::connect(bad_hdr_cfg).await,
+        Err(Error::InvalidConfig { ref field, .. }) if field == "http1.max_response_header_bytes"
+    ));
 
     // 2. Codex 4738843120: QUIC peer reads part of a large payload and sends STOP_SENDING.
     //    QuinnDriver MUST charge the partially written payload bytes (not just the 4-byte header!).
