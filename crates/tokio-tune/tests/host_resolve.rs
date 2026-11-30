@@ -420,6 +420,40 @@ CPU part\t: 0xd0b
         Some(ByteSize::from_bytes(4 * 1024 * 1024))
     );
     assert_eq!(cg_host.cpus, 2);
+
+    // 5. Calling thread's `/proc/thread-self/{status,cgroup}` wins over `/proc/self/*`:
+    //    main thread pinned to CPU 0 (Cortex-A55, 1 CPU) while calling thread runs on
+    //    CPUs 2-3 (Cortex-A76, 2 CPUs), and threaded cgroup sets tighter cpu.max.
+    let thread_self = make_big_little("arm-thread-self");
+    thread_self.write("proc/self/status", "Cpus_allowed_list:\t0\n");
+    thread_self.write("proc/thread-self/status", "Cpus_allowed_list:\t2-3\n");
+    thread_self.write("proc/self/cgroup", "0::/app\n");
+    thread_self.write("proc/thread-self/cgroup", "0::/app/worker-threaded\n");
+    thread_self.write(
+        "proc/thread-self/mountinfo",
+        "34 21 0:28 / /sys/fs/cgroup rw - cgroup2 none rw\n",
+    );
+    thread_self.write("sys/fs/cgroup/app/cpu.max", "400000 100000\n");
+    thread_self.write(
+        "sys/fs/cgroup/app/worker-threaded/cpu.max",
+        "200000 100000\n",
+    );
+    let ts_host = HostFingerprint::detect_from_sysroot(thread_self.path(), "aarch64", 2);
+    assert_eq!(ts_host.cpu_model.as_deref(), Some("Cortex-A76"));
+    assert_eq!(
+        ts_host.l3_cache,
+        Some(ByteSize::from_bytes(4 * 1024 * 1024))
+    );
+    assert_eq!(ts_host.cpus, 2);
+
+    // Tighter threaded cgroup quota (1 CPU) overrides parent cgroup quota (4 CPUs).
+    thread_self.write(
+        "sys/fs/cgroup/app/worker-threaded/cpu.max",
+        "100000 100000\n",
+    );
+    let ts_tight = HostFingerprint::detect_from_sysroot(thread_self.path(), "aarch64", 2);
+    assert_eq!(ts_tight.cpu_model.as_deref(), Some("Cortex-A76"));
+    assert_eq!(ts_tight.cpus, 1);
 }
 
 #[test]

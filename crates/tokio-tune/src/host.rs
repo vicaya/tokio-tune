@@ -37,10 +37,10 @@ impl HostFingerprint {
     ///
     /// On Linux this inspects `/proc/cpuinfo`, `/proc/sys/kernel/osrelease`,
     /// `/sys/devices/system/cpu/*/cache`, `/sys/devices/system/node/online`,
-    /// `/proc/self/cgroup`, `/proc/self/mountinfo`, and
-    /// `std::thread::available_parallelism`. On non-Linux platforms it returns
-    /// architecture and `available_parallelism` with optional Linux-only fields
-    /// left as `None`.
+    /// `/proc/thread-self/{status,cgroup,mountinfo}` (falling back to
+    /// `/proc/self/*`), and `std::thread::available_parallelism`. On non-Linux
+    /// platforms it returns architecture and `available_parallelism` with
+    /// optional Linux-only fields left as `None`.
     #[must_use]
     pub fn detect() -> Self {
         let arch = std::env::consts::ARCH.to_owned();
@@ -224,8 +224,18 @@ fn detect_eligible_cpus(
     eligible
 }
 
+/// Read a per-thread `/proc/thread-self/<leaf>` entry first (so CPU affinity,
+/// threaded cgroup membership, and mount namespace match the calling thread,
+/// consistent with `std::thread::available_parallelism`), falling back to
+/// `/proc/self/<leaf>` when unavailable.
+fn read_thread_or_self_proc(root: &Path, leaf: &str) -> Option<String> {
+    fs::read_to_string(root.join("proc/thread-self").join(leaf))
+        .ok()
+        .or_else(|| fs::read_to_string(root.join("proc/self").join(leaf)).ok())
+}
+
 fn read_proc_status_allowed_cpus(root: &Path) -> Option<BTreeSet<u32>> {
-    let status = fs::read_to_string(root.join("proc/self/status")).ok()?;
+    let status = read_thread_or_self_proc(root, "status")?;
     for line in status.lines() {
         let Some((key, val)) = line.split_once(':') else {
             continue;
@@ -619,10 +629,10 @@ impl CgroupCpuInfo {
 /// `root`, walking all ancestor cgroups up to the mount root and returning the
 /// tightest positive CPU limit and effective cpuset found.
 fn detect_cgroup_cpu_info(root: &Path) -> CgroupCpuInfo {
-    let Ok(cgroup_file) = fs::read_to_string(root.join("proc/self/cgroup")) else {
+    let Some(cgroup_file) = read_thread_or_self_proc(root, "cgroup") else {
         return CgroupCpuInfo::default();
     };
-    let mountinfo = fs::read_to_string(root.join("proc/self/mountinfo")).ok();
+    let mountinfo = read_thread_or_self_proc(root, "mountinfo");
 
     let mut info = CgroupCpuInfo::default();
 
