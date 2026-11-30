@@ -168,8 +168,8 @@ Every implementation PR should satisfy the following before merge:
 #### P1.2 — Tonic and Hyper adapters (`tokio-tune-tonic`, `tokio-tune-hyper`)
 - **Deliverables:**
   - `tokio-tune-tonic`: map `[h2.<name>]` (`tcp_nodelay`, `adaptive_window`, `initial_stream_window`, `initial_connection_window`, `max_concurrent_streams`, `max_frame_size`, `keepalive_interval`) onto `tonic::transport::Server` and client `Endpoint` builders.
-  - `tokio-tune-hyper`: map `[http1.<name>]` (`tcp_nodelay`, `max_buf_size`) and `[h2.<name>]` onto `hyper::server::conn::{http1,http2}::Builder` and client builders.
-- **Acceptance criteria:** Builder configuration unit tests + loopback HTTP/1.1, HTTP/2, and tonic gRPC round-trip integration tests.
+  - `tokio-tune-hyper`: map `[http1.<name>]` (`max_buf_size`) and `[h2.<name>]` onto `hyper::server::conn::{http1,http2}::Builder` and client builders, and provide a server TCP accept helper and client TCP connector wrapper that apply `tcp_nodelay` directly on each created/accepted `TcpStream` (since Hyper's connection builders accept an existing I/O stream and have no `tcp_nodelay` setter).
+- **Acceptance criteria:** Builder configuration unit tests + loopback HTTP/1.1, HTTP/2, and tonic gRPC round-trip integration tests that explicitly read back `TcpStream::nodelay()` (and fail if `tcp_nodelay` was not applied on both server accept and client connect).
 
 #### P1.3 — Companion sysctl emitter, coherence checks, and CLI skeleton (`cargo-tokio-tune`)
 - **Deliverables:**
@@ -178,9 +178,12 @@ Every implementation PR should satisfy the following before merge:
     - **Searched:** schema and rendering hooks for empirical kernel knobs (`default_qdisc` + `tcp_congestion_control`, `tcp_notsent_lowat`, `tcp_slow_start_after_idle`, `tcp_autocorking`, `busy_poll`/`busy_read`, `netdev_max_backlog`, `netdev_budget`) carrying trial-verification metadata.
     - **Baseline:** curated defaults (`somaxconn`, `tcp_max_syn_backlog`, `ip_local_port_range`, `tcp_fastopen`, `tcp_mtu_probing`, overridable).
   - Implement all §7.2 coherence checks (hard fail on `socket.*.{recv,send}_buffer > rmem_max/wmem_max`, missing `bbr` module, unverified `default_qdisc`, `busy_poll > 0` without passing CPU guard; warnings on `h2` windows `< bdp` + worst-case userspace buffering report, and kernel UDP GSO ≥ 4.18 / GRO ≥ 5.0 checks).
-  - Emit annotated `sysctl/99-<svc>.conf`, `k8s-sysctls.yaml` (strictly network-namespaced subset + separate node-level list), and `host-notes.md` (NIC coalescing, RPS/XPS, IRQ affinity).
+  - Emit annotated `sysctl/99-<svc>.conf`, `host-notes.md` (NIC coalescing, RPS/XPS, IRQ affinity), and a Kubernetes-safe `k8s-sysctls.yaml` split across three explicit buckets:
+    - **Safe namespaced** (for the supported target Kubernetes version's safe sysctl allowlist) → emitted into the default `k8s-sysctls.yaml` pod `securityContext.sysctls`.
+    - **Unsafe namespaced** (e.g., `net.core.somaxconn`, `net.ipv4.tcp_notsent_lowat`, `net.ipv4.tcp_congestion_control`) → documented/emitted separately as opt-in settings requiring kubelet `allowedUnsafeSysctls`, never mixed into the default pod manifest.
+    - **Host-only** (e.g., `net.core.rmem_max`, `net.core.wmem_max`, `net.core.default_qdisc`, `net.core.netdev_*`) → listed separately for node-level / DaemonSet configuration.
   - Initial `cargo-tokio-tune` binary with `explain`, `check`, and `sysctl` subcommands.
-- **Acceptance criteria:** Golden output tests matching §7.3, unit tests covering every §7.2 error and warning path, and YAML validation confirming no host-only sysctls leak into `k8s-sysctls.yaml`.
+- **Acceptance criteria:** Golden output tests matching §7.3, unit tests covering every §7.2 error and warning path, and YAML/fixture validation confirming neither host-only nor namespaced-but-unsafe sysctls (including an explicit fixture for `net.core.somaxconn`) appear in the default pod manifest while they are properly surfaced in the opt-in `allowedUnsafeSysctls` and node-level outputs.
 
 ---
 
@@ -235,12 +238,14 @@ Every implementation PR should satisfy the following before merge:
 
 #### P3.1 — CI pipeline subcommands (`cargo-tokio-tune`)
 - **Deliverables:**
-  - `plan`: Sobol quasi-random design over `[space.*]`, shard matrix JSON (`--gha-output`), and `plan.json` manifest (every shard carries work for all host classes).
-  - `explore`: `GhaRunner` wrapper over `LocalNetns`, host fingerprint, baseline calibration, trial execution, writing unique `trials-<shard>-<arch>.jsonl`.
-  - `fit`: ingest `trials-*.jsonl` after `merge-multiple`, cross-check against `plan.json` (report missing shards explicitly, never silently drop), bucket by full host class `{vendor, model, vCPU, arch}`, emit top-K candidates per class + global.
-  - `confirm`: paired A/B/A/B trials (`confirm-<shard>-<arch>.jsonl`) for the matching class + global candidate across all regimes × scenarios.
-  - `emit`: apply §6.2 guards & §7.2 coherence checks, write `tuning/<svc>/` bundle (`profile.toml`, `sysctl/`, `k8s-sysctls.yaml`, `host-notes.md`, `report.md`), and exit non-zero in `verify` mode on regression or coherence failure.
-- **Acceptance criteria:** Offline end-to-end simulation test (`plan` → multi-class synthetic `explore` → `fit` with missing-shard reporting → `confirm` → `emit` in `tune` and `verify` modes).
+  - `plan`: in `tune` mode, generate Sobol quasi-random design over `[space.*]`, shard matrix JSON (`--gha-output`), and `plan.json` manifest (every shard carries work for all host classes); in `verify` mode, emit a confirm-only shard plan targeting the **committed** `profile.toml` vs baseline defaults (no `explore`/`fit` stages).
+  - `explore` (`tune` mode only): `GhaRunner` wrapper over `LocalNetns`, host fingerprint, baseline calibration, trial execution, writing unique `trials-<shard>-<arch>.jsonl`.
+  - `fit` (`tune` mode only): ingest `trials-*.jsonl` after `merge-multiple`, cross-check against `plan.json` (report missing shards explicitly, never silently drop), bucket by full host class `{vendor, model, vCPU, arch}`, emit top-K candidates per class + global.
+  - `confirm`: paired A/B/A/B trials (`confirm-<shard>-<arch>.jsonl`) across all regimes × scenarios — comparing top-K candidates vs defaults in `tune` mode, or comparing only the **committed** `profile.toml` vs defaults in `verify` mode (§9.6).
+  - `emit`: apply §6.2 guards & §7.2 coherence checks; in `tune` mode write `tuning/<svc>/` bundle (`profile.toml`, `sysctl/`, `k8s-sysctls.yaml`, `host-notes.md`, `report.md`); in `verify` mode evaluate the committed profile without selecting or emitting a replacement and exit non-zero on any class regression or coherence failure.
+- **Acceptance criteria:** Separate offline end-to-end simulation tests for both modes:
+  - `tune` path: `plan --mode tune` → multi-class synthetic `explore` → `fit` (with missing-shard reporting) → `confirm` → `emit --mode tune`.
+  - `verify` path: `plan --mode verify` → `confirm` (skipping `explore`/`fit`) → `emit --mode verify`, including a fixture where the committed profile regresses against defaults while an alternative search candidate would win — asserting that `verify` exits non-zero and neither selects nor emits a replacement profile.
 
 #### P3.2 — Summary renderer & GitHub Actions workflows
 - **Deliverables:**
@@ -332,6 +337,7 @@ Every implementation PR should satisfy the following before merge:
 |---|---|---|---|
 | Tokio 1.x builder APIs (`global_queue_interval` adaptive default, `max_io_events_per_tick`, `tokio_unstable` `disable_lifo_slot` & `RuntimeMetrics`) | P0.4 / P2.1 | ⬜ Pending | Confirm against current Tokio 1.x at implementation time |
 | `quinn` 0.11 `TransportConfig` (`ack_frequency`, BBR controller, `EndpointConfig`) | P1.1 | ⬜ Pending | Confirm exact public API signatures |
+| Kubernetes safe sysctl allowlist for the target cluster version (vs namespaced-but-unsafe settings requiring `allowedUnsafeSysctls`) | P1.3 | ⬜ Pending | Confirm default `k8s-sysctls.yaml` excludes unsafe sysctls like `net.core.somaxconn` |
 | `sch_netem` availability (`linux-modules-extra-$(uname -r)`) and passwordless `sudo` netns/tc on GitHub-hosted `ubuntu-24.04` & `ubuntu-24.04-arm` | P2.4 / P3.2 | ⬜ Pending | Verify during live GHA smoke run |
 | `ubuntu-24.04-arm` availability under repo visibility/plan | P3.2 | ⬜ Pending | Already ran on PR #1 CI (`Format, lint, test, docs (aarch64)` succeeded); confirm `sudo` + netns/netem there |
 | Mermaid chart rendering in `GITHUB_STEP_SUMMARY` vs `report.md` | P3.2 | ⬜ Pending | Fall back to tables + `<details>` in step summary if unsupported (§9.6) |
