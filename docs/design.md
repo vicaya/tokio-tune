@@ -409,8 +409,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo build --release --locked -p api --features tokio-tune-probe
       - run: cargo install --locked cargo-tokio-tune tokio-tune-loadgen --root dist
+      # Ship one flat tarball: download-artifact resets modes to 644 and keeps
+      # multi-path directory structure, so a tar preserves exec bits and layout.
+      - run: cp target/release/api dist/bin/ && tar -C dist -cf bin.tar bin
       - uses: actions/upload-artifact@v4
-        with: { name: "bin-${{ runner.arch }}", path: "target/release/api\ndist/bin/*" }
+        with: { name: "bin-${{ runner.arch }}", path: bin.tar }
 
   plan:
     needs: build
@@ -418,8 +421,11 @@ jobs:
     outputs: { matrix: "${{ steps.p.outputs.matrix }}" }
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4               # fresh runner: fetch the harness
+        with: { name: "bin-${{ runner.arch }}" }
+      - run: tar -xf bin.tar                              # → ./bin/{cargo-tokio-tune,tokio-tune-loadgen,api}
       - id: p
-        run: cargo tokio-tune plan -c tokio-tune.toml --mode ${{ inputs.mode || 'verify' }}
+        run: ./bin/cargo-tokio-tune plan -c tokio-tune.toml --mode ${{ inputs.mode || 'verify' }}
              --shards ${{ inputs.shards || 6 }} --gha-output >> "$GITHUB_OUTPUT"
 
   explore:
@@ -434,14 +440,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { name: "bin-${{ runner.arch }}" }
-      - run: sudo ./cargo-tokio-tune env setup          # netns, veth, netem module, cpusets
-      - run: ./cargo-tokio-tune explore --shard ${{ matrix.shard }} --out trials.jsonl
-      - run: ./cargo-tokio-tune summary --shard trials.jsonl >> "$GITHUB_STEP_SUMMARY"
+      - run: tar -xf bin.tar                              # restores exec bits
+      - run: sudo ./bin/cargo-tokio-tune env setup        # netns, veth, netem module, cpusets
+      - run: ./bin/cargo-tokio-tune explore --shard ${{ matrix.shard }} --out trials.jsonl
+      - run: ./bin/cargo-tokio-tune summary --shard trials.jsonl >> "$GITHUB_STEP_SUMMARY"
         if: always()
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "explore-${{ matrix.shard }}-${{ runner.arch }}", path: trials.jsonl }
 
+  # Every job below that runs the harness starts with the same
+  # download-artifact bin-${{ runner.arch }} + `tar -xf bin.tar` steps.
   fit:      # download pattern explore-*, merge-multiple → candidates.json
   confirm:  # same shape as explore; runs paired A/B for the matching class
   emit:     # download confirm-* → profile.toml, sysctl/, report.md
@@ -622,7 +631,7 @@ clients = [
 
 - **Tags on every node**: `tokio-tune=true`, `run_id`, `topology`, `expires_at`.
 - **SSH without stored secrets.** The job generates an ephemeral client keypair **and** an ephemeral host keypair, and injects both via `user-data`. The runner then connects with `StrictHostKeyChecking=yes` against the known host key. No Lightsail key pairs are used and nothing is persisted.
-- **Binaries are pushed with `scp`** from the build artifact. The same generic-`target-cpu` x86_64 binary used in the free tier runs here too.
+- **Binaries are pushed with `scp`** from the build artifact. The job downloads `bin-X64` and copies `bin.tar` to each node, where it's extracted, so exec bits survive (§9.4). The same generic-`target-cpu` x86_64 binary used in the free tier runs here too.
 
 ### 10.6 Per-topology job flow
 
