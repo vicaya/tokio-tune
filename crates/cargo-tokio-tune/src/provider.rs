@@ -102,6 +102,16 @@ pub enum ProviderError {
         /// Detailed explanation.
         reason: String,
     },
+
+    /// Exclusive topology or resource ownership conflict (e.g. another live run
+    /// already owns the requested netns prefix).
+    #[error("provider resource conflict on `{resource}`: {reason}")]
+    Conflict {
+        /// Conflicting resource identifier (e.g. netns prefix).
+        resource: String,
+        /// Human-readable ownership explanation.
+        reason: String,
+    },
 }
 
 pub(crate) fn invalid_input(field: impl Into<String>, reason: impl Into<String>) -> ProviderError {
@@ -538,6 +548,65 @@ fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
     out
 }
 
+fn terminate_process_group_unix(pid: u32, use_sudo: bool, signal: &str) {
+    #[cfg(unix)]
+    {
+        let neg_pgid = format!("-{pid}");
+        let mut cmd = if use_sudo {
+            let mut c = Command::new("sudo");
+            c.args(["-n", "kill", signal, "--", &neg_pgid]);
+            c
+        } else {
+            let mut c = Command::new("kill");
+            c.args([signal, "--", &neg_pgid]);
+            c
+        };
+        let _ = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, use_sudo, signal);
+    }
+}
+
+/// Gracefully terminate (`SIGTERM`) then force-kill (`SIGKILL`) an owned child
+/// process and its entire Unix process group (all descendants spawned inside
+/// the process group created via `CommandExt::process_group(0)`).
+pub(crate) fn terminate_child_process_tree(
+    child: &mut std::process::Child,
+    use_sudo: bool,
+    grace: Duration,
+) {
+    let pid = child.id();
+    terminate_process_group_unix(pid, use_sudo, "-TERM");
+
+    let deadline = Instant::now() + grace;
+    let mut exited = false;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(15)),
+            Err(_) => break,
+        }
+    }
+
+    // Always follow up with SIGKILL on the process group so any wrapper-spawned
+    // descendants that ignored SIGTERM (or lingered after the wrapper exited)
+    // are guaranteed terminated before closing/joining inherited pipes.
+    terminate_process_group_unix(pid, use_sudo, "-KILL");
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
         req.validate()?;
@@ -546,6 +615,11 @@ impl CommandRunner for SystemCommandRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         if let Some(ref cwd) = req.cwd {
             cmd.current_dir(cwd);
         }
@@ -558,19 +632,24 @@ impl CommandRunner for SystemCommandRunner {
             source,
         })?;
 
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let out_handle = thread::spawn(move || {
-            stdout_pipe
+            let bytes = stdout_pipe
                 .map(|r| read_bounded(r, MAX_CAPTURED_OUTPUT_BYTES))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let _ = out_tx.send(bytes);
         });
         let err_handle = thread::spawn(move || {
-            stderr_pipe
+            let bytes = stderr_pipe
                 .map(|r| read_bounded(r, MAX_CAPTURED_OUTPUT_BYTES))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let _ = err_tx.send(bytes);
         });
 
+        let use_sudo = req.program == "sudo";
         let status = if let Some(timeout) = req.timeout {
             let deadline = Instant::now() + timeout;
             loop {
@@ -578,10 +657,17 @@ impl CommandRunner for SystemCommandRunner {
                     Ok(Some(st)) => break st,
                     Ok(None) => {
                         if Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            let _ = out_handle.join();
-                            let _ = err_handle.join();
+                            terminate_child_process_tree(
+                                &mut child,
+                                use_sudo,
+                                Duration::from_millis(150),
+                            );
+                            if out_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                                let _ = out_handle.join();
+                            }
+                            if err_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                                let _ = err_handle.join();
+                            }
                             return Err(ProviderError::Timeout {
                                 command: format!("{} {}", req.program, req.args.join(" ")),
                                 timeout,
@@ -590,10 +676,17 @@ impl CommandRunner for SystemCommandRunner {
                         thread::sleep(Duration::from_millis(10));
                     }
                     Err(source) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = out_handle.join();
-                        let _ = err_handle.join();
+                        terminate_child_process_tree(
+                            &mut child,
+                            use_sudo,
+                            Duration::from_millis(150),
+                        );
+                        if out_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                            let _ = out_handle.join();
+                        }
+                        if err_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                            let _ = err_handle.join();
+                        }
                         return Err(ProviderError::CommandIo {
                             program: req.program.clone(),
                             source,
@@ -608,8 +701,20 @@ impl CommandRunner for SystemCommandRunner {
             })?
         };
 
-        let stdout_bytes = out_handle.join().unwrap_or_default();
-        let stderr_bytes = err_handle.join().unwrap_or_default();
+        let stdout_bytes = match out_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(bytes) => {
+                let _ = out_handle.join();
+                bytes
+            }
+            Err(_) => Vec::new(),
+        };
+        let stderr_bytes = match err_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(bytes) => {
+                let _ = err_handle.join();
+                bytes
+            }
+            Err(_) => Vec::new(),
+        };
 
         Ok(ExecOutput {
             exit_code: status.code().unwrap_or(-1),

@@ -135,6 +135,18 @@ struct Cli {
     /// Optional output JSON file path (writes to stdout if omitted).
     #[arg(long)]
     out: Option<PathBuf>,
+
+    /// Optional marker file written after driver init + warmup drain finish.
+    #[arg(long)]
+    warmup_done_file: Option<PathBuf>,
+
+    /// Optional gate file awaited after `--warmup-done-file` before measurement starts.
+    #[arg(long)]
+    measure_go_file: Option<PathBuf>,
+
+    /// Optional marker file written once measurement + drain finish.
+    #[arg(long)]
+    measure_done_file: Option<PathBuf>,
 }
 
 fn parse_duration(raw: &str, field: &str) -> Result<Duration, String> {
@@ -213,6 +225,9 @@ where
     cfg.request_timeout = request_timeout;
     cfg.drain_timeout = drain_timeout;
     cfg.max_bytes = max_bytes;
+    cfg.warmup_done_file = cli.warmup_done_file;
+    cfg.measure_go_file = cli.measure_go_file;
+    cfg.measure_done_file = cli.measure_done_file;
 
     let mut quinn_handle: Option<Arc<QuinnDriver>> = None;
     let workload: Arc<dyn Workload> = match cli.driver {

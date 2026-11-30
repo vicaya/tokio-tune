@@ -2405,3 +2405,242 @@ adaptive_window = true
     );
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn measurement_boundary_barrier_isolates_warmup_from_measured_window() {
+    let dir = std::env::temp_dir().join(format!(
+        "tokio-tune-loadgen-barrier-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let warmup_done = dir.join("warmup.done");
+    let measure_go = dir.join("measure.go");
+    let measure_done = dir.join("measure.done");
+
+    let calls = Arc::new(AtomicU64::new(0));
+    let stub = Arc::new(MockWorkload {
+        name: "barrier".to_owned(),
+        est_bytes: 128,
+        tx: 64,
+        rx: 64,
+        delay: Duration::from_millis(5),
+        ok: true,
+        calls: Arc::clone(&calls),
+    });
+
+    let mut cfg = LoadConfig::new(200.0, Duration::from_millis(100));
+    cfg.warmup = Duration::from_millis(80);
+    cfg.warmup_done_file = Some(warmup_done.clone());
+    cfg.measure_go_file = Some(measure_go.clone());
+    cfg.measure_done_file = Some(measure_done.clone());
+
+    let w_done_c = warmup_done.clone();
+    let go_c = measure_go.clone();
+    let m_done_c = measure_done.clone();
+    let calls_c = Arc::clone(&calls);
+
+    let coord = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !w_done_c.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for warmup_done_file"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Snapshot right after warmup drained and before releasing go_file.
+        let before = calls_c.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            calls_c.load(Ordering::SeqCst),
+            before,
+            "zero requests must execute while paused at measure_go_file barrier"
+        );
+        std::fs::write(&go_c, b"go\n").unwrap();
+
+        while !m_done_c.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for measure_done_file"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let after = calls_c.load(Ordering::SeqCst);
+        (before, after)
+    });
+
+    let report = run_load(
+        cfg,
+        vec![WeightedWorkload::new(1.0, Arc::clone(&stub) as _)],
+    )
+    .await
+    .expect("barrier load run");
+    let (before_calls, after_calls) = coord.await.unwrap();
+
+    assert!(report.warmup_requests > 0);
+    assert_eq!(before_calls, report.warmup_requests);
+    assert_eq!(
+        after_calls - before_calls,
+        report.aggregate.ok,
+        "requests executed between warmup_done and measure_done must exactly equal measured ok requests"
+    );
+
+    // Also verify early byte-cap stop during warmup writes both markers and never hangs on go_file.
+    let w2 = dir.join("warmup2.done");
+    let g2 = dir.join("never_created.go");
+    let d2 = dir.join("measure2.done");
+    let mut cfg_cap = LoadConfig::new(200.0, Duration::from_millis(100));
+    cfg_cap.warmup = Duration::from_millis(100);
+    cfg_cap.max_bytes = Some(256); // 2 requests max -> hits cap during warmup
+    cfg_cap.warmup_done_file = Some(w2.clone());
+    cfg_cap.measure_go_file = Some(g2);
+    cfg_cap.measure_done_file = Some(d2.clone());
+    let cap_rep = run_load(cfg_cap, vec![WeightedWorkload::new(1.0, stub as _)])
+        .await
+        .expect("warmup byte-capped barrier run");
+    assert!(cap_rep.stopped_by_byte_cap);
+    assert!(w2.exists());
+    assert!(d2.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sparse_latency_histogram_roundtrip_and_mixed_workload_merge() {
+    use tokio_tune_loadgen::SparseLatencyHistogram;
+
+    let mut h1 = HdrHistogram::new_default();
+    h1.record_n(1_000_000, 1000); // 1,000 requests at 1 ms
+
+    let mut h2 = HdrHistogram::new_default();
+    h2.record_n(100_000_000, 1); // 1 request at 100 ms
+
+    let s1 = h1.to_sparse();
+    let s2 = h2.to_sparse();
+    s1.validate().unwrap();
+    s2.validate().unwrap();
+
+    // JSON round-trip preserves exact bins and bounds.
+    let s1_rt: SparseLatencyHistogram =
+        serde_json::from_str(&serde_json::to_string(&s1).unwrap()).unwrap();
+    assert_eq!(s1_rt, s1);
+
+    let mut direct = h1.clone();
+    direct.merge(&h2).unwrap();
+    for q in [0.0, 0.50, 0.90, 0.95, 0.99, 0.999, 1.0] {
+        let from_sparse = SparseLatencyHistogram::merged_value_at_quantile(&[&s1, &s2], q).unwrap();
+        let from_direct = direct.value_at_quantile(q).unwrap();
+        assert_eq!(from_sparse, from_direct, "mismatch at quantile {q}");
+    }
+    // 1,000 x 1ms + 1 x 100ms -> p50 and p99 are ~1ms (within 0.1% HDR precision), max is 100ms.
+    let p50 = SparseLatencyHistogram::merged_value_at_quantile(&[&s1, &s2], 0.50).unwrap();
+    let p99 = SparseLatencyHistogram::merged_value_at_quantile(&[&s1, &s2], 0.99).unwrap();
+    let max = SparseLatencyHistogram::merged_value_at_quantile(&[&s1, &s2], 1.0).unwrap();
+    assert!((1_000_000..=1_002_000).contains(&p50), "p50={p50}");
+    assert!((1_000_000..=1_002_000).contains(&p99), "p99={p99}");
+    assert_eq!(max, 100_000_000);
+
+    // Invalid sparse histograms fail validation.
+    let mut bad_sum = s1.clone();
+    bad_sum.total_count += 1;
+    assert!(bad_sum.validate().is_err());
+
+    let mut bad_range = s1.clone();
+    bad_range.bins = vec![(10, 5, 1000)];
+    assert!(bad_range.validate().is_err());
+
+    let mut zero_bin = s1.clone();
+    zero_bin.bins = vec![(1_000_000, 1_000_000, 0)];
+    zero_bin.total_count = 0;
+    assert!(zero_bin.validate().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quinn_ip_san_only_certificate_verification_on_loopback() {
+    let dir = std::env::temp_dir().join(format!(
+        "tokio-tune-loadgen-ipsan-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_path = dir.join("ca.pem");
+
+    // Configure ref-server with ONLY the IP literal SAN (`127.0.0.1`), matching
+    // `ref-server --tls-san {srv_ip}` in the privileged netns fixture.
+    let mut srv_cfg = RefServerConfig::ephemeral_loopback();
+    srv_cfg.tls_sans = vec!["127.0.0.1".to_owned()];
+    srv_cfg.write_ca_cert = Some(ca_path.clone());
+    let server = RefServerHandle::start(srv_cfg)
+        .await
+        .expect("start IP-SAN ref-server");
+    let quic_addr = server.ready_info().quic_addr;
+
+    // 1. Default server name `localhost` MUST fail TLS verification against IP-SAN-only cert.
+    let mut bad_cfg = QuinnDriverConfig::new(quic_addr, "localhost", server.ca_cert_pem().to_vec());
+    bad_cfg.connections = 1;
+    assert!(
+        QuinnDriver::connect(bad_cfg).await.is_err(),
+        "localhost verification must fail when cert only carries IP SAN 127.0.0.1"
+    );
+
+    // 2. Explicit IP server name `127.0.0.1` succeeds via QuinnDriver.
+    let mut ok_cfg = QuinnDriverConfig::new(quic_addr, "127.0.0.1", server.ca_cert_pem().to_vec());
+    ok_cfg.connections = 1;
+    ok_cfg.payload = PayloadRange::fixed(512);
+    let driver = QuinnDriver::connect(ok_cfg)
+        .await
+        .expect("QUIC handshake with IP SAN 127.0.0.1 must succeed");
+    let out = driver.execute(0).await;
+    assert!(out.ok, "QUIC RPC with IP SAN failed: {out:?}");
+    driver.close().await;
+
+    // 3. Exercise the exact CLI `--server-name 127.0.0.1 --ca-cert <ca>` invocation path.
+    let bin = env!("CARGO_BIN_EXE_tokio-tune-loadgen");
+    let cli_out = tokio::process::Command::new(bin)
+        .args([
+            "--driver",
+            "quinn",
+            "--target",
+            &quic_addr.to_string(),
+            "--server-name",
+            "127.0.0.1",
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+            "--rate",
+            "40",
+            "--duration",
+            "150ms",
+            "--warmup",
+            "0ms",
+            "--connections",
+            "1",
+            "--streams-per-conn",
+            "2",
+            "--payload",
+            "256B",
+        ])
+        .output()
+        .await
+        .expect("run tokio-tune-loadgen CLI");
+    assert!(
+        cli_out.status.success(),
+        "tokio-tune-loadgen CLI failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let report: tokio_tune_loadgen::LoadReport =
+        serde_json::from_slice(&cli_out.stdout).expect("parse loadgen JSON report");
+    assert!(report.aggregate.ok > 0);
+    assert_eq!(report.aggregate.error_rate, 0.0);
+    assert!(report.aggregate.latency_histogram.is_some());
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -14,7 +14,10 @@ use tokio_tune::HostFingerprint;
 use tokio_tune_probe::cpu::{ProcessCpuDelta, read_process_cpu};
 
 use crate::Error;
-use crate::histogram::{DEFAULT_MAX_LATENCY_NS, DEFAULT_SIG_DIGITS, HdrHistogram, LatencySummary};
+use crate::histogram::{
+    DEFAULT_MAX_LATENCY_NS, DEFAULT_SIG_DIGITS, HdrHistogram, LatencySummary,
+    SparseLatencyHistogram,
+};
 use crate::payload::splitmix64;
 
 /// Arrival inter-request spacing model for open-loop scheduling.
@@ -148,6 +151,20 @@ pub struct LoadConfig {
     pub histogram_max_ns: u64,
     /// HDR histogram significant figures (`1..=4`, default `3`).
     pub histogram_sig_digits: u8,
+    /// Optional marker file written once driver init + warmup traffic have
+    /// completed and drained, allowing an external harness to align server
+    /// probe snapshots with the measurement window start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_done_file: Option<std::path::PathBuf>,
+    /// Optional gate file awaited after writing [`Self::warmup_done_file`]
+    /// before starting the measurement window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure_go_file: Option<std::path::PathBuf>,
+    /// Optional marker file written once the measurement window and its
+    /// post-window drain finish, allowing an external harness to align server
+    /// probe snapshots with the measurement window end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure_done_file: Option<std::path::PathBuf>,
 }
 
 impl LoadConfig {
@@ -170,6 +187,9 @@ impl LoadConfig {
             max_schedule_lag: Duration::from_millis(10),
             histogram_max_ns: DEFAULT_MAX_LATENCY_NS,
             histogram_sig_digits: DEFAULT_SIG_DIGITS,
+            warmup_done_file: None,
+            measure_go_file: None,
+            measure_done_file: None,
         }
     }
 
@@ -256,6 +276,10 @@ pub struct WorkloadMetrics {
     pub bytes_rx: u64,
     /// End-to-end latency (`completed_at - intended_at`) for successful requests.
     pub latency: LatencySummary,
+    /// Sparse HDR histogram for successful end-to-end latencies, enabling
+    /// lossless cross-process percentile merging across concurrent workloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_histogram: Option<SparseLatencyHistogram>,
     /// Service latency (`completed_at - dispatched_at`) for successful requests.
     pub service_latency: LatencySummary,
     /// End-to-end latency (`completed_at - intended_at`) for failed/timed-out requests.
@@ -456,6 +480,7 @@ impl WorkloadAccumulator {
             bytes_tx: self.bytes_tx,
             bytes_rx: self.bytes_rx,
             latency: self.latency.summary(),
+            latency_histogram: (!self.latency.is_empty()).then(|| self.latency.to_sparse()),
             service_latency: self.service_latency.summary(),
             error_latency: self.error_latency.summary(),
         }
@@ -606,6 +631,138 @@ fn uniform_01(bits: u64) -> f64 {
     ((bits >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
+fn write_marker_file(path: &std::path::Path, field: &str) -> Result<(), Error> {
+    std::fs::write(path, b"ready\n").map_err(|e| Error::InvalidConfig {
+        field: field.to_owned(),
+        reason: format!("failed to write marker file `{}`: {e}", path.display()),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_one_arrival(
+    selector: &WeightedSelector,
+    workloads: &[WeightedWorkload],
+    names: &[String],
+    config: &LoadConfig,
+    metrics: &Arc<Mutex<MetricsState>>,
+    budget: &Arc<Mutex<ByteBudget>>,
+    semaphore: &Arc<Semaphore>,
+    cancel_rx: &watch::Receiver<bool>,
+    seq: u64,
+    intended_at: Instant,
+    is_warmup: bool,
+) -> bool {
+    let picked_idx = selector.select(config.seed, seq);
+    let workload = Arc::clone(&workloads[picked_idx].workload);
+    let workload_name = names[picked_idx].clone();
+    let est_bytes = workload.max_request_bytes().unwrap_or(0);
+
+    let reserved_ok = {
+        let mut b = budget.lock().expect("byte budget mutex poisoned");
+        if b.exceeded {
+            false
+        } else {
+            b.try_reserve(est_bytes)
+        }
+    };
+    if !reserved_ok {
+        return false;
+    }
+
+    let dispatched_at = Instant::now();
+    let lag = dispatched_at.saturating_duration_since(intended_at);
+
+    let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() else {
+        budget
+            .lock()
+            .expect("byte budget mutex poisoned")
+            .cancel_reserve(est_bytes);
+        if !is_warmup {
+            metrics
+                .lock()
+                .expect("metrics mutex poisoned")
+                .record_rejected(&workload_name, lag);
+        }
+        return true;
+    };
+
+    if is_warmup {
+        let mut m = metrics.lock().expect("metrics mutex poisoned");
+        m.warmup_requests = m.warmup_requests.saturating_add(1);
+    } else {
+        metrics
+            .lock()
+            .expect("metrics mutex poisoned")
+            .record_scheduled(&workload_name, lag);
+    }
+
+    let metrics_ref = Arc::clone(metrics);
+    let budget_ref = Arc::clone(budget);
+    let mut task_cancel = cancel_rx.clone();
+    let req_timeout = config.request_timeout;
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let (outcome, timed_out) = tokio::select! {
+            res = tokio::time::timeout(req_timeout, workload.execute(seq)) => {
+                match res {
+                    Ok(o) => (o, false),
+                    Err(_) => (
+                        RequestOutcome::err(0, 0, format!("request timed out after {req_timeout:?}")),
+                        true,
+                    ),
+                }
+            }
+            _ = task_cancel.changed() => {
+                (
+                    RequestOutcome::err(0, 0, "request canceled after drain_timeout expired"),
+                    true,
+                )
+            }
+        };
+        let completed_at = Instant::now();
+        let e2e_latency = completed_at.saturating_duration_since(intended_at);
+        let svc_latency = completed_at.saturating_duration_since(dispatched_at);
+
+        budget_ref
+            .lock()
+            .expect("byte budget mutex poisoned")
+            .finish(est_bytes, outcome.bytes_tx, outcome.bytes_rx, timed_out);
+
+        if !is_warmup {
+            metrics_ref
+                .lock()
+                .expect("metrics mutex poisoned")
+                .record_outcome(
+                    &workload_name,
+                    &outcome,
+                    timed_out,
+                    e2e_latency,
+                    svc_latency,
+                );
+        }
+    });
+    true
+}
+
+async fn drain_in_flight(
+    semaphore: &Arc<Semaphore>,
+    max_in_flight: usize,
+    drain_timeout: Duration,
+    cancel_tx: &watch::Sender<bool>,
+) {
+    let permits_needed = max_in_flight as u32;
+    let drained = tokio::time::timeout(drain_timeout, semaphore.acquire_many(permits_needed)).await;
+    if drained.is_err() {
+        let _ = cancel_tx.send(true);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            semaphore.acquire_many(permits_needed),
+        )
+        .await;
+    }
+}
+
 /// Run an open-loop load test against one or more weighted [`Workload`]s.
 ///
 /// Latency is always measured from each request's **intended** arrival
@@ -642,176 +799,287 @@ pub async fn run_load(
     )?));
     let budget = Arc::new(Mutex::new(ByteBudget::new(config.max_bytes)));
     let semaphore = Arc::new(Semaphore::new(config.max_in_flight));
-    let (cancel_tx, cancel_rx) = watch::channel(false);
 
-    let run_start = Instant::now();
-    let measure_start = run_start + config.warmup;
-    let measure_end = measure_start + config.duration;
-
-    let mut cpu_before = read_process_cpu();
-    let mut cpu_before_at = run_start;
-    let mut measure_started = config.warmup.is_zero();
+    let has_barrier = config.warmup_done_file.is_some()
+        || config.measure_go_file.is_some()
+        || config.measure_done_file.is_some();
 
     let mut seq = 0u64;
-    let mut poisson_offset_secs = 0.0f64;
     let mut poisson_rng = fastrand::Rng::with_seed(config.seed);
     let mut stopped_by_byte_cap = false;
+    let mut measure_started = false;
+    let measure_start;
+    let schedule_end;
+    let mut cpu_before;
+    let mut cpu_before_at;
+    let cpu_after;
+    let cpu_after_at;
 
-    loop {
-        let intended_offset = match config.arrival {
-            ArrivalMode::Deterministic => {
-                Duration::try_from_secs_f64((seq as f64) / config.rate_rps)
-            }
-            ArrivalMode::Poisson => {
-                let u = poisson_rng.f64().clamp(1e-12, 1.0 - 1e-12);
-                poisson_offset_secs += -u.ln() / config.rate_rps;
-                Duration::try_from_secs_f64(poisson_offset_secs)
-            }
-        };
-        let Ok(offset) = intended_offset else {
-            break;
-        };
-        let Some(intended_at) = run_start.checked_add(offset) else {
-            break;
-        };
+    if has_barrier {
+        // Phase 1: Warmup (if > 0) followed by draining in-flight warmup
+        // requests so zero warmup work overlaps server/loadgen measurement.
+        if !config.warmup.is_zero() {
+            let (warmup_cancel_tx, warmup_cancel_rx) = watch::channel(false);
+            let warmup_start = Instant::now();
+            let warmup_end = warmup_start + config.warmup;
+            let mut warmup_seq = 0u64;
+            let mut warmup_poisson_secs = 0.0f64;
 
-        if intended_at >= measure_end {
-            break;
+            loop {
+                let intended_offset = match config.arrival {
+                    ArrivalMode::Deterministic => {
+                        Duration::try_from_secs_f64((warmup_seq as f64) / config.rate_rps)
+                    }
+                    ArrivalMode::Poisson => {
+                        let u = poisson_rng.f64().clamp(1e-12, 1.0 - 1e-12);
+                        warmup_poisson_secs += -u.ln() / config.rate_rps;
+                        Duration::try_from_secs_f64(warmup_poisson_secs)
+                    }
+                };
+                let Ok(offset) = intended_offset else {
+                    break;
+                };
+                let Some(intended_at) = warmup_start.checked_add(offset) else {
+                    break;
+                };
+                if intended_at >= warmup_end {
+                    break;
+                }
+                let now = Instant::now();
+                if intended_at > now {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(intended_at)).await;
+                }
+                if !dispatch_one_arrival(
+                    &selector,
+                    &workloads,
+                    &names,
+                    &config,
+                    &metrics,
+                    &budget,
+                    &semaphore,
+                    &warmup_cancel_rx,
+                    seq,
+                    intended_at,
+                    true,
+                ) {
+                    stopped_by_byte_cap = true;
+                    break;
+                }
+                seq = seq.saturating_add(1);
+                warmup_seq = warmup_seq.saturating_add(1);
+            }
+
+            if !stopped_by_byte_cap {
+                let now = Instant::now();
+                if warmup_end > now {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(warmup_end)).await;
+                }
+            }
+            drain_in_flight(
+                &semaphore,
+                config.max_in_flight,
+                config.drain_timeout,
+                &warmup_cancel_tx,
+            )
+            .await;
         }
 
-        let now = Instant::now();
-        if intended_at > now {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(intended_at)).await;
+        // Signal driver init + warmup complete and drained.
+        if let Some(ref p) = config.warmup_done_file {
+            write_marker_file(p, "warmup_done_file")?;
         }
 
-        let is_warmup = intended_at < measure_start;
-        if !is_warmup && !measure_started {
+        if stopped_by_byte_cap {
+            measure_start = Instant::now();
+            schedule_end = measure_start;
+            cpu_before = read_process_cpu();
+            cpu_before_at = measure_start;
+            cpu_after = cpu_before.clone();
+            cpu_after_at = measure_start;
+            if let Some(ref p) = config.measure_done_file {
+                write_marker_file(p, "measure_done_file")?;
+            }
+        } else {
+            // Wait for harness `measure_go_file` after it takes aligned `before` snapshots.
+            if let Some(ref go_path) = config.measure_go_file {
+                let go_timeout = Duration::from_secs(60).max(config.request_timeout);
+                let deadline = Instant::now() + go_timeout;
+                while !go_path.exists() {
+                    if Instant::now() >= deadline {
+                        return Err(Error::InvalidConfig {
+                            field: "measure_go_file".to_owned(),
+                            reason: format!(
+                                "timed out waiting {}ms for measurement go-barrier `{}`",
+                                go_timeout.as_millis(),
+                                go_path.display()
+                            ),
+                        });
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+
+            // Phase 2: Aligned measurement window `[measure_start, measure_end]`.
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            measure_start = Instant::now();
+            let measure_end = measure_start + config.duration;
             measure_started = true;
             cpu_before = read_process_cpu();
-            cpu_before_at = Instant::now();
-        }
+            cpu_before_at = measure_start;
 
-        let picked_idx = selector.select(config.seed, seq);
-        let workload = Arc::clone(&workloads[picked_idx].workload);
-        let workload_name = names[picked_idx].clone();
-        let est_bytes = workload.max_request_bytes().unwrap_or(0);
-
-        let reserved_ok = {
-            let mut b = budget.lock().expect("byte budget mutex poisoned");
-            if b.exceeded {
-                false
-            } else {
-                b.try_reserve(est_bytes)
-            }
-        };
-        if !reserved_ok {
-            stopped_by_byte_cap = true;
-            break;
-        }
-
-        let dispatched_at = Instant::now();
-        let lag = dispatched_at.saturating_duration_since(intended_at);
-
-        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
-            budget
-                .lock()
-                .expect("byte budget mutex poisoned")
-                .cancel_reserve(est_bytes);
-            if !is_warmup {
-                metrics
-                    .lock()
-                    .expect("metrics mutex poisoned")
-                    .record_rejected(&workload_name, lag);
-            }
-            seq = seq.saturating_add(1);
-            continue;
-        };
-
-        if is_warmup {
-            let mut m = metrics.lock().expect("metrics mutex poisoned");
-            m.warmup_requests = m.warmup_requests.saturating_add(1);
-        } else {
-            metrics
-                .lock()
-                .expect("metrics mutex poisoned")
-                .record_scheduled(&workload_name, lag);
-        }
-
-        let metrics_ref = Arc::clone(&metrics);
-        let budget_ref = Arc::clone(&budget);
-        let mut task_cancel = cancel_rx.clone();
-        let req_timeout = config.request_timeout;
-        let current_seq = seq;
-
-        tokio::spawn(async move {
-            let _permit = permit;
-            let (outcome, timed_out) = tokio::select! {
-                res = tokio::time::timeout(req_timeout, workload.execute(current_seq)) => {
-                    match res {
-                        Ok(o) => (o, false),
-                        Err(_) => (
-                            RequestOutcome::err(0, 0, format!("request timed out after {req_timeout:?}")),
-                            true,
-                        ),
+            let mut measure_seq = 0u64;
+            let mut measure_poisson_secs = 0.0f64;
+            loop {
+                let intended_offset = match config.arrival {
+                    ArrivalMode::Deterministic => {
+                        Duration::try_from_secs_f64((measure_seq as f64) / config.rate_rps)
                     }
+                    ArrivalMode::Poisson => {
+                        let u = poisson_rng.f64().clamp(1e-12, 1.0 - 1e-12);
+                        measure_poisson_secs += -u.ln() / config.rate_rps;
+                        Duration::try_from_secs_f64(measure_poisson_secs)
+                    }
+                };
+                let Ok(offset) = intended_offset else {
+                    break;
+                };
+                let Some(intended_at) = measure_start.checked_add(offset) else {
+                    break;
+                };
+                if intended_at >= measure_end {
+                    break;
                 }
-                _ = task_cancel.changed() => {
-                    (
-                        RequestOutcome::err(0, 0, "request canceled after drain_timeout expired"),
-                        true,
-                    )
+                let now = Instant::now();
+                if intended_at > now {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(intended_at)).await;
+                }
+                if !dispatch_one_arrival(
+                    &selector,
+                    &workloads,
+                    &names,
+                    &config,
+                    &metrics,
+                    &budget,
+                    &semaphore,
+                    &cancel_rx,
+                    seq,
+                    intended_at,
+                    false,
+                ) {
+                    stopped_by_byte_cap = true;
+                    break;
+                }
+                seq = seq.saturating_add(1);
+                measure_seq = measure_seq.saturating_add(1);
+            }
+
+            schedule_end = Instant::now();
+            if !stopped_by_byte_cap && measure_end > schedule_end {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(measure_end)).await;
+            }
+            cpu_after = read_process_cpu();
+            cpu_after_at = Instant::now();
+
+            drain_in_flight(
+                &semaphore,
+                config.max_in_flight,
+                config.drain_timeout,
+                &cancel_tx,
+            )
+            .await;
+
+            // Signal measurement + drain complete so harness takes aligned `after` snapshots.
+            if let Some(ref p) = config.measure_done_file {
+                write_marker_file(p, "measure_done_file")?;
+            }
+        }
+    } else {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let run_start = Instant::now();
+        measure_start = run_start + config.warmup;
+        let measure_end = measure_start + config.duration;
+
+        cpu_before = read_process_cpu();
+        cpu_before_at = run_start;
+        measure_started = config.warmup.is_zero();
+
+        let mut poisson_offset_secs = 0.0f64;
+
+        loop {
+            let intended_offset = match config.arrival {
+                ArrivalMode::Deterministic => {
+                    Duration::try_from_secs_f64((seq as f64) / config.rate_rps)
+                }
+                ArrivalMode::Poisson => {
+                    let u = poisson_rng.f64().clamp(1e-12, 1.0 - 1e-12);
+                    poisson_offset_secs += -u.ln() / config.rate_rps;
+                    Duration::try_from_secs_f64(poisson_offset_secs)
                 }
             };
-            let completed_at = Instant::now();
-            let e2e_latency = completed_at.saturating_duration_since(intended_at);
-            let svc_latency = completed_at.saturating_duration_since(dispatched_at);
+            let Ok(offset) = intended_offset else {
+                break;
+            };
+            let Some(intended_at) = run_start.checked_add(offset) else {
+                break;
+            };
 
-            budget_ref
-                .lock()
-                .expect("byte budget mutex poisoned")
-                .finish(est_bytes, outcome.bytes_tx, outcome.bytes_rx, timed_out);
-
-            if !is_warmup {
-                metrics_ref
-                    .lock()
-                    .expect("metrics mutex poisoned")
-                    .record_outcome(
-                        &workload_name,
-                        &outcome,
-                        timed_out,
-                        e2e_latency,
-                        svc_latency,
-                    );
+            if intended_at >= measure_end {
+                break;
             }
-        });
 
-        seq = seq.saturating_add(1);
-    }
+            let now = Instant::now();
+            if intended_at > now {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(intended_at)).await;
+            }
 
-    let schedule_end = Instant::now();
-    // On normal completion, keep the measurement window open until `measure_end`
-    // before sampling post-measurement CPU and starting the post-window drain
-    // grace period (so low-rate requests are not canceled mid-window, while
-    // early byte-cap stops still drain immediately).
-    if !stopped_by_byte_cap && measure_end > schedule_end {
-        tokio::time::sleep_until(tokio::time::Instant::from_std(measure_end)).await;
-    }
+            let is_warmup = intended_at < measure_start;
+            if !is_warmup && !measure_started {
+                measure_started = true;
+                cpu_before = read_process_cpu();
+                cpu_before_at = Instant::now();
+            }
 
-    // Sample loadgen CPU right at the measurement-window boundary (before
-    // draining slow in-flight requests) so idle wait during `drain_timeout`
-    // never dilutes CPU saturation detection.
-    let cpu_after = read_process_cpu();
-    let cpu_after_at = Instant::now();
+            if !dispatch_one_arrival(
+                &selector,
+                &workloads,
+                &names,
+                &config,
+                &metrics,
+                &budget,
+                &semaphore,
+                &cancel_rx,
+                seq,
+                intended_at,
+                is_warmup,
+            ) {
+                stopped_by_byte_cap = true;
+                break;
+            }
 
-    // Wait for all in-flight tasks up to `drain_timeout` so tail latencies are not truncated.
-    let permits_needed = config.max_in_flight as u32;
-    let drained =
-        tokio::time::timeout(config.drain_timeout, semaphore.acquire_many(permits_needed)).await;
-    if drained.is_err() {
-        let _ = cancel_tx.send(true);
-        let _ = tokio::time::timeout(
-            Duration::from_millis(250),
-            semaphore.acquire_many(permits_needed),
+            seq = seq.saturating_add(1);
+        }
+
+        schedule_end = Instant::now();
+        // On normal completion, keep the measurement window open until `measure_end`
+        // before sampling post-measurement CPU and starting the post-window drain
+        // grace period (so low-rate requests are not canceled mid-window, while
+        // early byte-cap stops still drain immediately).
+        if !stopped_by_byte_cap && measure_end > schedule_end {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(measure_end)).await;
+        }
+
+        // Sample loadgen CPU right at the measurement-window boundary (before
+        // draining slow in-flight requests) so idle wait during `drain_timeout`
+        // never dilutes CPU saturation detection.
+        cpu_after = read_process_cpu();
+        cpu_after_at = Instant::now();
+
+        // Wait for all in-flight tasks up to `drain_timeout` so tail latencies are not truncated.
+        drain_in_flight(
+            &semaphore,
+            config.max_in_flight,
+            config.drain_timeout,
+            &cancel_tx,
         )
         .await;
     }

@@ -20,9 +20,9 @@ use crate::harness_config::{
 };
 use crate::netns_runner::{
     ContaminationThresholds, DEFAULT_ENDPOINT_QDISC, DEFAULT_SERVER_IP, LocalNetns,
-    LocalNetnsConfig, TrialExecutionSpec, allocate_byte_budget, build_loadgen_args,
-    detect_host_allowed_cpus, probe_ready_once, run_local_netns_trial, split_qdisc_and_sysctls,
-    validate_qdisc_name,
+    LocalNetnsConfig, TrialExecutionSpec, WorkloadPrivilegePolicy, allocate_byte_budget,
+    build_loadgen_args, detect_host_allowed_cpus, probe_ready_once, run_local_netns_trial,
+    split_qdisc_and_sysctls, validate_qdisc_name, validate_supported_ready_probe,
 };
 use crate::provider::{
     DEFAULT_NETNS_PREFIX, NodeHandle, NodeRole, Provider, ProviderError, ProvisionedNodes,
@@ -398,6 +398,16 @@ pub struct RunArgs {
     /// Prefix privileged `ip`/`tc`/`sysctl` commands with `sudo -n`.
     #[arg(long)]
     pub sudo: bool,
+
+    /// Drop privileges inside `ip netns exec` to explicit non-root `UID:GID`
+    /// before launching trial workloads (default: invoking non-root user).
+    #[arg(long, value_name = "UID:GID")]
+    pub run_as: Option<String>,
+
+    /// Explicitly permit running trial workloads as UID 0 when invoked as pure
+    /// root without `--run-as` (intended only for isolated root-only containers).
+    #[arg(long)]
+    pub allow_root_workload: bool,
 
     /// Path to `tokio-tune-loadgen` executable.
     #[arg(long, default_value = "tokio-tune-loadgen")]
@@ -777,6 +787,7 @@ fn run_env<W: Write>(args: EnvArgs, stdout: &mut W) -> Result<(), CliError> {
                 mtu: setup.mtu,
                 use_sudo: setup.sudo,
                 default_qdisc: setup.qdisc.clone(),
+                ..LocalNetnsConfig::default()
             })?;
 
             if setup.dry_run {
@@ -859,6 +870,7 @@ fn run_trial_cmd<W1: Write, W2: Write>(
     stderr: &mut W2,
 ) -> Result<(), CliError> {
     let harness = HarnessConfig::from_file(&args.config)?;
+    validate_supported_ready_probe(&harness.target.ready)?;
     let scenario = resolve_scenario(&harness.scenarios, args.scenario.as_deref())?.clone();
     let raw_sysctls = parse_sysctl_overrides(&args.sysctls)?;
     let (qdisc_from_sysctl, filtered_sysctls) = split_qdisc_and_sysctls(&raw_sysctls)?;
@@ -903,11 +915,45 @@ fn run_trial_cmd<W1: Write, W2: Write>(
     topology.mtu = args.mtu;
     topology.validate()?;
 
+    let privilege_policy = match (args.run_as.as_deref(), args.allow_root_workload) {
+        (Some(_), true) => {
+            return Err(CliError::Provider(ProviderError::InvalidInput {
+                field: "run_as".to_owned(),
+                reason: "`--run-as` and `--allow-root-workload` cannot be used together".to_owned(),
+            }));
+        }
+        (Some(spec), false) => {
+            let Some((uid_s, gid_s)) = spec.split_once(':') else {
+                return Err(CliError::Provider(ProviderError::InvalidInput {
+                    field: "run_as".to_owned(),
+                    reason: format!("expected numeric `UID:GID`, got `{spec}`"),
+                }));
+            };
+            let uid = uid_s.trim().parse::<u32>().map_err(|_| {
+                CliError::Provider(ProviderError::InvalidInput {
+                    field: "run_as".to_owned(),
+                    reason: format!("invalid numeric UID in `{spec}`"),
+                })
+            })?;
+            let gid = gid_s.trim().parse::<u32>().map_err(|_| {
+                CliError::Provider(ProviderError::InvalidInput {
+                    field: "run_as".to_owned(),
+                    reason: format!("invalid numeric GID in `{spec}`"),
+                })
+            })?;
+            WorkloadPrivilegePolicy::DropTo { uid, gid }
+        }
+        (None, true) => WorkloadPrivilegePolicy::AllowRoot,
+        (None, false) => WorkloadPrivilegePolicy::DropToInvoker,
+    };
+
     let provider = LocalNetns::new(LocalNetnsConfig {
         prefix: args.prefix.clone(),
         mtu: args.mtu,
         use_sudo: args.sudo,
         default_qdisc: effective_qdisc.clone(),
+        privilege_policy,
+        ..LocalNetnsConfig::default()
     })?;
 
     if args.dry_run {

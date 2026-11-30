@@ -19,15 +19,17 @@ use cargo_tokio_tune::harness_config::{
 };
 use cargo_tokio_tune::netns_runner::{
     ContaminationThresholds, DEFAULT_CLIENT_IP, DEFAULT_ENDPOINT_QDISC, DEFAULT_PATH_CLIENT_IP,
-    DEFAULT_PATH_SERVER_IP, DEFAULT_SERVER_IP, LoadgenAggregateMetrics, LoadgenLatencySummary,
-    LoadgenSummaryReport, LoadgenTelemetrySummary, LocalNetns, LocalNetnsConfig,
-    NetnsTopologyNames, ProcStatCpuDelta, ProcStatCpuSnapshot, SysctlScope, SysctlTransaction,
-    TrialAttemptObservation, TrialExecutionSpec, aggregate_loadgen_reports, allocate_byte_budget,
-    build_loadgen_args, build_netem_tc_args, classify_sysctl_scope, detect_host_allowed_cpus,
-    evaluate_contamination, evaluate_trial_observation, find_root_qdisc,
-    parse_cpus_allowed_list_from_status, parse_proc_stat_cpu, parse_tc_qdisc_stats,
-    probe_ready_once, read_host_proc_stat_cpu, run_trial_attempts_with_retries,
-    split_qdisc_and_sysctls, validate_netns_name, validate_qdisc_name, validate_sysctl_key,
+    DEFAULT_PATH_SERVER_IP, DEFAULT_SERVER_IP, LoadgenAggregateMetrics, LoadgenLatencyHistogram,
+    LoadgenLatencySummary, LoadgenSummaryReport, LoadgenTelemetrySummary, LocalNetns,
+    LocalNetnsConfig, NetnsTopologyNames, ProbeObservation, ProcStatCpuDelta, ProcStatCpuSnapshot,
+    SysctlScope, SysctlTransaction, TrialAttemptObservation, TrialExecutionSpec,
+    aggregate_loadgen_reports, allocate_byte_budget, build_loadgen_args, build_netem_tc_args,
+    classify_sysctl_scope, detect_host_allowed_cpus, evaluate_contamination,
+    evaluate_trial_observation, extract_target_host, find_root_qdisc,
+    parse_cpus_allowed_list_from_status, parse_proc_stat_cpu,
+    parse_proc_stat_state_and_start_ticks, parse_tc_qdisc_stats, probe_ready_once,
+    read_host_proc_stat_cpu, run_trial_attempts_with_retries, split_qdisc_and_sysctls,
+    validate_netns_name, validate_qdisc_name, validate_supported_ready_probe, validate_sysctl_key,
     validate_sysctl_value, verify_qdisc_trial,
 };
 use cargo_tokio_tune::provider::{
@@ -249,6 +251,10 @@ fn make_nstat_map(
 fn make_clean_loadgen_report(rate: f64, cpu_ratio: Option<f64>) -> LoadgenSummaryReport {
     LoadgenSummaryReport {
         target_rate_rps: rate,
+        configured_duration_ms: Some(5_000),
+        active_measure_duration_ms: Some(5_000),
+        warmup_requests: 100,
+        stopped_by_byte_cap: false,
         aggregate: LoadgenAggregateMetrics {
             scheduled: 1000,
             ok: 1000,
@@ -262,6 +268,7 @@ fn make_clean_loadgen_report(rate: f64, cpu_ratio: Option<f64>) -> LoadgenSummar
                 p999_ns: 12_000_000,
                 max_ns: 15_000_000,
             },
+            latency_histogram: None,
         },
         telemetry: LoadgenTelemetrySummary {
             cpu_available: cpu_ratio.is_some(),
@@ -325,8 +332,7 @@ fn make_clean_observation() -> TrialAttemptObservation {
             softirq: 20,
             steal: 15, // 10 / 2000 = 0.5% steal (< 2%)
         }),
-        probe_before: None,
-        probe_after: None,
+        probe: ProbeObservation::Unconfigured,
         server_proc_before: Some(make_transport_snapshot(
             "net:[4026532200]",
             500,
@@ -542,6 +548,7 @@ fn validators_for_qdisc_netns_and_sysctls() {
 
 #[test]
 fn local_netns_plan_and_provision_lan_and_cross_region_symmetric_bdp_limit() {
+    let lock_dir = temp_dir("locks-plan-provision");
     let (mock, log) = MockRunner::ok_all();
     let provider = LocalNetns::with_runner(
         LocalNetnsConfig {
@@ -549,6 +556,8 @@ fn local_netns_plan_and_provision_lan_and_cross_region_symmetric_bdp_limit() {
             mtu: 1500,
             use_sudo: false,
             default_qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
+            lock_dir: lock_dir.clone(),
+            ..LocalNetnsConfig::default()
         },
         mock,
     )
@@ -622,10 +631,12 @@ fn local_netns_plan_and_provision_lan_and_cross_region_symmetric_bdp_limit() {
     assert!(td_cmds.contains(&"ip netns del ci9-client".to_owned()));
     assert!(td_cmds.contains(&"ip netns del ci9-path".to_owned()));
     assert!(td_cmds.contains(&"ip netns del ci9-server".to_owned()));
+    let _ = std::fs::remove_dir_all(&lock_dir);
 }
 
 #[test]
 fn local_netns_provision_rollback_and_sch_netem_hint() {
+    let lock_dir = temp_dir("locks-rollback");
     let (mock, log) = MockRunner::with_responder(|req| {
         if req.args.iter().any(|a| a == "netem") {
             return Ok(ExecOutput {
@@ -640,7 +651,14 @@ fn local_netns_provision_rollback_and_sch_netem_hint() {
             stderr: String::new(),
         })
     });
-    let provider = LocalNetns::with_runner(LocalNetnsConfig::default(), mock).unwrap();
+    let provider = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            lock_dir: lock_dir.clone(),
+            ..LocalNetnsConfig::default()
+        },
+        mock,
+    )
+    .unwrap();
     let cross = default_scenarios().remove(1);
     let topo = TopologySpec::new("run-fail", vec![0], vec![1], cross);
     let err = provider.provision(&topo).unwrap_err();
@@ -658,10 +676,12 @@ fn local_netns_provision_rollback_and_sch_netem_hint() {
             "ip netns del tt-server"
         ]
     );
+    let _ = std::fs::remove_dir_all(&lock_dir);
 }
 
 #[test]
 fn local_netns_apply_scenario_unimpaired_and_teardown_errors() {
+    let lock_dir = temp_dir("locks-teardown-err");
     // Benign "Cannot delete qdisc" / "Cannot find device" tolerated
     let (mock_benign, _) = MockRunner::with_responder(|req| {
         if req.args.iter().any(|a| a == "del") {
@@ -677,7 +697,14 @@ fn local_netns_apply_scenario_unimpaired_and_teardown_errors() {
             stderr: String::new(),
         })
     });
-    let p_benign = LocalNetns::with_runner(LocalNetnsConfig::default(), mock_benign).unwrap();
+    let p_benign = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            lock_dir: lock_dir.clone(),
+            ..LocalNetnsConfig::default()
+        },
+        mock_benign,
+    )
+    .unwrap();
     let lan = default_scenarios().remove(0);
     p_benign.apply_scenario("tt", &lan, 1500).unwrap();
     p_benign.teardown_prefix("tt").unwrap();
@@ -694,6 +721,7 @@ fn local_netns_apply_scenario_unimpaired_and_teardown_errors() {
     let p_perm = LocalNetns::with_runner(
         LocalNetnsConfig {
             use_sudo: true,
+            lock_dir: lock_dir.clone(),
             ..LocalNetnsConfig::default()
         },
         mock_perm,
@@ -710,14 +738,21 @@ fn local_netns_apply_scenario_unimpaired_and_teardown_errors() {
     }
     let err2 = p_perm.apply_scenario("tt", &lan, 1500).unwrap_err();
     assert!(matches!(err2, ProviderError::CommandFailed { ref program, .. } if program == "sudo"));
+    let _ = std::fs::remove_dir_all(&lock_dir);
 }
 
 #[test]
 fn local_netns_wrap_node_exec_sudo_env_forwarding_and_provider_methods() {
+    use cargo_tokio_tune::netns_runner::WorkloadPrivilegePolicy;
+
     let (mock, log) = MockRunner::ok_all();
     let provider = LocalNetns::with_runner(
         LocalNetnsConfig {
             use_sudo: true,
+            privilege_policy: WorkloadPrivilegePolicy::DropTo {
+                uid: 1001,
+                gid: 1001,
+            },
             ..LocalNetnsConfig::default()
         },
         mock,
@@ -745,6 +780,14 @@ fn local_netns_wrap_node_exec_sudo_env_forwarding_and_provider_methods() {
             "netns",
             "exec",
             "tt-server",
+            "setpriv",
+            "--reuid",
+            "1001",
+            "--regid",
+            "1001",
+            "--clear-groups",
+            "--no-new-privs",
+            "--",
             "taskset",
             "-c",
             "0,1",
@@ -1238,6 +1281,7 @@ fn byte_budget_loadgen_args_and_aggregation() {
         driver: WorkloadDriver::Quinn,
         weight: 1.0,
         target: None,
+        server_name: None,
         payload: Some(PayloadSpec::fixed(16_384)),
         connections: Some(4),
         streams_per_conn: Some(8),
@@ -1263,6 +1307,11 @@ fn byte_budget_loadgen_args_and_aggregation() {
             .windows(2)
             .any(|w| w == ["--target", "10.200.2.2:4433"])
     );
+    assert!(
+        q_args
+            .windows(2)
+            .any(|w| w == ["--server-name", "10.200.2.2"])
+    );
     assert!(q_args.windows(2).any(|w| w == ["--ca-cert", "/tmp/ca.pem"]));
     assert!(q_args.windows(2).any(|w| w == ["--max-bytes", "1000000"]));
 
@@ -1271,6 +1320,7 @@ fn byte_budget_loadgen_args_and_aggregation() {
         driver: WorkloadDriver::Grpc,
         weight: 1.0,
         target: None,
+        server_name: None,
         payload: None,
         connections: None,
         streams_per_conn: None,
@@ -1301,6 +1351,7 @@ fn byte_budget_loadgen_args_and_aggregation() {
         driver: WorkloadDriver::Http1,
         weight: 1.0,
         target: None,
+        server_name: None,
         payload: None,
         connections: None,
         streams_per_conn: None,
@@ -1474,8 +1525,7 @@ fn trial_evaluation_and_retry_pipeline() {
     pb.transport = make_transport_snapshot("net:[4026532200]", 500, 500, 2, 100, 100, 0);
     pa.transport = make_transport_snapshot("net:[4026532200]", 1500, 1500, 2, 500, 500, 0);
     let mut probe_obs = make_clean_observation();
-    probe_obs.probe_before = Some(pb.clone());
-    probe_obs.probe_after = Some(pa.clone());
+    probe_obs.probe = ProbeObservation::configured(Ok(pb.clone()), Ok(pa.clone()));
     let probe_eval = evaluate_trial_observation(&spec, &fp, &probe_obs).unwrap();
     assert_eq!(probe_eval.record.status, TrialStatus::Valid);
     #[cfg(target_os = "linux")]
@@ -1485,22 +1535,23 @@ fn trial_evaluation_and_retry_pipeline() {
     let mut restart_obs = make_clean_observation();
     let mut pa_restarted = pa;
     pa_restarted.probe_instance_id = "restarted-instance".to_owned();
-    restart_obs.probe_before = Some(pb.clone());
-    restart_obs.probe_after = Some(pa_restarted);
+    restart_obs.probe = ProbeObservation::configured(Ok(pb.clone()), Ok(pa_restarted));
     let restart_eval = evaluate_trial_observation(&spec, &fp, &restart_obs).unwrap();
     assert!(matches!(
         restart_eval.record.status,
         TrialStatus::Discarded { ref reason } if reason.contains("in-process probe delta invalid")
     ));
 
-    // 4. Asymmetric probe (only before present) -> Discarded
+    // 4. Configured probe failed after trial -> Discarded preserving diagnostic
     let mut asym_obs = make_clean_observation();
-    asym_obs.probe_before = Some(pb);
-    asym_obs.probe_after = None;
+    asym_obs.probe =
+        ProbeObservation::configured(Ok(pb), Err("connection refused on probe.sock".to_owned()));
     let asym_eval = evaluate_trial_observation(&spec, &fp, &asym_obs).unwrap();
     assert!(matches!(
         asym_eval.record.status,
-        TrialStatus::Discarded { ref reason } if reason.contains("incomplete in-process probe")
+        TrialStatus::Discarded { ref reason }
+            if reason.contains("configured in-process probe failed after trial")
+                && reason.contains("connection refused on probe.sock")
     ));
 
     // 5. Qdisc 0 packets -> Discarded
@@ -2104,6 +2155,937 @@ fn run_local_netns_trial_validation_errors_and_cli_extra_flags() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn cleanup_stale_unix_socket_removes_dead_socket_and_rejects_live_or_non_socket() {
+    use cargo_tokio_tune::netns_runner::cleanup_stale_unix_socket;
+    use std::os::unix::net::UnixListener;
+
+    let dir = temp_dir("stale-sock");
+    let sock_path = dir.join("probe.sock");
+
+    // 1. Non-existent path -> Ok(false)
+    assert!(!cleanup_stale_unix_socket(&sock_path).unwrap());
+
+    // 2. Actively bound live Unix socket -> refused (Err) and left intact
+    let live_listener = UnixListener::bind(&sock_path).unwrap();
+    let live_err = cleanup_stale_unix_socket(&sock_path).unwrap_err();
+    assert!(live_err.to_string().contains("actively in use"));
+    assert!(sock_path.exists());
+
+    // 3. Drop listener without unlinking (simulates SIGKILL leaving stale socket) -> removed & rebindable
+    drop(live_listener);
+    assert!(sock_path.exists());
+    assert!(cleanup_stale_unix_socket(&sock_path).unwrap());
+    assert!(!sock_path.exists());
+    let _rebound = UnixListener::bind(&sock_path).expect("re-binding after stale cleanup succeeds");
+
+    // 4. Regular file -> refused (Err) and left intact
+    let regular = dir.join("regular.txt");
+    std::fs::write(&regular, b"keep me").unwrap();
+    assert!(cleanup_stale_unix_socket(&regular).is_err());
+    assert!(regular.exists());
+
+    // 5. Symlink pointing to a dead socket -> refused (never follows/removes symlinks)
+    let dead_target = dir.join("dead.sock");
+    {
+        let _l = UnixListener::bind(&dead_target).unwrap();
+    }
+    let link = dir.join("link.sock");
+    std::os::unix::fs::symlink(&dead_target, &link).unwrap();
+    assert!(cleanup_stale_unix_socket(&link).is_err());
+    assert!(dead_target.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn process_tree_guard_terminates_wrapper_and_descendants_without_stderr_deadlock() {
+    use cargo_tokio_tune::netns_runner::ProcessTreeGuard;
+    use std::time::Instant;
+
+    let dir = temp_dir("proc-tree");
+    let child_pid_file = dir.join("child.pid");
+    let script = format!(
+        "sleep 30 & echo $! > {}; echo wrapper_ready >&2; wait",
+        child_pid_file.display()
+    );
+    let req = ExecRequest::new("sh").args(["-c", &script]);
+    let mut guard = ProcessTreeGuard::spawn(&req, false).expect("spawn wrapper");
+    assert!(guard.pid() > 0);
+
+    // Wait briefly until the background `sleep 30` child has written its PID.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !child_pid_file.exists()
+        || std::fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "wrapper did not record child pid"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let child_pid: u32 = std::fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    thread::sleep(Duration::from_millis(30));
+
+    // Stopping the guard MUST kill both wrapper AND background `sleep 30` child
+    // (which inherited stderr!) without deadlocking in finish_stderr().
+    let stop_start = Instant::now();
+    guard.stop();
+    let elapsed = stop_start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "ProcessTreeGuard::stop took too long ({elapsed:?}), likely blocked on descendant stderr"
+    );
+    assert!(
+        guard.captured_stderr().contains("wrapper_ready"),
+        "expected captured stderr, got: {:?}",
+        guard.captured_stderr()
+    );
+
+    // Verify grandchild process is actually dead (`kill -0 <child_pid>` fails).
+    let still_alive = std::process::Command::new("kill")
+        .args(["-0", &child_pid.to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(
+        !still_alive,
+        "descendant pid {child_pid} survived ProcessTreeGuard::stop()"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn privilege_drop_policy_and_cli_run_as_flags() {
+    use cargo_tokio_tune::netns_runner::{
+        WorkloadPrivilegePolicy, parse_proc_status_uid_gid, resolve_workload_uid_gid_from,
+    };
+
+    let status = "Name:\tapi\nUid:\t1000\t1000\t1000\t1000\nGid:\t1001\t1001\t1001\t1001\n";
+    assert_eq!(parse_proc_status_uid_gid(status), Some((1000, 1001)));
+    assert_eq!(parse_proc_status_uid_gid("Name:\tapi\n"), None);
+
+    // Non-root invoker drops to current (uid, gid)
+    assert_eq!(
+        resolve_workload_uid_gid_from(
+            WorkloadPrivilegePolicy::DropToInvoker,
+            Some((1000, 1001)),
+            None
+        )
+        .unwrap(),
+        Some((1000, 1001))
+    );
+    // Root launched via sudo falls back to SUDO_UID/SUDO_GID
+    assert_eq!(
+        resolve_workload_uid_gid_from(
+            WorkloadPrivilegePolicy::DropToInvoker,
+            Some((0, 0)),
+            Some((1002, 1002))
+        )
+        .unwrap(),
+        Some((1002, 1002))
+    );
+    // Pure root without SUDO_UID fails closed
+    assert!(
+        resolve_workload_uid_gid_from(WorkloadPrivilegePolicy::DropToInvoker, Some((0, 0)), None)
+            .is_err()
+    );
+    // Explicit DropTo requires uid > 0
+    assert_eq!(
+        resolve_workload_uid_gid_from(
+            WorkloadPrivilegePolicy::DropTo {
+                uid: 65534,
+                gid: 65534
+            },
+            Some((0, 0)),
+            None
+        )
+        .unwrap(),
+        Some((65534, 65534))
+    );
+    assert!(
+        resolve_workload_uid_gid_from(
+            WorkloadPrivilegePolicy::DropTo { uid: 0, gid: 0 },
+            Some((0, 0)),
+            None
+        )
+        .is_err()
+    );
+    // Explicit AllowRoot opts out of privilege drop
+    assert_eq!(
+        resolve_workload_uid_gid_from(WorkloadPrivilegePolicy::AllowRoot, Some((0, 0)), None)
+            .unwrap(),
+        None
+    );
+
+    // LocalNetns::with_runner rejects DropTo { uid: 0 }
+    let (mock, _) = MockRunner::ok_all();
+    assert!(
+        LocalNetns::with_runner(
+            LocalNetnsConfig {
+                privilege_policy: WorkloadPrivilegePolicy::DropTo { uid: 0, gid: 1000 },
+                ..LocalNetnsConfig::default()
+            },
+            mock,
+        )
+        .is_err()
+    );
+
+    // AllowRoot skips setpriv wrapper inside netns
+    let (mock_root, _) = MockRunner::ok_all();
+    let p_root = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            privilege_policy: WorkloadPrivilegePolicy::AllowRoot,
+            ..LocalNetnsConfig::default()
+        },
+        mock_root,
+    )
+    .unwrap();
+    let ns_node = NodeHandle {
+        id: "tt-server".to_owned(),
+        role: NodeRole::Server,
+        address: DEFAULT_SERVER_IP.to_owned(),
+        namespace: Some("tt-server".to_owned()),
+        interface: Some("tt-s".to_owned()),
+        allowed_cpus: vec![0],
+        metadata: BTreeMap::new(),
+    };
+    let w_root = p_root
+        .wrap_node_exec(&ns_node, &ExecRequest::new("/bin/app"))
+        .unwrap();
+    assert!(!w_root.args.iter().any(|a| a == "setpriv"));
+
+    // CLI --run-as and --allow-root-workload validation
+    let dir = temp_dir("cli-run-as");
+    let cfg_path = dir.join("tokio-tune.toml");
+    std::fs::write(&cfg_path, SAMPLE_HARNESS_TOML).unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "run",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--run-as",
+            "1001:1001",
+            "--dry-run",
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "run",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--allow-root-workload",
+            "--dry-run",
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+
+    // Reject uid=0, malformed --run-as, and conflicting --run-as + --allow-root-workload
+    for bad_args in [
+        vec!["--run-as", "0:1000"],
+        vec!["--run-as", "notauid"],
+        vec!["--run-as", "abc:1000"],
+        vec!["--run-as", "1000:abc"],
+        vec!["--run-as", "1000:1000", "--allow-root-workload"],
+    ] {
+        let mut argv = vec![
+            "cargo-tokio-tune",
+            "run",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--dry-run",
+        ];
+        argv.extend(bad_args);
+        assert!(run_with_args(argv, &mut out, &mut err).is_err());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn barrier_helpers_append_args_and_detect_ready_early_exit_and_timeout() {
+    use cargo_tokio_tune::netns_runner::{
+        BarrierWaitStatus, append_loadgen_barrier_args, wait_for_barrier_files,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = temp_dir("barrier-helpers");
+    let w = dir.join("w0.done");
+    let g = dir.join("measure.go");
+    let d = dir.join("m0.done");
+
+    let mut args = vec!["--driver".to_owned(), "http1".to_owned()];
+    append_loadgen_barrier_args(&mut args, &w, &g, &d);
+    assert!(
+        args.windows(2)
+            .any(|p| p[0] == "--warmup-done-file" && p[1] == w.display().to_string())
+    );
+    assert!(
+        args.windows(2)
+            .any(|p| p[0] == "--measure-go-file" && p[1] == g.display().to_string())
+    );
+    assert!(
+        args.windows(2)
+            .any(|p| p[0] == "--measure-done-file" && p[1] == d.display().to_string())
+    );
+
+    let flag = Arc::new(AtomicBool::new(false));
+    // 1. Timeout when marker never appears
+    assert_eq!(
+        wait_for_barrier_files(
+            std::slice::from_ref(&w),
+            std::slice::from_ref(&flag),
+            Duration::from_millis(20),
+        ),
+        BarrierWaitStatus::TimedOut
+    );
+    // 2. WorkerExitedEarly when worker flag is set before marker appears
+    flag.store(true, Ordering::Release);
+    assert_eq!(
+        wait_for_barrier_files(
+            std::slice::from_ref(&w),
+            std::slice::from_ref(&flag),
+            Duration::from_millis(50),
+        ),
+        BarrierWaitStatus::WorkerExitedEarly
+    );
+    // 3. AllReady once marker exists
+    flag.store(false, Ordering::Release);
+    std::fs::write(&w, b"ok\n").unwrap();
+    assert_eq!(
+        wait_for_barrier_files(
+            std::slice::from_ref(&w),
+            std::slice::from_ref(&flag),
+            Duration::from_millis(50),
+        ),
+        BarrierWaitStatus::AllReady
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aggregate_loadgen_reports_computes_combined_distribution_percentiles() {
+    // 1. Summary-only exact reproducer: 1,000 requests at 1 ms + 1 request at 100 ms.
+    //    Mixed p50 and p99 MUST be 1 ms (not 100 ms!), while max is 100 ms.
+    let mut fast = make_clean_loadgen_report(1000.0, Some(0.20));
+    fast.aggregate.scheduled = 1000;
+    fast.aggregate.ok = 1000;
+    fast.aggregate.latency = LoadgenLatencySummary {
+        p50_ns: 1_000_000,
+        p90_ns: 1_000_000,
+        p95_ns: 1_000_000,
+        p99_ns: 1_000_000,
+        p999_ns: 1_000_000,
+        max_ns: 1_000_000,
+    };
+
+    let mut slow_one = make_clean_loadgen_report(1.0, Some(0.05));
+    slow_one.aggregate.scheduled = 1;
+    slow_one.aggregate.ok = 1;
+    slow_one.aggregate.latency = LoadgenLatencySummary {
+        p50_ns: 100_000_000,
+        p90_ns: 100_000_000,
+        p95_ns: 100_000_000,
+        p99_ns: 100_000_000,
+        p999_ns: 100_000_000,
+        max_ns: 100_000_000,
+    };
+
+    let summary_combined = aggregate_loadgen_reports(&[fast.clone(), slow_one.clone()]).unwrap();
+    assert_eq!(summary_combined.completed_requests, 1001);
+    assert_eq!(summary_combined.latency.p50_ns, 1_000_000);
+    assert_eq!(summary_combined.latency.p90_ns, 1_000_000);
+    assert_eq!(summary_combined.latency.p95_ns, 1_000_000);
+    assert_eq!(summary_combined.latency.p99_ns, 1_000_000);
+    assert_eq!(summary_combined.latency.p999_ns, 1_000_000);
+    assert_eq!(summary_combined.latency.max_ns, 100_000_000);
+
+    // 2. Lossless sparse HDR histogram merge across workloads.
+    let mut fast_hist = fast.clone();
+    fast_hist.aggregate.latency_histogram = Some(LoadgenLatencyHistogram {
+        sig_digits: 3,
+        max_value_ns: 600_000_000_000,
+        total_count: 1000,
+        min_ns: 1_000_000,
+        max_ns: 1_000_000,
+        bins: vec![(999_936, 1_000_447, 1000)],
+    });
+    let mut slow_hist = slow_one.clone();
+    slow_hist.aggregate.latency_histogram = Some(LoadgenLatencyHistogram {
+        sig_digits: 3,
+        max_value_ns: 600_000_000_000,
+        total_count: 1,
+        min_ns: 100_000_000,
+        max_ns: 100_000_000,
+        bins: vec![(99_942_400, 100_007_935, 1)],
+    });
+
+    let hist_combined = aggregate_loadgen_reports(&[fast_hist.clone(), slow_hist.clone()]).unwrap();
+    assert_eq!(hist_combined.latency.p50_ns, 1_000_447);
+    assert_eq!(hist_combined.latency.p99_ns, 1_000_447);
+    assert_eq!(hist_combined.latency.max_ns, 100_000_000);
+
+    // 3. Mixed histogram + summary-only report combines cleanly by request count.
+    let mixed_combined = aggregate_loadgen_reports(&[fast_hist.clone(), slow_one]).unwrap();
+    assert_eq!(mixed_combined.latency.p50_ns, 1_000_000);
+    assert_eq!(mixed_combined.latency.p99_ns, 1_000_000);
+    assert_eq!(mixed_combined.latency.max_ns, 100_000_000);
+
+    // 4. Zero-ok workload contributes zero weight and does not distort percentiles.
+    let mut zero_ok = make_clean_loadgen_report(0.0, Some(0.05));
+    zero_ok.aggregate.scheduled = 10;
+    zero_ok.aggregate.ok = 0;
+    zero_ok.aggregate.error_rate = 1.0;
+    zero_ok.aggregate.latency.p99_ns = 999_000_000;
+    let with_zero = aggregate_loadgen_reports(&[fast, zero_ok]).unwrap();
+    assert_eq!(with_zero.latency.p99_ns, 1_000_000);
+
+    // 5. Corrupt sparse histogram (bin sum != total_count) fails closed.
+    let mut bad_hist = fast_hist;
+    bad_hist
+        .aggregate
+        .latency_histogram
+        .as_mut()
+        .unwrap()
+        .total_count = 999;
+    assert!(aggregate_loadgen_reports(&[bad_hist, slow_hist]).is_err());
+}
+
+#[test]
+fn trial_evaluation_discards_byte_capped_and_zero_measurement_runs_without_retrying() {
+    let spec = make_trial_spec();
+    let fp = HostFingerprint::detect();
+
+    // 1. Exact reproducer: byte cap hit during warmup (valid qdisc traffic,
+    //    stopped_by_byte_cap=true, active_measure_duration_ms=0, scheduled=0, error_rate=0.0).
+    let mut cap_warmup = make_clean_observation();
+    cap_warmup.loadgen_reports = vec![LoadgenSummaryReport {
+        target_rate_rps: 1000.0,
+        configured_duration_ms: Some(5_000),
+        active_measure_duration_ms: Some(0),
+        warmup_requests: 50,
+        stopped_by_byte_cap: true,
+        aggregate: LoadgenAggregateMetrics {
+            scheduled: 0,
+            ok: 0,
+            goodput_rps: 0.0,
+            error_rate: 0.0,
+            latency: LoadgenLatencySummary {
+                p50_ns: 0,
+                p90_ns: 0,
+                p95_ns: 0,
+                p99_ns: 0,
+                p999_ns: 0,
+                max_ns: 0,
+            },
+            latency_histogram: None,
+        },
+        telemetry: LoadgenTelemetrySummary {
+            cpu_available: true,
+            cpu_saturation_ratio: Some(0.10),
+            saturated: false,
+            saturation_reasons: Vec::new(),
+        },
+    }];
+
+    let eval = evaluate_trial_observation(&spec, &fp, &cap_warmup).unwrap();
+    assert!(!eval.retryable, "byte-capped stop must not be retried");
+    match &eval.record.status {
+        TrialStatus::Discarded { reason } => {
+            assert!(
+                reason.contains("stopped_by_byte_cap"),
+                "expected byte-cap reason, got: {reason}"
+            );
+            assert!(
+                reason.contains("0ms"),
+                "expected zero active duration reason, got: {reason}"
+            );
+            assert!(
+                reason.contains("0 requests"),
+                "expected zero scheduled reason, got: {reason}"
+            );
+        }
+        other => panic!("expected Discarded for warmup byte-cap stop, got {other:?}"),
+    }
+
+    // run_trial_attempts_with_retries must stop after 1 attempt without burning egress on retries.
+    let mut calls = 0usize;
+    let outcome = run_trial_attempts_with_retries(3, |_| {
+        calls += 1;
+        evaluate_trial_observation(&spec, &fp, &cap_warmup)
+    })
+    .unwrap();
+    assert_eq!(calls, 1, "must not retry a non-retryable byte-cap discard");
+    assert_eq!(outcome.attempts.len(), 1);
+    assert!(matches!(
+        outcome.record.status,
+        TrialStatus::Discarded { .. }
+    ));
+
+    // 2. Mid-measurement byte cap stop (scheduled > 0, active_measure_duration_ms > 0) -> Discarded.
+    let mut mid_cap = make_clean_observation();
+    mid_cap.loadgen_reports[0].stopped_by_byte_cap = true;
+    mid_cap.loadgen_reports[0].active_measure_duration_ms = Some(400);
+    let mid_eval = evaluate_trial_observation(&spec, &fp, &mid_cap).unwrap();
+    assert!(!mid_eval.retryable);
+    assert!(matches!(
+        mid_eval.record.status,
+        TrialStatus::Discarded { ref reason } if reason.contains("stopped_by_byte_cap")
+    ));
+
+    // 3. Zero scheduled requests without byte cap -> Discarded (retryable).
+    let mut zero_sched = make_clean_observation();
+    zero_sched.loadgen_reports[0].aggregate.scheduled = 0;
+    zero_sched.loadgen_reports[0].aggregate.ok = 0;
+    zero_sched.loadgen_reports[0].active_measure_duration_ms = Some(0);
+    let zero_eval = evaluate_trial_observation(&spec, &fp, &zero_sched).unwrap();
+    assert!(zero_eval.retryable);
+    assert!(matches!(
+        zero_eval.record.status,
+        TrialStatus::Discarded { ref reason } if reason.contains("0ms") && reason.contains("0 requests")
+    ));
+}
+
+#[test]
+fn local_netns_prefix_ownership_lock_prevents_clobber_and_rolls_back_only_created_resources() {
+    let lock_dir = temp_dir("locks-ownership");
+    let lan = default_scenarios().remove(0);
+
+    // 1. First run acquires ownership of default prefix `tt`.
+    let (mock_a, log_a) = MockRunner::ok_all();
+    let prov_a = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            lock_dir: lock_dir.clone(),
+            ..LocalNetnsConfig::default()
+        },
+        mock_a,
+    )
+    .unwrap();
+    let topo_a = TopologySpec::new("run-a", vec![0], vec![1], lan.clone());
+    prov_a.provision(&topo_a).unwrap();
+    // Provisioning must NOT blindly run upfront `ip link del` / `ip netns del`.
+    let a_cmds: Vec<String> = log_a.lock().unwrap().iter().map(cmd_str).collect();
+    assert!(
+        !a_cmds.iter().any(|c| c.contains(" del ")),
+        "provision must not blindly delete existing namespaces/devices up front: {a_cmds:?}"
+    );
+
+    // 2. Second concurrent run on the SAME prefix `tt` with distinct run_id fails with Conflict
+    //    and runs ZERO ip/tc commands (preserving run-a's live topology).
+    let (mock_b, log_b) = MockRunner::ok_all();
+    let prov_b = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            lock_dir: lock_dir.clone(),
+            ..LocalNetnsConfig::default()
+        },
+        mock_b,
+    )
+    .unwrap();
+    let topo_b = TopologySpec::new("run-b", vec![0], vec![1], lan.clone());
+    let conflict = prov_b.provision(&topo_b).unwrap_err();
+    assert!(
+        matches!(conflict, ProviderError::Conflict { ref resource, .. } if resource == "tt"),
+        "expected Conflict on prefix tt, got {conflict:?}"
+    );
+    assert!(
+        log_b.lock().unwrap().is_empty(),
+        "conflicting second provision must not execute any ip/tc command"
+    );
+
+    // Second run also cannot tear down run-a's live prefix.
+    assert!(matches!(
+        prov_b.teardown("run-b"),
+        Err(ProviderError::Conflict { .. })
+    ));
+    assert!(matches!(
+        prov_b.teardown_prefix("tt"),
+        Err(ProviderError::Conflict { .. })
+    ));
+    assert!(log_b.lock().unwrap().is_empty());
+
+    // Owner run-a tears down cleanly and releases the lockfile.
+    prov_a.teardown("run-a").unwrap();
+    assert!(!lock_dir.join("tt.lock").exists());
+
+    // 3. Partial rollback: if `ip netns add tt-path` fails because `tt-path` already existed,
+    //    rollback deletes ONLY `tt-client` (created by this attempt) and leaves `tt-path`/`tt-server` alone.
+    let (mock_partial, log_partial) = MockRunner::with_responder(|req| {
+        if cmd_str(req) == "ip netns add tt-path" {
+            return Ok(ExecOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Cannot create namespace file \"/run/netns/tt-path\": File exists"
+                    .to_owned(),
+            });
+        }
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    });
+    let prov_partial = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            lock_dir: lock_dir.clone(),
+            ..LocalNetnsConfig::default()
+        },
+        mock_partial,
+    )
+    .unwrap();
+    let topo_p = TopologySpec::new("run-partial", vec![0], vec![1], lan.clone());
+    assert!(prov_partial.provision(&topo_p).is_err());
+    let partial_cmds: Vec<String> = log_partial.lock().unwrap().iter().map(cmd_str).collect();
+    assert_eq!(
+        partial_cmds,
+        vec![
+            "ip netns add tt-client",
+            "ip netns add tt-path",
+            "ip netns del tt-client",
+        ],
+        "rollback must delete ONLY the namespace created by this attempt"
+    );
+    assert!(
+        !lock_dir.join("tt.lock").exists(),
+        "failed provision must release its prefix lock"
+    );
+
+    // 4. Partial rollback on 2nd veth pair creation deletes ONLY the 1st root veth + 3 created namespaces.
+    let (mock_veth, log_veth) = MockRunner::with_responder(|req| {
+        if cmd_str(req).starts_with("ip link add tt-s ") {
+            return Ok(ExecOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "RTNETLINK answers: File exists".to_owned(),
+            });
+        }
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    });
+    let prov_veth = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            lock_dir: lock_dir.clone(),
+            ..LocalNetnsConfig::default()
+        },
+        mock_veth,
+    )
+    .unwrap();
+    let topo_v = TopologySpec::new("run-veth", vec![0], vec![1], lan.clone());
+    assert!(prov_veth.provision(&topo_v).is_err());
+    let veth_cmds: Vec<String> = log_veth.lock().unwrap().iter().map(cmd_str).collect();
+    let dels: Vec<&String> = veth_cmds.iter().filter(|c| c.contains(" del ")).collect();
+    assert_eq!(
+        dels,
+        vec![
+            &"ip link del tt-c".to_owned(),
+            &"ip netns del tt-client".to_owned(),
+            &"ip netns del tt-path".to_owned(),
+            &"ip netns del tt-server".to_owned(),
+        ]
+    );
+
+    // 5. Stale lockfile from a provably dead PID is cleanly reclaimed on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        let stale_json = serde_json::json!({
+            "prefix": "tt",
+            "run_id": "crashed-run",
+            "pid": dead_pid,
+            "proc_start_ticks": 1u64
+        });
+        std::fs::write(lock_dir.join("tt.lock"), stale_json.to_string()).unwrap();
+
+        let (mock_reclaim, _) = MockRunner::ok_all();
+        let prov_reclaim = LocalNetns::with_runner(
+            LocalNetnsConfig {
+                lock_dir: lock_dir.clone(),
+                ..LocalNetnsConfig::default()
+            },
+            mock_reclaim,
+        )
+        .unwrap();
+        let topo_r = TopologySpec::new("run-reclaim", vec![0], vec![1], lan);
+        prov_reclaim
+            .provision(&topo_r)
+            .expect("stale dead-PID lockfile should be reclaimed");
+        prov_reclaim.teardown("run-reclaim").unwrap();
+    }
+
+    // 6. Verify /proc/<pid>/stat parser handles spaces and parentheses inside comm.
+    let sample_stat =
+        "1234 (my (weird) proc) S 1 1234 1234 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654 100 10";
+    assert_eq!(
+        parse_proc_stat_state_and_start_ticks(sample_stat),
+        Some(('S', 987_654))
+    );
+
+    let _ = std::fs::remove_dir_all(&lock_dir);
+}
+
+#[test]
+fn configured_probe_read_failure_discards_trial_with_original_diagnostic() {
+    let spec = make_trial_spec();
+    let fp = HostFingerprint::detect();
+
+    // 1. Both before and after configured probe reads failed, while `/proc/net`
+    //    fallback counters are clean -> MUST discard with both diagnostics, NEVER
+    //    silently degrade to no-probe `/proc/net` fallback.
+    let mut both_fail = make_clean_observation();
+    both_fail.probe = ProbeObservation::configured(
+        Err("failed to fetch probe snapshot before: No such file or directory".to_owned()),
+        Err("failed to fetch probe snapshot after: Connection refused".to_owned()),
+    );
+    let eval_both = evaluate_trial_observation(&spec, &fp, &both_fail).unwrap();
+    assert!(eval_both.record.server_cpu_secs.is_none());
+    match &eval_both.record.status {
+        TrialStatus::Discarded { reason } => {
+            assert!(
+                reason.contains("No such file or directory"),
+                "missing before error diagnostic: {reason}"
+            );
+            assert!(
+                reason.contains("Connection refused"),
+                "missing after error diagnostic: {reason}"
+            );
+        }
+        other => {
+            panic!("expected Discarded when configured probe failed both reads, got {other:?}")
+        }
+    }
+
+    // 2. Before failed, after succeeded -> Discarded preserving before diagnostic.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let probe = Probe::new(rt.handle().clone());
+    let snap = probe.snapshot();
+    let mut before_fail = make_clean_observation();
+    before_fail.probe =
+        ProbeObservation::configured(Err("probe socket permission denied".to_owned()), Ok(snap));
+    let eval_before = evaluate_trial_observation(&spec, &fp, &before_fail).unwrap();
+    assert!(matches!(
+        eval_before.record.status,
+        TrialStatus::Discarded { ref reason }
+            if reason.contains("configured in-process probe failed before trial")
+                && reason.contains("probe socket permission denied")
+    ));
+}
+
+#[test]
+fn quinn_server_name_config_and_extract_target_host() {
+    assert_eq!(
+        extract_target_host("10.200.2.2:4433").as_deref(),
+        Some("10.200.2.2")
+    );
+    assert_eq!(
+        extract_target_host("[fd00::2]:4433").as_deref(),
+        Some("fd00::2")
+    );
+    assert_eq!(
+        extract_target_host("api.internal:4433").as_deref(),
+        Some("api.internal")
+    );
+    assert_eq!(
+        extract_target_host("https://svc.example.com:8443/v1").as_deref(),
+        Some("svc.example.com")
+    );
+    assert_eq!(extract_target_host("   "), None);
+
+    // Explicit `server_name` in TOML config parses and overrides target-derived name.
+    let toml_with_sn = r#"
+[target]
+run = "/bin/echo target"
+ready = { tcp = "10.200.2.2:8080" }
+
+[[workload]]
+name = "quic"
+driver = "quinn"
+target = "10.200.2.2:4433"
+server_name = "quic.internal"
+
+[[scenario]]
+name = "lan"
+netem = {}
+
+[slo]
+p99 = "200ms"
+max_error_rate = "0.1%"
+"#;
+    let harness = HarnessConfig::from_toml_str(toml_with_sn).unwrap();
+    assert_eq!(
+        harness.workloads[0].server_name.as_deref(),
+        Some("quic.internal")
+    );
+    let explicit_args = build_loadgen_args(
+        &harness.workloads[0],
+        100.0,
+        Duration::from_secs(5),
+        Duration::ZERO,
+        DEFAULT_SERVER_IP,
+        Some(Path::new("/tmp/ca.pem")),
+        None,
+    )
+    .unwrap();
+    assert!(
+        explicit_args
+            .windows(2)
+            .any(|w| w == ["--server-name", "quic.internal"])
+    );
+
+    // Omitted `server_name` derives from explicit IP target (`10.200.2.2:4433` -> `10.200.2.2`).
+    let mut derived_w = harness.workloads[0].clone();
+    derived_w.server_name = None;
+    let derived_args = build_loadgen_args(
+        &derived_w,
+        100.0,
+        Duration::from_secs(5),
+        Duration::ZERO,
+        "10.0.0.99",
+        Some(Path::new("/tmp/ca.pem")),
+        None,
+    )
+    .unwrap();
+    assert!(
+        derived_args
+            .windows(2)
+            .any(|w| w == ["--server-name", "10.200.2.2"])
+    );
+
+    // Whitespace or empty `server_name` fails config validation.
+    let bad_sn = toml_with_sn.replace("quic.internal", "bad name");
+    assert!(HarnessConfig::from_toml_str(&bad_sn).is_err());
+    let empty_sn = toml_with_sn.replace("quic.internal", "   ");
+    assert!(HarnessConfig::from_toml_str(&empty_sn).is_err());
+}
+
+#[test]
+fn https_ready_probe_rejected_immediately_before_provision_or_spawn() {
+    use cargo_tokio_tune::netns_runner::run_local_netns_trial;
+    use cargo_tokio_tune::provider::ProvisionedNodes;
+
+    let https_probe = ReadyProbe::Http("https://10.200.2.2:8443/healthz".to_owned());
+    assert!(matches!(
+        validate_supported_ready_probe(&https_probe),
+        Err(ProviderError::Unsupported { .. })
+    ));
+    assert!(
+        validate_supported_ready_probe(&ReadyProbe::Http(
+            "http://10.200.2.2:8080/healthz".to_owned()
+        ))
+        .is_ok()
+    );
+
+    let https_toml = r#"
+[target]
+run = "/bin/sleep 60"
+ready = { http = "https://10.200.2.2:8443/healthz" }
+ready_timeout = "30s"
+
+[[workload]]
+name = "http"
+driver = "http1"
+
+[[scenario]]
+name = "lan"
+netem = {}
+
+[slo]
+p99 = "200ms"
+max_error_rate = "0.1%"
+"#;
+    let harness = HarnessConfig::from_toml_str(https_toml).unwrap();
+    let provider = LocalNetns::new(LocalNetnsConfig::default()).unwrap();
+    let nodes = ProvisionedNodes {
+        run_id: "r-https".to_owned(),
+        server: NodeHandle {
+            id: "tt-server".to_owned(),
+            role: NodeRole::Server,
+            address: DEFAULT_SERVER_IP.to_owned(),
+            namespace: Some("tt-server".to_owned()),
+            interface: Some("tt-s".to_owned()),
+            allowed_cpus: vec![0],
+            metadata: BTreeMap::from([("prefix".to_owned(), "tt".to_owned())]),
+        },
+        clients: vec![NodeHandle {
+            id: "tt-client".to_owned(),
+            role: NodeRole::Client,
+            address: DEFAULT_CLIENT_IP.to_owned(),
+            namespace: Some("tt-client".to_owned()),
+            interface: Some("tt-c".to_owned()),
+            allowed_cpus: vec![1],
+            metadata: BTreeMap::from([("prefix".to_owned(), "tt".to_owned())]),
+        }],
+        router: None,
+    };
+    let mut spec = make_trial_spec();
+    spec.scenario_name = "lan".to_owned();
+
+    // 1. Direct `run_local_netns_trial` fails immediately with `Unsupported` (not after 30s timeout).
+    let start = std::time::Instant::now();
+    let err = run_local_netns_trial(&provider, &harness, &nodes, &spec).unwrap_err();
+    assert!(
+        matches!(err, ProviderError::Unsupported { .. }),
+        "expected Unsupported for https:// ready probe, got {err:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "must reject unsupported https:// ready probe immediately, took {:?}",
+        start.elapsed()
+    );
+
+    // 2. CLI `cargo tokio-tune run` rejects `https://` ready probe before provisioning or dry-run.
+    let dir = temp_dir("https-ready-cli");
+    let cfg_path = dir.join("tokio-tune.toml");
+    std::fs::write(&cfg_path, https_toml).unwrap();
+    let mut out = Vec::new();
+    let mut err_buf = Vec::new();
+    let cli_err = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "run",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--provision",
+        ],
+        &mut out,
+        &mut err_buf,
+    )
+    .unwrap_err();
+    assert!(
+        cli_err.to_string().contains("plaintext `http://`"),
+        "expected clear https:// rejection before provision, got: {cli_err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ============================================================================
 // 8. Privileged Linux 3-netns integration test against `examples/ref-server`
 // ============================================================================
@@ -2203,6 +3185,7 @@ max_error_rate = "5%"
         mtu: 1500,
         use_sudo,
         default_qdisc: "fq".to_owned(),
+        ..LocalNetnsConfig::default()
     })
     .unwrap();
 

@@ -9,7 +9,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +31,7 @@ use crate::provider::{
     CommandRunner, CostEstimate, DEFAULT_NETNS_PREFIX, ExecOutput, ExecRequest, FileTransfer,
     MAX_LINK_MTU, MIN_LINK_MTU, NodeHandle, NodeRole, Provider, ProviderError, ProvisionedNodes,
     SystemCommandRunner, TopologySpec, format_cpu_list, invalid_input, split_command_line,
-    validate_netns_prefix,
+    terminate_child_process_tree, validate_netns_prefix,
 };
 use crate::stats::{
     AbOrder, CrossCheckPolicy, LatencyPercentiles, NetworkHealthInput, Regime,
@@ -1074,6 +1075,106 @@ fn write_sysctl_value<R: CommandRunner + ?Sized>(
 // `LocalNetns` Provider implementation (§8, §10.2)
 // ============================================================================
 
+/// Privilege-dropping policy applied after `ip netns exec` enters a network
+/// namespace privileged and before launching trial workloads (`[target].run`,
+/// `tokio-tune-loadgen`, and readiness probes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum WorkloadPrivilegePolicy {
+    /// Drop to the invoking non-root `(uid, gid)` (detected from
+    /// `/proc/self/status`, or `SUDO_UID`/`SUDO_GID` when launched via `sudo`).
+    /// Fails closed when running as pure UID 0 with no non-root invoker.
+    #[default]
+    DropToInvoker,
+    /// Drop explicitly to the non-root `(uid, gid)` via `setpriv` (`uid > 0`).
+    DropTo {
+        /// Target non-root numeric user ID.
+        uid: u32,
+        /// Target numeric group ID.
+        gid: u32,
+    },
+    /// Explicitly permit running workloads without dropping UID 0 (only for
+    /// isolated root-only containers).
+    AllowRoot,
+}
+
+/// Parse real `(uid, gid)` from Linux `/proc/self/status` text.
+#[must_use]
+pub fn parse_proc_status_uid_gid(raw: &str) -> Option<(u32, u32)> {
+    let mut uid = None;
+    let mut gid = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            uid = rest.split_whitespace().next()?.parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            gid = rest.split_whitespace().next()?.parse::<u32>().ok();
+        }
+    }
+    Some((uid?, gid?))
+}
+
+/// Detect the current process's real `(uid, gid)` from `/proc/self/status`
+/// without `unsafe` FFI.
+#[must_use]
+pub fn detect_current_uid_gid() -> Option<(u32, u32)> {
+    let raw = fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_uid_gid(&raw)
+}
+
+/// Detect the invoking non-root `(uid, gid)` passed by `sudo` via `SUDO_UID`
+/// and `SUDO_GID` environment variables.
+#[must_use]
+pub fn detect_sudo_uid_gid() -> Option<(u32, u32)> {
+    let uid = std::env::var("SUDO_UID").ok()?.trim().parse::<u32>().ok()?;
+    let gid = std::env::var("SUDO_GID").ok()?.trim().parse::<u32>().ok()?;
+    (uid != 0).then_some((uid, gid))
+}
+
+/// Resolve the target `(uid, gid)` to drop to before running a workload under
+/// `policy` given explicit `current_uid_gid` and `sudo_uid_gid` readings.
+///
+/// Returns `Ok(None)` only when `policy == WorkloadPrivilegePolicy::AllowRoot`.
+pub fn resolve_workload_uid_gid_from(
+    policy: WorkloadPrivilegePolicy,
+    current_uid_gid: Option<(u32, u32)>,
+    sudo_uid_gid: Option<(u32, u32)>,
+) -> Result<Option<(u32, u32)>, ProviderError> {
+    match policy {
+        WorkloadPrivilegePolicy::AllowRoot => Ok(None),
+        WorkloadPrivilegePolicy::DropTo { uid, gid } => {
+            if uid == 0 {
+                return Err(invalid_input(
+                    "local_netns.privilege_policy",
+                    "DropTo `uid` must be non-zero (use AllowRoot to intentionally run workloads as root)",
+                ));
+            }
+            Ok(Some((uid, gid)))
+        }
+        WorkloadPrivilegePolicy::DropToInvoker => {
+            if let Some((uid, gid)) = current_uid_gid
+                && uid != 0
+            {
+                return Ok(Some((uid, gid)));
+            }
+            if let Some((uid, gid)) = sudo_uid_gid
+                && uid != 0
+            {
+                return Ok(Some((uid, gid)));
+            }
+            Err(invalid_input(
+                "local_netns.privilege_policy",
+                "refusing to execute trial workload as UID 0 inside netns; run as a non-root user with `--sudo`, pass `--run-as <uid:gid>`, or explicitly opt in with `--allow-root-workload`",
+            ))
+        }
+    }
+}
+
+/// Default directory storing per-prefix ownership lockfiles for [`LocalNetns`].
+#[must_use]
+pub fn default_netns_lock_dir() -> PathBuf {
+    std::env::temp_dir().join("tokio-tune-netns-locks")
+}
+
 /// Configuration for [`LocalNetns`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalNetnsConfig {
@@ -1085,6 +1186,14 @@ pub struct LocalNetnsConfig {
     pub use_sudo: bool,
     /// Default endpoint qdisc attached to server and client veths (`"fq"`).
     pub default_qdisc: String,
+    /// Privilege-dropping policy for workloads executed inside `ip netns exec`.
+    #[serde(default)]
+    pub privilege_policy: WorkloadPrivilegePolicy,
+    /// Directory holding exclusive per-prefix ownership lockfiles so concurrent
+    /// `LocalNetns` runs on the same prefix fail cleanly instead of tearing down
+    /// each other's live topology.
+    #[serde(default = "default_netns_lock_dir")]
+    pub lock_dir: PathBuf,
 }
 
 impl Default for LocalNetnsConfig {
@@ -1094,7 +1203,73 @@ impl Default for LocalNetnsConfig {
             mtu: 1500,
             use_sudo: false,
             default_qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
+            privilege_policy: WorkloadPrivilegePolicy::DropToInvoker,
+            lock_dir: default_netns_lock_dir(),
         }
+    }
+}
+
+/// Ownership metadata written atomically to `<lock_dir>/<prefix>.lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PrefixLockRecord {
+    prefix: String,
+    run_id: String,
+    pid: u32,
+    #[serde(default)]
+    proc_start_ticks: Option<u64>,
+}
+
+/// Parse Linux `/proc/<pid>/stat` process state and field 22 (`starttime` ticks).
+pub fn parse_proc_stat_state_and_start_ticks(raw: &str) -> Option<(char, u64)> {
+    let rparen = raw.rfind(')')?;
+    let rest = raw.get(rparen + 1..)?.trim_start();
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // After `)` the 1st token is field 3 (`state`); field 22 (`starttime`) is 19 tokens later.
+    let start_ticks = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((state, start_ticks))
+}
+
+fn read_proc_start_ticks(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_proc_stat_state_and_start_ticks(&raw).map(|(_, ticks)| ticks)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Return `true` only when `pid` is provably no longer the live process that
+/// created a lockfile (never misclassifying an unreadable/live process as dead).
+fn is_process_provably_dead(pid: u32, expected_start_ticks: Option<u64>) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    if pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(raw) => match parse_proc_stat_state_and_start_ticks(&raw) {
+                Some(('Z', _)) => true,
+                Some((_, actual_ticks)) => {
+                    expected_start_ticks.is_some_and(|exp| actual_ticks != exp)
+                }
+                None => false,
+            },
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expected_start_ticks;
+        false
     }
 }
 
@@ -1105,6 +1280,7 @@ pub struct LocalNetns<R: CommandRunner = SystemCommandRunner> {
     config: LocalNetnsConfig,
     runner: R,
     provisioned_prefixes: Mutex<BTreeMap<String, String>>,
+    prefix_owners: Mutex<BTreeMap<String, String>>,
 }
 
 impl LocalNetns<SystemCommandRunner> {
@@ -1129,10 +1305,17 @@ impl<R: CommandRunner> LocalNetns<R> {
             ));
         }
         validate_qdisc_name(&config.default_qdisc)?;
+        if let WorkloadPrivilegePolicy::DropTo { uid: 0, .. } = config.privilege_policy {
+            return Err(invalid_input(
+                "local_netns.privilege_policy",
+                "DropTo `uid` must be non-zero",
+            ));
+        }
         Ok(Self {
             config,
             runner,
             provisioned_prefixes: Mutex::new(BTreeMap::new()),
+            prefix_owners: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1161,6 +1344,199 @@ impl<R: CommandRunner> LocalNetns<R> {
             .ok()
             .and_then(|map| map.get(run_id).cloned())
             .unwrap_or_else(|| self.config.prefix.clone())
+    }
+
+    fn lock_path_for_prefix(&self, prefix: &str) -> PathBuf {
+        self.config.lock_dir.join(format!("{prefix}.lock"))
+    }
+
+    fn acquire_prefix_lock(&self, prefix: &str, run_id: &str) -> Result<PathBuf, ProviderError> {
+        validate_netns_prefix(prefix)?;
+        if let Ok(owners) = self.prefix_owners.lock()
+            && let Some(active_run) = owners.get(prefix)
+        {
+            return Err(ProviderError::Conflict {
+                resource: prefix.to_owned(),
+                reason: format!(
+                    "netns prefix `{prefix}` is already owned in-process by active run `{active_run}`; choose a distinct `--prefix` or tear down `{active_run}` first"
+                ),
+            });
+        }
+
+        fs::create_dir_all(&self.config.lock_dir).map_err(|source| ProviderError::Io {
+            path: self.config.lock_dir.clone(),
+            source,
+        })?;
+        let lock_path = self.lock_path_for_prefix(prefix);
+
+        for attempt in 0..2 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    let record = PrefixLockRecord {
+                        prefix: prefix.to_owned(),
+                        run_id: run_id.to_owned(),
+                        pid: std::process::id(),
+                        proc_start_ticks: read_proc_start_ticks(std::process::id()),
+                    };
+                    let bytes =
+                        serde_json::to_vec(&record).map_err(|e| ProviderError::Telemetry {
+                            reason: format!("serialize prefix lock record: {e}"),
+                        })?;
+                    if let Err(source) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                        let _ = fs::remove_file(&lock_path);
+                        return Err(ProviderError::Io {
+                            path: lock_path,
+                            source,
+                        });
+                    }
+                    if let Ok(mut owners) = self.prefix_owners.lock() {
+                        owners.insert(prefix.to_owned(), run_id.to_owned());
+                    }
+                    return Ok(lock_path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let raw = fs::read_to_string(&lock_path).ok();
+                    if let Some(ref text) = raw
+                        && let Ok(existing) = serde_json::from_str::<PrefixLockRecord>(text)
+                    {
+                        if attempt == 0
+                            && existing.pid != std::process::id()
+                            && is_process_provably_dead(existing.pid, existing.proc_start_ticks)
+                        {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                        return Err(ProviderError::Conflict {
+                            resource: prefix.to_owned(),
+                            reason: format!(
+                                "netns prefix `{prefix}` is already owned by active run `{}` (pid {}, lockfile `{}`); choose a distinct `--prefix` or tear down that run first",
+                                existing.run_id,
+                                existing.pid,
+                                lock_path.display()
+                            ),
+                        });
+                    }
+                    return Err(ProviderError::Conflict {
+                        resource: prefix.to_owned(),
+                        reason: format!(
+                            "netns prefix `{prefix}` lockfile `{}` already exists and cannot be verified as stale",
+                            lock_path.display()
+                        ),
+                    });
+                }
+                Err(source) => {
+                    return Err(ProviderError::Io {
+                        path: lock_path,
+                        source,
+                    });
+                }
+            }
+        }
+
+        Err(ProviderError::Conflict {
+            resource: prefix.to_owned(),
+            reason: format!(
+                "failed to acquire exclusive lock on netns prefix `{prefix}` at `{}`",
+                lock_path.display()
+            ),
+        })
+    }
+
+    fn release_prefix_lock(&self, prefix: &str, run_id: Option<&str>) {
+        if let Ok(mut owners) = self.prefix_owners.lock() {
+            match run_id {
+                Some(rid) if owners.get(prefix).is_some_and(|cur| cur == rid) => {
+                    owners.remove(prefix);
+                }
+                None => {
+                    owners.remove(prefix);
+                }
+                Some(_) => {}
+            }
+        }
+        let lock_path = self.lock_path_for_prefix(prefix);
+        if let Ok(text) = fs::read_to_string(&lock_path)
+            && let Ok(existing) = serde_json::from_str::<PrefixLockRecord>(&text)
+        {
+            let owned_by_caller = existing.pid == std::process::id()
+                && run_id.is_none_or(|rid| existing.run_id == rid);
+            let stale_dead = existing.pid != std::process::id()
+                && is_process_provably_dead(existing.pid, existing.proc_start_ticks);
+            if owned_by_caller || stale_dead {
+                let _ = fs::remove_file(&lock_path);
+            }
+        }
+    }
+
+    fn verify_teardown_ownership(
+        &self,
+        prefix: &str,
+        expected_run_id: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        let lock_path = self.lock_path_for_prefix(prefix);
+        let raw = match fs::read_to_string(&lock_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(ProviderError::Io {
+                    path: lock_path,
+                    source,
+                });
+            }
+        };
+        let Ok(existing) = serde_json::from_str::<PrefixLockRecord>(&raw) else {
+            return Err(ProviderError::Conflict {
+                resource: prefix.to_owned(),
+                reason: format!(
+                    "refusing to tear down netns prefix `{prefix}`: lockfile `{}` could not be parsed",
+                    lock_path.display()
+                ),
+            });
+        };
+        if existing.pid != std::process::id() {
+            if is_process_provably_dead(existing.pid, existing.proc_start_ticks) {
+                return Ok(());
+            }
+            return Err(ProviderError::Conflict {
+                resource: prefix.to_owned(),
+                reason: format!(
+                    "refusing to tear down netns prefix `{prefix}`: owned by active run `{}` (pid {})",
+                    existing.run_id, existing.pid
+                ),
+            });
+        }
+        match expected_run_id {
+            Some(rid) if existing.run_id == rid => Ok(()),
+            Some(rid) => Err(ProviderError::Conflict {
+                resource: prefix.to_owned(),
+                reason: format!(
+                    "refusing to tear down netns prefix `{prefix}` for run `{rid}`: owned by active run `{}`",
+                    existing.run_id
+                ),
+            }),
+            None => {
+                let owned_by_self = self
+                    .prefix_owners
+                    .lock()
+                    .ok()
+                    .is_some_and(|owners| owners.contains_key(prefix));
+                if owned_by_self {
+                    Ok(())
+                } else {
+                    Err(ProviderError::Conflict {
+                        resource: prefix.to_owned(),
+                        reason: format!(
+                            "refusing to tear down netns prefix `{prefix}`: owned by another active in-process run `{}`",
+                            existing.run_id
+                        ),
+                    })
+                }
+            }
+        }
     }
 
     fn run_priv(&self, program: &str, args: Vec<String>) -> Result<ExecOutput, ProviderError> {
@@ -1428,10 +1804,33 @@ impl<R: CommandRunner> LocalNetns<R> {
     }
 
     /// Tear down the 3-namespace topology and any orphaned root-namespace veths
-    /// idempotently (ignoring already-absent namespaces/devices).
+    /// idempotently (ignoring already-absent namespaces/devices), refusing to
+    /// tear down a prefix actively owned by another live run.
     pub fn teardown_prefix(&self, prefix: &str) -> Result<(), ProviderError> {
+        let _ = NetnsTopologyNames::from_prefix(prefix)?;
+        self.verify_teardown_ownership(prefix, None)?;
+        self.teardown_prefix_unchecked(prefix)?;
+        if let Ok(mut map) = self.provisioned_prefixes.lock() {
+            map.retain(|_, p| p != prefix);
+        }
+        self.release_prefix_lock(prefix, None);
+        Ok(())
+    }
+
+    fn teardown_prefix_unchecked(&self, prefix: &str) -> Result<(), ProviderError> {
         let n = NetnsTopologyNames::from_prefix(prefix)?;
-        for dev in [&n.client_veth, &n.server_veth] {
+        self.teardown_resources(
+            &[n.client_veth, n.server_veth],
+            &[n.client_ns, n.path_ns, n.server_ns],
+        )
+    }
+
+    fn teardown_resources(
+        &self,
+        root_veths: &[String],
+        namespaces: &[String],
+    ) -> Result<(), ProviderError> {
+        for dev in root_veths {
             let req = privileged_request(
                 self.config.use_sudo,
                 "ip",
@@ -1454,7 +1853,7 @@ impl<R: CommandRunner> LocalNetns<R> {
                 }
             }
         }
-        for ns in [&n.client_ns, &n.path_ns, &n.server_ns] {
+        for ns in namespaces {
             let req = privileged_request(
                 self.config.use_sudo,
                 "ip",
@@ -1677,7 +2076,9 @@ impl<R: CommandRunner> LocalNetns<R> {
     }
 
     /// Build the wrapped [`ExecRequest`] that runs `cmd` inside `node.namespace`,
-    /// pinned to `cmd.cpus` (or `node.allowed_cpus`) via `taskset -c`, and
+    /// drops root privileges via `setpriv --reuid <uid> --regid <gid>
+    /// --clear-groups --no-new-privs --` before launching the workload, pins
+    /// execution to `cmd.cpus` (or `node.allowed_cpus`) via `taskset -c`, and
     /// forwards `cmd.env` safely across `sudo -n` (`Defaults env_reset`) via
     /// `env -- KEY=VAL ... <program> <args...>`.
     pub fn wrap_node_exec(
@@ -1693,6 +2094,18 @@ impl<R: CommandRunner> LocalNetns<R> {
             cmd.cpus.as_deref().filter(|c| !c.is_empty()).or_else(|| {
                 (!node.allowed_cpus.is_empty()).then_some(node.allowed_cpus.as_slice())
             });
+
+        let current_uid_gid = detect_current_uid_gid();
+        let needs_priv_drop = node.namespace.is_some() || matches!(current_uid_gid, Some((0, _)));
+        let drop_to = if needs_priv_drop {
+            resolve_workload_uid_gid_from(
+                self.config.privilege_policy,
+                current_uid_gid,
+                detect_sudo_uid_gid(),
+            )?
+        } else {
+            None
+        };
 
         let mut program = cmd.program.clone();
         let mut inner_args: Vec<String> = cmd.args.clone();
@@ -1731,6 +2144,24 @@ impl<R: CommandRunner> LocalNetns<R> {
             taskset_args.extend(inner_args);
             program = "taskset".to_owned();
             inner_args = taskset_args;
+        }
+
+        // Drop privileges immediately after entering the network namespace (or
+        // when invoked directly as UID 0) so config-controlled workloads never
+        // execute as host root.
+        if let Some((uid, gid)) = drop_to {
+            let mut setpriv_args = Vec::with_capacity(inner_args.len() + 8);
+            setpriv_args.push("--reuid".to_owned());
+            setpriv_args.push(uid.to_string());
+            setpriv_args.push("--regid".to_owned());
+            setpriv_args.push(gid.to_string());
+            setpriv_args.push("--clear-groups".to_owned());
+            setpriv_args.push("--no-new-privs".to_owned());
+            setpriv_args.push("--".to_owned());
+            setpriv_args.push(program);
+            setpriv_args.extend(inner_args);
+            program = "setpriv".to_owned();
+            inner_args = setpriv_args;
         }
 
         let mut wrapped = if let Some(ref ns) = node.namespace {
@@ -1784,6 +2215,72 @@ fn add_sch_netem_hint(err: ProviderError) -> ProviderError {
     }
 }
 
+/// Track resources actually created by the current `LocalNetns::provision`
+/// attempt so failure rollback only deletes what this attempt created.
+#[derive(Default)]
+struct ProvisionAttemptTracker {
+    created_namespaces: Vec<String>,
+    /// Pairs `(dev, peer)` created in the root netns, with `(dev_in_root, peer_in_root)`.
+    root_veth_pairs: Vec<(String, String, bool, bool)>,
+}
+
+impl ProvisionAttemptTracker {
+    fn record_succeeded(&mut self, cmd: &ExecRequest) {
+        let ip_args: &[String] = if cmd.program == "sudo" {
+            if cmd.args.len() >= 2 && cmd.args[0] == "-n" && cmd.args[1] == "ip" {
+                &cmd.args[2..]
+            } else {
+                return;
+            }
+        } else if cmd.program == "ip" {
+            &cmd.args[..]
+        } else {
+            return;
+        };
+
+        match ip_args {
+            [a, b, ns] if a == "netns" && b == "add" => {
+                self.created_namespaces.push(ns.clone());
+            }
+            [a, b, dev, rest @ ..] if a == "link" && b == "add" => {
+                let peer = rest
+                    .windows(3)
+                    .find(|w| w[0] == "peer" && w[1] == "name")
+                    .map(|w| w[2].clone())
+                    .unwrap_or_default();
+                let peer_in_root = !peer.is_empty();
+                self.root_veth_pairs
+                    .push((dev.clone(), peer, true, peer_in_root));
+            }
+            [a, b, dev, c, _ns] if a == "link" && b == "set" && c == "netns" => {
+                for (left, right, left_in_root, right_in_root) in &mut self.root_veth_pairs {
+                    if left == dev {
+                        *left_in_root = false;
+                    }
+                    if right == dev {
+                        *right_in_root = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Return one root-namespace interface name per veth pair that still has at
+    /// least one end in the root namespace (deleting one end removes the pair).
+    fn pending_root_veths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (left, right, left_in_root, right_in_root) in &self.root_veth_pairs {
+            if *left_in_root {
+                out.push(left.clone());
+            } else if *right_in_root {
+                out.push(right.clone());
+            }
+        }
+        out
+    }
+}
+
 impl<R: CommandRunner> Provider for LocalNetns<R> {
     fn name(&self) -> &'static str {
         "local_netns"
@@ -1792,17 +2289,29 @@ impl<R: CommandRunner> Provider for LocalNetns<R> {
     fn provision(&self, topology: &TopologySpec) -> Result<ProvisionedNodes, ProviderError> {
         topology.validate()?;
         let n = NetnsTopologyNames::from_prefix(&topology.prefix)?;
-        // Clean any stale namespaces or root veths from a previous crashed run first.
-        let _ = self.teardown_prefix(&topology.prefix);
-
         let setup_cmds = self.plan_setup_commands(topology, &self.config.default_qdisc)?;
+
+        // Acquire exclusive ownership of this prefix BEFORE running any ip/tc commands.
+        let _lock_path = self.acquire_prefix_lock(&topology.prefix, &topology.run_id)?;
+
         if !topology.scenario.netem.is_unimpaired() {
             let _ = self.run_priv_allow_fail("modprobe", vec!["sch_netem".into()]);
         }
+
+        let mut tracker = ProvisionAttemptTracker::default();
         for cmd in &setup_cmds {
-            if let Err(err) = run_checked(&self.runner, cmd).map_err(add_sch_netem_hint) {
-                let _ = self.teardown_prefix(&topology.prefix);
-                return Err(err);
+            match run_checked(&self.runner, cmd).map_err(add_sch_netem_hint) {
+                Ok(_) => tracker.record_succeeded(cmd),
+                Err(err) => {
+                    // Roll back ONLY resources created by this provisioning attempt,
+                    // never touching pre-existing namespaces or devices owned elsewhere.
+                    let root_veths = tracker.pending_root_veths();
+                    if !root_veths.is_empty() || !tracker.created_namespaces.is_empty() {
+                        let _ = self.teardown_resources(&root_veths, &tracker.created_namespaces);
+                    }
+                    self.release_prefix_lock(&topology.prefix, Some(&topology.run_id));
+                    return Err(err);
+                }
             }
         }
         if let Ok(mut map) = self.provisioned_prefixes.lock() {
@@ -1880,13 +2389,14 @@ impl<R: CommandRunner> Provider for LocalNetns<R> {
     }
 
     fn teardown(&self, run_id: &str) -> Result<(), ProviderError> {
-        let prefix = self
-            .provisioned_prefixes
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(run_id))
-            .unwrap_or_else(|| self.config.prefix.clone());
-        self.teardown_prefix(&prefix)
+        let prefix = self.prefix_for_run(run_id);
+        self.verify_teardown_ownership(&prefix, Some(run_id))?;
+        self.teardown_prefix_unchecked(&prefix)?;
+        if let Ok(mut map) = self.provisioned_prefixes.lock() {
+            map.remove(run_id);
+        }
+        self.release_prefix_lock(&prefix, Some(run_id));
+        Ok(())
     }
 
     fn estimate_cost(
@@ -1910,10 +2420,83 @@ impl<R: CommandRunner> Provider for LocalNetns<R> {
 pub struct LoadgenSummaryReport {
     /// Target offered arrival rate (req/s).
     pub target_rate_rps: f64,
+    /// Configured measurement duration in milliseconds (if reported).
+    #[serde(default)]
+    pub configured_duration_ms: Option<u64>,
+    /// Actual active measurement scheduling duration in milliseconds (may be
+    /// `0` or shorter than configured when stopped early by `--max-bytes`).
+    #[serde(default)]
+    pub active_measure_duration_ms: Option<u64>,
+    /// Total requests executed during warmup before measurement started.
+    #[serde(default)]
+    pub warmup_requests: u64,
+    /// `true` if scheduling stopped because `--max-bytes` was reached.
+    #[serde(default)]
+    pub stopped_by_byte_cap: bool,
     /// Aggregate workload metrics.
     pub aggregate: LoadgenAggregateMetrics,
     /// Loadgen self-health telemetry.
     pub telemetry: LoadgenTelemetrySummary,
+}
+
+/// Sparse HDR latency histogram deserialized from `tokio-tune-loadgen` JSON
+/// output for lossless cross-process percentile merging across workloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadgenLatencyHistogram {
+    /// Configured HDR significant digits (`1..=4`).
+    pub sig_digits: u8,
+    /// Configured maximum trackable value in nanoseconds.
+    pub max_value_ns: u64,
+    /// Total number of recorded samples across all bins.
+    pub total_count: u64,
+    /// Exact minimum recorded value in nanoseconds (`0` when empty).
+    pub min_ns: u64,
+    /// Exact maximum recorded value in nanoseconds (`0` when empty).
+    pub max_ns: u64,
+    /// Non-zero `(bucket_low_ns, bucket_high_ns, count)` HDR bins.
+    pub bins: Vec<(u64, u64, u64)>,
+}
+
+impl LoadgenLatencyHistogram {
+    fn validate(&self) -> Result<(), ProviderError> {
+        let mut sum = 0u64;
+        for &(low, high, count) in &self.bins {
+            if low > high {
+                return Err(ProviderError::Telemetry {
+                    reason: format!(
+                        "invalid loadgen latency histogram bin: low ({low}) > high ({high})"
+                    ),
+                });
+            }
+            if count == 0 {
+                return Err(ProviderError::Telemetry {
+                    reason: "loadgen latency histogram bin count must be > 0".to_owned(),
+                });
+            }
+            sum = sum
+                .checked_add(count)
+                .ok_or_else(|| ProviderError::Telemetry {
+                    reason: "loadgen latency histogram bin count overflow".to_owned(),
+                })?;
+        }
+        if sum != self.total_count {
+            return Err(ProviderError::Telemetry {
+                reason: format!(
+                    "loadgen latency histogram total_count ({}) does not match bin sum ({sum})",
+                    self.total_count
+                ),
+            });
+        }
+        if self.total_count > 0 && self.min_ns > self.max_ns {
+            return Err(ProviderError::Telemetry {
+                reason: format!(
+                    "loadgen latency histogram min_ns ({}) > max_ns ({})",
+                    self.min_ns, self.max_ns
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Aggregate workload metrics inside [`LoadgenSummaryReport`].
@@ -1929,6 +2512,9 @@ pub struct LoadgenAggregateMetrics {
     pub error_rate: f64,
     /// End-to-end latency summary.
     pub latency: LoadgenLatencySummary,
+    /// Optional sparse HDR latency histogram for exact multi-workload merging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_histogram: Option<LoadgenLatencyHistogram>,
 }
 
 /// Latency quantile summary inside [`LoadgenAggregateMetrics`].
@@ -2070,6 +2656,35 @@ pub fn allocate_byte_budget(total: u64, shares: &[f64]) -> Vec<u64> {
     allocs
 }
 
+/// Extract the host or IP literal from a workload target string (`host:port`,
+/// `[ipv6]:port`, or `scheme://host:port/path`) for TLS certificate verification.
+#[must_use]
+pub fn extract_target_host(target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = match trimmed.split_once("://") {
+        Some((_, rest)) => rest,
+        None => trimmed,
+    };
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if let Some(rest) = authority.strip_prefix('[') {
+        let host = rest.split(']').next()?.trim();
+        return (!host.is_empty()).then(|| host.to_owned());
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    let host = host.trim();
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
 /// Build the explicit `tokio-tune-loadgen` argument vector for one workload
 /// entry inside `netns: client`.
 pub fn build_loadgen_args(
@@ -2141,11 +2756,18 @@ pub fn build_loadgen_args(
         args.push("--max-response-bytes".to_owned());
         args.push(max_resp.as_bytes().to_string());
     }
-    if workload.driver == WorkloadDriver::Quinn
-        && let Some(ca) = quinn_ca_cert
-    {
-        args.push("--ca-cert".to_owned());
-        args.push(ca.display().to_string());
+    if workload.driver == WorkloadDriver::Quinn {
+        let server_name = workload
+            .server_name
+            .clone()
+            .or_else(|| extract_target_host(target))
+            .unwrap_or_else(|| server_ip.to_owned());
+        args.push("--server-name".to_owned());
+        args.push(server_name);
+        if let Some(ca) = quinn_ca_cert {
+            args.push("--ca-cert".to_owned());
+            args.push(ca.display().to_string());
+        }
     }
     if let Some(cap) = max_bytes {
         args.push("--max-bytes".to_owned());
@@ -2161,9 +2783,15 @@ pub struct AggregatedLoadgenMetrics {
     pub goodput_rps: f64,
     /// Aggregate error fraction in `[0.0, 1.0]`.
     pub error_rate: f64,
+    /// Total scheduled requests across all workloads.
+    pub scheduled_requests: u64,
     /// Total successful completed requests.
     pub completed_requests: u64,
-    /// Monotonic latency percentiles (upper-bound across workloads).
+    /// Minimum reported active measurement duration across workloads (`None` if omitted).
+    pub min_active_measure_duration_ms: Option<u64>,
+    /// `true` if any workload stopped early because `--max-bytes` was reached.
+    pub stopped_by_byte_cap: bool,
+    /// Combined latency percentiles from the merged request distribution.
     pub latency: LatencyPercentiles,
     /// Summed loadgen CPU saturation ratio across concurrent workload processes (`None` if any missing).
     pub cpu_saturation_ratio: Option<f64>,
@@ -2173,9 +2801,189 @@ pub struct AggregatedLoadgenMetrics {
     pub saturation_reasons: Vec<String>,
 }
 
+fn quantile_from_mass_map(
+    mass_by_ns: &BTreeMap<u64, u128>,
+    total_mass: u128,
+    per_mille: u128,
+) -> u64 {
+    if total_mass == 0 || mass_by_ns.is_empty() {
+        return 0;
+    }
+    let target = (per_mille * total_mass).div_ceil(1000).clamp(1, total_mass);
+    let mut cumulative = 0u128;
+    for (&ns, &mass) in mass_by_ns {
+        cumulative = cumulative.saturating_add(mass);
+        if cumulative >= target {
+            return ns;
+        }
+    }
+    mass_by_ns.keys().next_back().copied().unwrap_or(0)
+}
+
+fn combine_latency_distributions(
+    reports: &[LoadgenSummaryReport],
+) -> Result<LatencyPercentiles, ProviderError> {
+    let active: Vec<&LoadgenSummaryReport> =
+        reports.iter().filter(|r| r.aggregate.ok > 0).collect();
+    if active.is_empty() {
+        return Ok(LatencyPercentiles {
+            p50_ns: 0,
+            p90_ns: 0,
+            p95_ns: 0,
+            p99_ns: 0,
+            p999_ns: 0,
+            max_ns: 0,
+        });
+    }
+    if active.len() == 1 {
+        let s = active[0].aggregate.latency;
+        if let Some(ref hist) = active[0].aggregate.latency_histogram {
+            hist.validate()?;
+        }
+        let p50 = s.p50_ns;
+        let p90 = s.p90_ns.max(p50);
+        let p95 = s.p95_ns.max(p90);
+        let p99 = s.p99_ns.max(p95);
+        let p999 = s.p999_ns.max(p99);
+        let max_ns = s.max_ns.max(p999);
+        return Ok(LatencyPercentiles {
+            p50_ns: p50,
+            p90_ns: p90,
+            p95_ns: p95,
+            p99_ns: p99,
+            p999_ns: p999,
+            max_ns,
+        });
+    }
+
+    // Validate all supplied sparse histograms up front.
+    let mut all_have_valid_hist = true;
+    for r in &active {
+        match &r.aggregate.latency_histogram {
+            Some(hist) => {
+                hist.validate()?;
+                if hist.total_count == 0 {
+                    all_have_valid_hist = false;
+                }
+            }
+            None => all_have_valid_hist = false,
+        }
+    }
+
+    if all_have_valid_hist {
+        // Lossless exact merge of per-workload sparse HDR histograms.
+        let mut total_count = 0u128;
+        let mut global_min = u64::MAX;
+        let mut global_max = 0u64;
+        let mut merged_bins: Vec<(u64, u64, u64)> = Vec::new();
+        for r in &active {
+            let hist = r
+                .aggregate
+                .latency_histogram
+                .as_ref()
+                .expect("checked all_have_valid_hist");
+            total_count = total_count.saturating_add(u128::from(hist.total_count));
+            global_min = global_min.min(hist.min_ns);
+            global_max = global_max.max(hist.max_ns);
+            merged_bins.extend_from_slice(&hist.bins);
+        }
+        merged_bins.sort_unstable_by_key(|&(low, high, _)| (high, low));
+
+        let eval_q = |per_mille: u128| -> u64 {
+            let target_rank = (per_mille * total_count)
+                .div_ceil(1000)
+                .clamp(1, total_count);
+            let mut cumulative = 0u128;
+            for &(_, high, count) in &merged_bins {
+                cumulative = cumulative.saturating_add(u128::from(count));
+                if cumulative >= target_rank {
+                    return high.min(global_max).max(global_min);
+                }
+            }
+            global_max
+        };
+
+        let p50 = eval_q(500);
+        let p90 = eval_q(900).max(p50);
+        let p95 = eval_q(950).max(p90);
+        let p99 = eval_q(990).max(p95);
+        let p999 = eval_q(999).max(p99);
+        let max_ns = global_max.max(p999);
+        return Ok(LatencyPercentiles {
+            p50_ns: p50,
+            p90_ns: p90,
+            p95_ns: p95,
+            p99_ns: p99,
+            p999_ns: p999,
+            max_ns,
+        });
+    }
+
+    // Count-weighted conservative empirical CDF mixture fallback for summary-only
+    // (or mixed histogram/summary) reports, scaled in exact integer thousandths
+    // per successful request (500 + 400 + 50 + 40 + 9 + 1 = 1000).
+    let mut mass_by_ns: BTreeMap<u64, u128> = BTreeMap::new();
+    let mut total_mass = 0u128;
+    let mut global_max = 0u64;
+
+    for r in &active {
+        if let Some(ref hist) = r.aggregate.latency_histogram
+            && hist.total_count > 0
+        {
+            global_max = global_max.max(hist.max_ns);
+            for &(_, high, count) in &hist.bins {
+                let ns = high.min(hist.max_ns).max(hist.min_ns);
+                let mass = u128::from(count).saturating_mul(1000);
+                *mass_by_ns.entry(ns).or_insert(0) += mass;
+                total_mass = total_mass.saturating_add(mass);
+            }
+        } else {
+            let n = u128::from(r.aggregate.ok);
+            let s = r.aggregate.latency;
+            let p50 = s.p50_ns;
+            let p90 = s.p90_ns.max(p50);
+            let p95 = s.p95_ns.max(p90);
+            let p99 = s.p99_ns.max(p95);
+            let p999 = s.p999_ns.max(p99);
+            let max = s.max_ns.max(p999);
+            global_max = global_max.max(max);
+            for (ns, weight) in [
+                (p50, 500u128),
+                (p90, 400u128),
+                (p95, 50u128),
+                (p99, 40u128),
+                (p999, 9u128),
+                (max, 1u128),
+            ] {
+                let mass = n.saturating_mul(weight);
+                *mass_by_ns.entry(ns).or_insert(0) += mass;
+                total_mass = total_mass.saturating_add(mass);
+            }
+        }
+    }
+
+    let p50 = quantile_from_mass_map(&mass_by_ns, total_mass, 500);
+    let p90 = quantile_from_mass_map(&mass_by_ns, total_mass, 900).max(p50);
+    let p95 = quantile_from_mass_map(&mass_by_ns, total_mass, 950).max(p90);
+    let p99 = quantile_from_mass_map(&mass_by_ns, total_mass, 990).max(p95);
+    let p999 = quantile_from_mass_map(&mass_by_ns, total_mass, 999).max(p99);
+    let max_ns = global_max.max(p999);
+
+    Ok(LatencyPercentiles {
+        p50_ns: p50,
+        p90_ns: p90,
+        p95_ns: p95,
+        p99_ns: p99,
+        p999_ns: p999,
+        max_ns,
+    })
+}
+
 /// Combine one or more per-workload [`LoadgenSummaryReport`]s into a unified
-/// trial summary (exact pass-through for a single workload; rate/count-weighted
-/// aggregation and summed CPU saturation ratio across concurrent workloads).
+/// trial summary using lossless merged HDR histograms when available (falling
+/// back to count-weighted empirical CDF mixture for summary-only reports),
+/// summed CPU saturation ratio across concurrent workloads, and preserved
+/// byte-cap / active-measurement-duration diagnostics.
 pub fn aggregate_loadgen_reports(
     reports: &[LoadgenSummaryReport],
 ) -> Result<AggregatedLoadgenMetrics, ProviderError> {
@@ -2184,13 +2992,18 @@ pub fn aggregate_loadgen_reports(
             reason: "no loadgen reports produced".to_owned(),
         });
     }
+
+    let latency = combine_latency_distributions(reports)?;
     if reports.len() == 1 {
         let r = &reports[0];
         return Ok(AggregatedLoadgenMetrics {
             goodput_rps: r.aggregate.goodput_rps,
             error_rate: r.aggregate.error_rate,
+            scheduled_requests: r.aggregate.scheduled,
             completed_requests: r.aggregate.ok,
-            latency: r.aggregate.latency.into(),
+            min_active_measure_duration_ms: r.active_measure_duration_ms,
+            stopped_by_byte_cap: r.stopped_by_byte_cap,
+            latency,
             cpu_saturation_ratio: r.telemetry.cpu_saturation_ratio,
             saturated: r.telemetry.saturated,
             saturation_reasons: r.telemetry.saturation_reasons.clone(),
@@ -2200,12 +3013,8 @@ pub fn aggregate_loadgen_reports(
     let mut total_goodput = 0.0f64;
     let mut total_scheduled = 0u64;
     let mut total_ok = 0u64;
-    let mut max_p50 = 0u64;
-    let mut max_p90 = 0u64;
-    let mut max_p95 = 0u64;
-    let mut max_p99 = 0u64;
-    let mut max_p999 = 0u64;
-    let mut max_max = 0u64;
+    let mut min_active_ms: Option<u64> = None;
+    let mut any_byte_cap = false;
     let mut cpu_sum = 0.0f64;
     let mut all_cpu_known = true;
     let mut any_saturated = false;
@@ -2215,12 +3024,12 @@ pub fn aggregate_loadgen_reports(
         total_goodput += r.aggregate.goodput_rps;
         total_scheduled = total_scheduled.saturating_add(r.aggregate.scheduled);
         total_ok = total_ok.saturating_add(r.aggregate.ok);
-        max_p50 = max_p50.max(r.aggregate.latency.p50_ns);
-        max_p90 = max_p90.max(r.aggregate.latency.p90_ns);
-        max_p95 = max_p95.max(r.aggregate.latency.p95_ns);
-        max_p99 = max_p99.max(r.aggregate.latency.p99_ns);
-        max_p999 = max_p999.max(r.aggregate.latency.p999_ns);
-        max_max = max_max.max(r.aggregate.latency.max_ns);
+        if let Some(ms) = r.active_measure_duration_ms {
+            min_active_ms = Some(min_active_ms.map_or(ms, |cur| cur.min(ms)));
+        }
+        if r.stopped_by_byte_cap {
+            any_byte_cap = true;
+        }
         match r.telemetry.cpu_saturation_ratio {
             Some(c) if c.is_finite() => cpu_sum += c,
             _ => all_cpu_known = false,
@@ -2236,29 +3045,49 @@ pub fn aggregate_loadgen_reports(
     } else {
         (total_scheduled.saturating_sub(total_ok) as f64) / (total_scheduled as f64)
     };
-    // Enforce monotonicity across combined upper-bound percentiles.
-    let p90 = max_p90.max(max_p50);
-    let p95 = max_p95.max(p90);
-    let p99 = max_p99.max(p95);
-    let p999 = max_p999.max(p99);
-    let max_ns = max_max.max(p999);
 
     Ok(AggregatedLoadgenMetrics {
         goodput_rps: total_goodput,
         error_rate: error_rate.clamp(0.0, 1.0),
+        scheduled_requests: total_scheduled,
         completed_requests: total_ok,
-        latency: LatencyPercentiles {
-            p50_ns: max_p50,
-            p90_ns: p90,
-            p95_ns: p95,
-            p99_ns: p99,
-            p999_ns: p999,
-            max_ns,
-        },
+        min_active_measure_duration_ms: min_active_ms,
+        stopped_by_byte_cap: any_byte_cap,
+        latency,
         cpu_saturation_ratio: all_cpu_known.then_some(cpu_sum),
         saturated: any_saturated,
         saturation_reasons: reasons,
     })
+}
+
+/// Validate that `probe` is supported by the built-in `LocalNetns` readiness
+/// checker before provisioning namespaces or spawning the target process.
+pub fn validate_supported_ready_probe(probe: &ReadyProbe) -> Result<(), ProviderError> {
+    match probe {
+        ReadyProbe::Tcp(_) => Ok(()),
+        ReadyProbe::Http(url) => {
+            if !url.starts_with("http://") {
+                return Err(ProviderError::Unsupported {
+                    reason: format!(
+                        "built-in HTTP readiness probe supports plaintext `http://` URLs, got `{url}`; configure an `http://`, `tcp`, or `unix` readiness probe"
+                    ),
+                });
+            }
+            Ok(())
+        }
+        ReadyProbe::Unix(_) => {
+            #[cfg(unix)]
+            {
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                Err(ProviderError::Unsupported {
+                    reason: "Unix domain sockets are unsupported on this platform".to_owned(),
+                })
+            }
+        }
+    }
 }
 
 fn resolve_probe_addrs(field: &str, addr: &str) -> Result<Vec<SocketAddr>, ProviderError> {
@@ -2303,6 +3132,7 @@ fn connect_first_addr(
 /// Probe a [`ReadyProbe`] once from inside the current namespace (used directly
 /// for Unix sockets or invoked inside `server_ns` via the internal helper).
 pub fn probe_ready_once(probe: &ReadyProbe, timeout: Duration) -> Result<(), ProviderError> {
+    validate_supported_ready_probe(probe)?;
     match probe {
         ReadyProbe::Tcp(addr) => {
             let addrs = resolve_probe_addrs("target.ready.tcp", addr)?;
@@ -2399,24 +3229,110 @@ pub fn probe_ready_once(probe: &ReadyProbe, timeout: Duration) -> Result<(), Pro
 /// Maximum target-server stderr bytes retained for failure diagnostics (64 KiB).
 const MAX_TARGET_STDERR_BYTES: usize = 64 * 1024;
 
-/// RAII child-process guard ensuring the spawned target service is always
-/// killed and reaped when a trial finishes, fails, or unwinds, while draining
-/// its stderr pipe in a background thread so noisy logging can never deadlock.
-struct ChildGuard {
+/// Safely remove a stale (non-listening) Unix domain socket file at `path`.
+///
+/// - Uses `symlink_metadata` so symlinks are never followed or removed.
+/// - Refuses to remove non-socket files (regular files, directories, symlinks).
+/// - Refuses to remove a socket that still accepts connections (belongs to a
+///   live process).
+///
+/// Returns `Ok(true)` if a stale socket was removed, `Ok(false)` if `path` did
+/// not exist, or `Err` if `path` is not a socket or is actively bound.
+pub fn cleanup_stale_unix_socket(path: &Path) -> Result<bool, ProviderError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        use std::os::unix::net::UnixStream;
+
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(source) => {
+                return Err(ProviderError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        if !meta.file_type().is_socket() {
+            return Err(invalid_input(
+                "target.probe_socket",
+                format!("refusing to remove non-socket path `{}`", path.display()),
+            ));
+        }
+        // If another live process is actively listening on this socket, refuse to remove it.
+        if UnixStream::connect(path).is_ok() {
+            return Err(invalid_input(
+                "target.probe_socket",
+                format!(
+                    "probe socket `{}` is actively in use by another process",
+                    path.display()
+                ),
+            ));
+        }
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(ProviderError::Io {
+                path: path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
+/// RAII guard that safely cleans up an owned stale Unix probe socket when the
+/// target process has already stopped (even after a `SIGKILL` or error unwind).
+struct ProbeSocketCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl ProbeSocketCleanupGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for ProbeSocketCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = cleanup_stale_unix_socket(p);
+        }
+    }
+}
+
+/// RAII child-process-tree guard ensuring the spawned target service and all
+/// descendants in its owned Unix process group are terminated and reaped when
+/// a trial finishes, fails, or unwinds, while draining stderr without ever
+/// blocking indefinitely on escaped descriptors.
+pub struct ProcessTreeGuard {
     child: Child,
     use_sudo: bool,
-    stderr_thread: Option<thread::JoinHandle<Vec<u8>>>,
+    stopped: bool,
+    stderr_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    stderr_thread: Option<thread::JoinHandle<()>>,
     captured_stderr: String,
 }
 
-impl ChildGuard {
-    fn spawn(req: &ExecRequest, use_sudo: bool) -> Result<Self, ProviderError> {
+impl ProcessTreeGuard {
+    /// Spawn `req` inside its own Unix process group (`process_group(0)`).
+    pub fn spawn(req: &ExecRequest, use_sudo: bool) -> Result<Self, ProviderError> {
         req.validate()?;
         let mut cmd = Command::new(&req.program);
         cmd.args(&req.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         if let Some(ref cwd) = req.cwd {
             cmd.current_dir(cwd);
         }
@@ -2427,71 +3343,95 @@ impl ChildGuard {
             program: req.program.clone(),
             source,
         })?;
-        let stderr_thread = child.stderr.take().map(|mut pipe| {
-            thread::spawn(move || {
-                let mut out = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match pipe.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let rem = MAX_TARGET_STDERR_BYTES.saturating_sub(out.len());
-                            if rem > 0 {
-                                out.extend_from_slice(&chunk[..n.min(rem)]);
+        let (stderr_rx, stderr_thread) = match child.stderr.take() {
+            Some(mut pipe) => {
+                let (tx, rx) = mpsc::channel();
+                let handle = thread::spawn(move || {
+                    let mut out = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match pipe.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let rem = MAX_TARGET_STDERR_BYTES.saturating_sub(out.len());
+                                if rem > 0 {
+                                    out.extend_from_slice(&chunk[..n.min(rem)]);
+                                }
                             }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     }
-                }
-                out
-            })
-        });
+                    let _ = tx.send(out);
+                });
+                (Some(rx), Some(handle))
+            }
+            None => (None, None),
+        };
         Ok(Self {
             child,
             use_sudo,
+            stopped: false,
+            stderr_rx,
             stderr_thread,
             captured_stderr: String::new(),
         })
     }
 
-    fn has_exited(&mut self) -> Option<i32> {
+    /// Return the OS process ID (and Unix process group ID) of the spawned root child.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Non-blocking check for premature child exit; captures stderr if exited.
+    pub fn has_exited(&mut self) -> Option<i32> {
         match self.child.try_wait() {
             Ok(Some(st)) => {
-                self.finish_stderr();
+                self.stopped = true;
+                self.finish_stderr(Duration::from_millis(500));
                 Some(st.code().unwrap_or(-1))
             }
             _ => None,
         }
     }
 
-    fn captured_stderr(&self) -> &str {
+    /// Trimmed stderr captured so far (populated once stopped or exited).
+    #[must_use]
+    pub fn captured_stderr(&self) -> &str {
         self.captured_stderr.trim()
     }
 
-    fn finish_stderr(&mut self) {
-        if let Some(handle) = self.stderr_thread.take()
-            && let Ok(bytes) = handle.join()
-        {
-            self.captured_stderr = String::from_utf8_lossy(&bytes).into_owned();
+    fn finish_stderr(&mut self, timeout: Duration) {
+        if let Some(rx) = self.stderr_rx.take() {
+            match rx.recv_timeout(timeout) {
+                Ok(bytes) => {
+                    self.captured_stderr = String::from_utf8_lossy(&bytes).into_owned();
+                    if let Some(handle) = self.stderr_thread.take() {
+                        let _ = handle.join();
+                    }
+                }
+                Err(_) => {
+                    // An escaped daemon (e.g. calling setsid()) kept stderr open;
+                    // detach the drainer rather than deadlocking sysctl/netns cleanup.
+                    let _ = self.stderr_thread.take();
+                }
+            }
         }
     }
 
-    fn stop(&mut self) {
-        let pid = self.child.id();
-        if self.child.kill().is_err() && self.use_sudo {
-            let _ = Command::new("sudo")
-                .args(["-n", "kill", "-KILL", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+    /// Terminate the entire process group (`SIGTERM` with brief grace period,
+    /// then `SIGKILL`) and join stderr with a bounded timeout.
+    pub fn stop(&mut self) {
+        if self.stopped {
+            return;
         }
-        let _ = self.child.wait();
-        self.finish_stderr();
+        self.stopped = true;
+        terminate_child_process_tree(&mut self.child, self.use_sudo, Duration::from_millis(500));
+        self.finish_stderr(Duration::from_secs(2));
     }
 }
 
-impl Drop for ChildGuard {
+impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
         self.stop();
     }
@@ -2518,6 +3458,41 @@ pub fn fetch_probe_snapshot_unix(path: &Path) -> Result<ProbeSnapshot, ProviderE
         })
 }
 
+/// Outcome of sampling the target's optional in-process `tokio-tune-probe`
+/// Unix socket before and after the measured trial window.
+///
+/// Explicitly separates an unconfigured probe socket (which falls back to
+/// in-namespace `/proc/net` counters) from a configured probe socket whose
+/// before/after reads failed (which must discard the trial with the original
+/// read diagnostic rather than silently degrading to `/proc/net`).
+#[derive(Debug, Clone)]
+pub enum ProbeObservation {
+    /// `harness.target.probe_socket` is not configured.
+    Unconfigured,
+    /// `harness.target.probe_socket` is configured; holds the exact before and
+    /// after probe fetch results.
+    Configured {
+        /// Pre-measurement probe snapshot or read failure diagnostic.
+        before: Result<Box<ProbeSnapshot>, String>,
+        /// Post-measurement probe snapshot or read failure diagnostic.
+        after: Result<Box<ProbeSnapshot>, String>,
+    },
+}
+
+impl ProbeObservation {
+    /// Construct a [`ProbeObservation::Configured`] from unboxed snapshot results.
+    #[must_use]
+    pub fn configured(
+        before: Result<ProbeSnapshot, String>,
+        after: Result<ProbeSnapshot, String>,
+    ) -> Self {
+        Self::Configured {
+            before: before.map(Box::new),
+            after: after.map(Box::new),
+        }
+    }
+}
+
 /// Raw before/after telemetry captured during a single trial attempt, scored
 /// deterministically by [`evaluate_trial_observation`].
 #[derive(Debug, Clone)]
@@ -2536,10 +3511,8 @@ pub struct TrialAttemptObservation {
     pub proc_stat_before: Option<ProcStatCpuSnapshot>,
     /// Post-trial host `/proc/stat` CPU snapshot.
     pub proc_stat_after: Option<ProcStatCpuSnapshot>,
-    /// Pre-trial in-process `tokio-tune-probe` snapshot (server), if configured.
-    pub probe_before: Option<ProbeSnapshot>,
-    /// Post-trial in-process `tokio-tune-probe` snapshot (server), if configured.
-    pub probe_after: Option<ProbeSnapshot>,
+    /// Pre/post in-process `tokio-tune-probe` sampling state (server).
+    pub probe: ProbeObservation,
     /// Pre-trial server `/proc/net` snapshot (fallback if no probe socket).
     pub server_proc_before: Option<TransportCountersSnapshot>,
     /// Post-trial server `/proc/net` snapshot (fallback if no probe socket).
@@ -2565,6 +3538,9 @@ pub struct TrialAttemptObservation {
 pub struct EvaluatedAttempt {
     /// Assembled [`TrialRecord`] (`Valid` or `Discarded`).
     pub record: TrialRecord,
+    /// Whether a discarded attempt may be retried (`false` for deterministic
+    /// budget/cap stops such as `stopped_by_byte_cap`).
+    pub retryable: bool,
     /// Server endpoint qdisc verification.
     pub server_qdisc: QdiscVerificationReport,
     /// Client endpoint qdisc verification.
@@ -2578,7 +3554,8 @@ pub struct EvaluatedAttempt {
 }
 
 /// Evaluate all §8 validity checks (endpoint qdiscs, server+client `nstat -az`
-/// cross-check, `/proc/stat` steal time, loadgen CPU saturation) on raw trial
+/// cross-check, configured probe completeness, byte-cap / active-measurement
+/// completeness, `/proc/stat` steal time, loadgen CPU saturation) on raw trial
 /// telemetry and assemble a [`TrialRecord`].
 pub fn evaluate_trial_observation(
     spec: &TrialExecutionSpec,
@@ -2611,10 +3588,16 @@ pub fn evaluate_trial_observation(
         ));
     }
 
-    // 2. Compute transport & CPU deltas (prefer in-process probe for server when present;
-    //    fail closed if probe snapshots are asymmetric or fail identity/monotonicity checks).
-    let (server_cpu_secs, server_netns) = match (&obs.probe_before, &obs.probe_after) {
-        (Some(b), Some(a)) => match ProbeDelta::between(b, a) {
+    // 2. Compute transport & CPU deltas:
+    //    - When `probe_socket` is configured, fail closed on any before/after
+    //      read failure and preserve the original error diagnostic instead of
+    //      silently degrading to `/proc/net`.
+    //    - When `probe_socket` is unconfigured, fall back to `/proc/net`.
+    let (server_cpu_secs, server_netns) = match &obs.probe {
+        ProbeObservation::Configured {
+            before: Ok(b),
+            after: Ok(a),
+        } => match ProbeDelta::between(b, a) {
             Ok(delta) => (
                 delta.cpu.map(|c| (c.total_ns as f64) / 1e9),
                 Some(delta.transport),
@@ -2624,14 +3607,34 @@ pub fn evaluate_trial_observation(
                 (None, None)
             }
         },
-        (Some(_), None) | (None, Some(_)) => {
-            discard_reasons.push(
-                "incomplete in-process probe before/after snapshots (target may have crashed mid-trial)"
-                    .to_owned(),
-            );
+        ProbeObservation::Configured {
+            before: Err(b_err),
+            after: Err(a_err),
+        } => {
+            discard_reasons.push(format!(
+                "configured in-process probe failed before and after trial (before: {b_err}; after: {a_err})"
+            ));
             (None, None)
         }
-        (None, None) => {
+        ProbeObservation::Configured {
+            before: Err(b_err),
+            after: Ok(_),
+        } => {
+            discard_reasons.push(format!(
+                "configured in-process probe failed before trial: {b_err}"
+            ));
+            (None, None)
+        }
+        ProbeObservation::Configured {
+            before: Ok(_),
+            after: Err(a_err),
+        } => {
+            discard_reasons.push(format!(
+                "configured in-process probe failed after trial (target may have crashed mid-trial): {a_err}"
+            ));
+            (None, None)
+        }
+        ProbeObservation::Unconfigured => {
             let netns = match (&obs.server_proc_before, &obs.server_proc_after) {
                 (Some(b), Some(a)) => Some(TransportCountersDelta::between(b, a)),
                 _ => None,
@@ -2686,8 +3689,29 @@ pub fn evaluate_trial_observation(
         discard_reasons.extend(net_health.discard_reasons.iter().cloned());
     }
 
-    // 4. Aggregate loadgen metrics and check contamination (steal + loadgen CPU)
+    // 4. Aggregate loadgen metrics, verify measurement window ran cleanly
+    //    (not truncated by `--max-bytes` or zero active duration / zero scheduled),
+    //    and check contamination (steal + loadgen CPU).
     let lg = aggregate_loadgen_reports(&obs.loadgen_reports)?;
+    if lg.stopped_by_byte_cap {
+        let active_desc = lg
+            .min_active_measure_duration_ms
+            .map_or_else(|| "unknown".to_owned(), |ms| format!("{ms}ms"));
+        discard_reasons.push(format!(
+            "loadgen stopped early by byte cap (`stopped_by_byte_cap=true`, active_measure_duration={active_desc}, scheduled={})",
+            lg.scheduled_requests
+        ));
+    }
+    if lg.min_active_measure_duration_ms == Some(0) {
+        discard_reasons.push(
+            "loadgen active measurement duration was 0ms (no measurement window ran)".to_owned(),
+        );
+    }
+    if lg.scheduled_requests == 0 {
+        discard_reasons
+            .push("loadgen scheduled 0 requests during the measurement window".to_owned());
+    }
+
     let steal_delta = match (obs.proc_stat_before.as_ref(), obs.proc_stat_after.as_ref()) {
         (Some(b), Some(a)) => ProcStatCpuDelta::between(b, a).ok(),
         _ => None,
@@ -2710,6 +3734,7 @@ pub fn evaluate_trial_observation(
             reason: discard_reasons.join("; "),
         }
     };
+    let retryable = !lg.stopped_by_byte_cap;
 
     let timestamp_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2743,6 +3768,7 @@ pub fn evaluate_trial_observation(
 
     Ok(EvaluatedAttempt {
         record,
+        retryable,
         server_qdisc: srv_qdisc_rep,
         client_qdisc: cli_qdisc_rep,
         server_cross_check: srv_xc,
@@ -2752,8 +3778,9 @@ pub fn evaluate_trial_observation(
 }
 
 /// Run up to `1 + max_retries` trial attempts via `attempt_fn`, immediately
-/// returning on the first [`TrialStatus::Valid`] attempt while preserving all
-/// discarded attempts for auditability (§8).
+/// returning on the first [`TrialStatus::Valid`] attempt (or on a non-retryable
+/// discard such as `--max-bytes` stop) while preserving all discarded attempts
+/// for auditability (§8).
 pub fn run_trial_attempts_with_retries<F>(
     max_retries: usize,
     mut attempt_fn: F,
@@ -2767,9 +3794,10 @@ where
     for attempt_idx in 0..=max_retries {
         let eval = attempt_fn(attempt_idx)?;
         let is_valid = matches!(eval.record.status, TrialStatus::Valid);
+        let retryable = eval.retryable;
         attempts.push(eval.record.clone());
         last = Some(eval);
-        if is_valid {
+        if is_valid || !retryable {
             break;
         }
     }
@@ -2786,9 +3814,141 @@ where
     })
 }
 
+/// Append measurement-boundary barrier flags (`--warmup-done-file`,
+/// `--measure-go-file`, `--measure-done-file`) to a `tokio-tune-loadgen` arg vector.
+pub fn append_loadgen_barrier_args(
+    args: &mut Vec<String>,
+    warmup_done_file: &Path,
+    measure_go_file: &Path,
+    measure_done_file: &Path,
+) {
+    args.push("--warmup-done-file".to_owned());
+    args.push(warmup_done_file.display().to_string());
+    args.push("--measure-go-file".to_owned());
+    args.push(measure_go_file.display().to_string());
+    args.push("--measure-done-file".to_owned());
+    args.push(measure_done_file.display().to_string());
+}
+
+/// RAII temporary barrier directory removed when the trial attempt finishes.
+struct BarrierDirGuard {
+    dir: PathBuf,
+}
+
+impl BarrierDirGuard {
+    fn create(
+        run_id: &str,
+        attempt: usize,
+        drop_to: Option<(u32, u32)>,
+    ) -> Result<Self, ProviderError> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tokio-tune-barrier-{run_id}-{}-{attempt}-{nanos}",
+            std::process::id()
+        ));
+        // If running as UID 0 and dropping workloads to a non-root (uid, gid),
+        // create the 0700 barrier directory owned by that (uid, gid) via
+        // `setpriv` so dropped-privilege loadgen workers can write markers while
+        // other local users cannot access it.
+        let running_as_root = matches!(detect_current_uid_gid(), Some((0, _)));
+        if running_as_root && let Some((uid, gid)) = drop_to {
+            let status = Command::new("setpriv")
+                .args([
+                    "--reuid",
+                    &uid.to_string(),
+                    "--regid",
+                    &gid.to_string(),
+                    "--clear-groups",
+                    "--no-new-privs",
+                    "--",
+                    "mkdir",
+                    "-m",
+                    "700",
+                    &dir.display().to_string(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|source| ProviderError::CommandIo {
+                    program: "setpriv".to_owned(),
+                    source,
+                })?;
+            if !status.success() {
+                return Err(ProviderError::Telemetry {
+                    reason: format!(
+                        "failed to create barrier directory `{}` as {uid}:{gid}",
+                        dir.display()
+                    ),
+                });
+            }
+            return Ok(Self { dir });
+        }
+
+        fs::create_dir_all(&dir).map_err(|source| ProviderError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self { dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for BarrierDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Outcome of polling a set of loadgen barrier marker files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarrierWaitStatus {
+    /// Every expected marker file appeared before `timeout`.
+    AllReady,
+    /// At least one worker thread exited before all markers appeared.
+    WorkerExitedEarly,
+    /// `timeout` elapsed before all markers appeared.
+    TimedOut,
+}
+
+/// Poll until every path in `markers` exists, or until any `worker_exited` flag
+/// becomes `true`, or until `timeout` expires.
+#[must_use]
+pub fn wait_for_barrier_files(
+    markers: &[PathBuf],
+    worker_exited: &[Arc<AtomicBool>],
+    timeout: Duration,
+) -> BarrierWaitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if markers.iter().all(|p| p.exists()) {
+            return BarrierWaitStatus::AllReady;
+        }
+        if worker_exited.iter().any(|f| f.load(Ordering::Acquire)) {
+            return BarrierWaitStatus::WorkerExitedEarly;
+        }
+        if Instant::now() >= deadline {
+            return BarrierWaitStatus::TimedOut;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Orchestrate a single live §8 trial inside an already-provisioned `LocalNetns`
 /// topology, including qdisc verification, sysctl snapshot/apply/restore,
-/// before/after `nstat -az` cross-check, `/proc/stat` steal-time sampling, and
+/// measurement-window-aligned server probe & `nstat -az` cross-check,
+/// `/proc/stat` steal-time sampling, safe stale probe-socket cleanup, and
 /// automatic retry on contamination.
 pub fn run_local_netns_trial(
     provider: &LocalNetns<SystemCommandRunner>,
@@ -2799,6 +3959,7 @@ pub fn run_local_netns_trial(
     harness
         .validate()
         .map_err(|e| invalid_input("harness", e.to_string()))?;
+    validate_supported_ready_probe(&harness.target.ready)?;
     spec.contamination.validate()?;
     if !spec.offered_rps.is_finite() || spec.offered_rps <= 0.0 {
         return Err(invalid_input("offered_rps", "must be finite and > 0"));
@@ -2852,15 +4013,15 @@ pub fn run_local_netns_trial(
         )
     })?;
 
-    // Validate and pre-build all workload loadgen ExecRequests up front so a
-    // bad workload spec fails immediately before spawning any threads or server.
+    // Validate workload specs and wrapping up front so bad config fails
+    // immediately before touching netem, sysctls, or spawning processes.
     let weights = harness.normalized_workload_weights();
     let shares: Vec<f64> = weights.iter().map(|(_, s)| *s).collect();
     let byte_allocs = spec
         .max_bytes
         .map(|total| allocate_byte_budget(total, &shares));
     let load_timeout = spec.warmup + spec.duration + Duration::from_secs(60);
-    let mut wrapped_loadgens = Vec::with_capacity(harness.workloads.len());
+    let mut base_loadgen_args = Vec::with_capacity(harness.workloads.len());
     for (idx, (w_spec, &share)) in harness.workloads.iter().zip(shares.iter()).enumerate() {
         let w_rate = (spec.offered_rps * share).max(0.001);
         let w_max_bytes = byte_allocs.as_ref().map(|a| a[idx]);
@@ -2873,22 +4034,25 @@ pub fn run_local_netns_trial(
             spec.quinn_ca_cert.as_deref(),
             w_max_bytes,
         )?;
-        let req = ExecRequest::new(spec.loadgen_bin.display().to_string())
-            .args(args)
+        let dry_req = ExecRequest::new(spec.loadgen_bin.display().to_string())
+            .args(args.clone())
             .cpus(client_node.allowed_cpus.clone())
             .timeout(load_timeout);
-        wrapped_loadgens.push(provider.wrap_node_exec(client_node, &req)?);
+        let _ = provider.wrap_node_exec(client_node, &dry_req)?;
+        base_loadgen_args.push(args);
     }
+
+    let workload_drop_to = resolve_workload_uid_gid_from(
+        provider.config().privilege_policy,
+        detect_current_uid_gid(),
+        detect_sudo_uid_gid(),
+    )?;
 
     provider.apply_scenario(&prefix, scenario, mtu)?;
     provider.apply_endpoint_qdisc(&prefix, effective_qdisc)?;
 
-    run_trial_attempts_with_retries(spec.max_retries, |_attempt| {
-        // 1. Pre-trial qdisc snapshot on BOTH server & client endpoint veths
-        let (qdisc_server_before, qdisc_client_before) =
-            provider.read_endpoint_qdisc_stats(&prefix)?;
-
-        // 2. Snapshot & apply candidate sysctls (RAII restored on exit/drop)
+    run_trial_attempts_with_retries(spec.max_retries, |attempt| {
+        // 1. Snapshot & apply candidate sysctls (RAII restored on exit/drop)
         let sysctl_tx = SysctlTransaction::apply(
             provider.runner(),
             provider.config().use_sudo,
@@ -2896,6 +4060,15 @@ pub fn run_local_netns_trial(
             host_fp.kernel.as_ref(),
             &filtered_sysctls,
         )?;
+
+        // 2. Clean any stale probe socket from a previously killed run, and arm
+        //    an RAII guard declared BEFORE `target_guard` so drop order stops
+        //    the target process tree first and unlinks any leftover socket second.
+        if let Some(ref sock) = harness.target.probe_socket {
+            let _ = cleanup_stale_unix_socket(sock)?;
+        }
+        let probe_socket_cleanup =
+            ProbeSocketCleanupGuard::new(harness.target.probe_socket.clone());
 
         // 3. Spawn target server inside server netns pinned to server_cpus
         let (target_prog, target_args) = split_command_line(&harness.target.run)?;
@@ -2912,7 +4085,8 @@ pub fn run_local_netns_trial(
             );
         }
         let wrapped_target = provider.wrap_node_exec(&nodes.server, &target_req)?;
-        let mut target_guard = ChildGuard::spawn(&wrapped_target, provider.config().use_sudo)?;
+        let mut target_guard =
+            ProcessTreeGuard::spawn(&wrapped_target, provider.config().use_sudo)?;
 
         // 4. Wait for readiness inside server netns
         wait_for_target_ready(
@@ -2924,7 +4098,57 @@ pub fn run_local_netns_trial(
             &mut target_guard,
         )?;
 
-        // 5. Before snapshots: /proc/stat, nstat -az (server & client), probe / proc/net
+        // 5. Launch weighted open-loop loadgen workers with a warmup/measure
+        //    barrier so server CPU, transport counters, nstat, steal time, and
+        //    qdisc snapshots strictly bracket the measured window (excluding
+        //    driver startup, connection setup, warmup traffic, and drain exit).
+        let barrier_dir = BarrierDirGuard::create(&spec.run_id, attempt, workload_drop_to)?;
+        let go_file = barrier_dir.path().join("measure.go");
+        let mut warmup_markers = Vec::with_capacity(base_loadgen_args.len());
+        let mut done_markers = Vec::with_capacity(base_loadgen_args.len());
+        let mut worker_exited = Vec::with_capacity(base_loadgen_args.len());
+        let mut wrapped_loadgens = Vec::with_capacity(base_loadgen_args.len());
+
+        for (idx, base_args) in base_loadgen_args.iter().enumerate() {
+            let w_done = barrier_dir.path().join(format!("warmup-{idx}.done"));
+            let m_done = barrier_dir.path().join(format!("measure-{idx}.done"));
+            let mut args = base_args.clone();
+            append_loadgen_barrier_args(&mut args, &w_done, &go_file, &m_done);
+            let req = ExecRequest::new(spec.loadgen_bin.display().to_string())
+                .args(args)
+                .cpus(client_node.allowed_cpus.clone())
+                .timeout(load_timeout);
+            wrapped_loadgens.push(provider.wrap_node_exec(client_node, &req)?);
+            warmup_markers.push(w_done);
+            done_markers.push(m_done);
+            worker_exited.push(Arc::new(AtomicBool::new(false)));
+        }
+
+        let mut handles = Vec::with_capacity(wrapped_loadgens.len());
+        for (wrapped, exited_flag) in wrapped_loadgens.into_iter().zip(worker_exited.iter()) {
+            let flag = Arc::clone(exited_flag);
+            handles.push(thread::spawn(move || {
+                let runner = SystemCommandRunner;
+                let res = run_checked(&runner, &wrapped).and_then(|out| {
+                    serde_json::from_str::<LoadgenSummaryReport>(&out.stdout).map_err(|e| {
+                        ProviderError::Telemetry {
+                            reason: format!("invalid `tokio-tune-loadgen` JSON output: {e}"),
+                        }
+                    })
+                });
+                flag.store(true, Ordering::Release);
+                res
+            }));
+        }
+
+        // 6. Wait for all loadgen workers to finish connection setup + warmup,
+        //    then capture aligned `before` snapshots and release `go_file`.
+        let warmup_wait_timeout = spec.warmup + Duration::from_secs(45);
+        let warmup_status =
+            wait_for_barrier_files(&warmup_markers, &worker_exited, warmup_wait_timeout);
+
+        let (qdisc_server_before, qdisc_client_before) =
+            provider.read_endpoint_qdisc_stats(&prefix)?;
         let proc_stat_before = read_host_proc_stat_cpu().ok();
         let nstat_server_before = provider.snapshot_nstat(server_ns).ok();
         let nstat_client_before = provider.snapshot_nstat(client_ns).ok();
@@ -2935,24 +4159,42 @@ pub fn run_local_netns_trial(
             .target
             .probe_socket
             .as_deref()
-            .and_then(|p| fetch_probe_snapshot_unix(p).ok());
+            .map(|p| fetch_probe_snapshot_unix(p).map_err(|e| e.to_string()));
         #[cfg(not(unix))]
-        let probe_before: Option<ProbeSnapshot> = None;
+        let probe_before: Option<Result<ProbeSnapshot, String>> = harness
+            .target
+            .probe_socket
+            .as_ref()
+            .map(|_| Err("Unix domain sockets are unsupported on this platform".to_owned()));
 
-        // 6. Execute weighted open-loop loadgen inside client netns pinned to client_cpus
-        let mut handles = Vec::with_capacity(wrapped_loadgens.len());
-        for wrapped in &wrapped_loadgens {
-            let wrapped_clone = wrapped.clone();
-            handles.push(thread::spawn(move || {
-                let runner = SystemCommandRunner;
-                let out = run_checked(&runner, &wrapped_clone)?;
-                serde_json::from_str::<LoadgenSummaryReport>(&out.stdout).map_err(|e| {
-                    ProviderError::Telemetry {
-                        reason: format!("invalid `tokio-tune-loadgen` JSON output: {e}"),
-                    }
-                })
-            }));
-        }
+        // Always release `go_file` (even if a peer exited early) so remaining
+        // loadgen workers never wait on the gate.
+        let _ = fs::write(&go_file, b"go\n");
+
+        // 7. Wait for all loadgen workers to finish measuring + draining, then
+        //    immediately capture aligned `after` snapshots before joining.
+        let measure_wait_timeout = spec.duration + Duration::from_secs(45);
+        let _ = wait_for_barrier_files(&done_markers, &worker_exited, measure_wait_timeout);
+
+        #[cfg(unix)]
+        let probe_after = harness
+            .target
+            .probe_socket
+            .as_deref()
+            .map(|p| fetch_probe_snapshot_unix(p).map_err(|e| e.to_string()));
+        #[cfg(not(unix))]
+        let probe_after: Option<Result<ProbeSnapshot, String>> = harness
+            .target
+            .probe_socket
+            .as_ref()
+            .map(|_| Err("Unix domain sockets are unsupported on this platform".to_owned()));
+        let server_proc_after = provider.snapshot_netns_proc(server_ns).ok();
+        let client_proc_after = provider.snapshot_netns_proc(client_ns).ok();
+        let nstat_server_after = provider.snapshot_nstat(server_ns).ok();
+        let nstat_client_after = provider.snapshot_nstat(client_ns).ok();
+        let proc_stat_after = read_host_proc_stat_cpu().ok();
+        let (qdisc_server_after, qdisc_client_after) =
+            provider.read_endpoint_qdisc_stats(&prefix)?;
 
         // Always join every worker thread before propagating any error so no
         // background loadgen child outlives the trial.
@@ -2975,33 +4217,28 @@ pub fn run_local_netns_trial(
                 }
             }
         }
+        drop(barrier_dir);
+
+        // 8. Stop server process tree, clean stale probe socket, and restore sysctls.
+        target_guard.stop();
+        drop(probe_socket_cleanup);
         if let Some(err) = first_load_err {
-            target_guard.stop();
             let _ = sysctl_tx.restore();
             return Err(err);
         }
-
-        // 7. After snapshots: probe, /proc/net, nstat -az, /proc/stat, tc -s qdisc show
-        #[cfg(unix)]
-        let probe_after = harness
-            .target
-            .probe_socket
-            .as_deref()
-            .and_then(|p| fetch_probe_snapshot_unix(p).ok());
-        #[cfg(not(unix))]
-        let probe_after: Option<ProbeSnapshot> = None;
-        let server_proc_after = provider.snapshot_netns_proc(server_ns).ok();
-        let client_proc_after = provider.snapshot_netns_proc(client_ns).ok();
-        let nstat_server_after = provider.snapshot_nstat(server_ns).ok();
-        let nstat_client_after = provider.snapshot_nstat(client_ns).ok();
-        let proc_stat_after = read_host_proc_stat_cpu().ok();
-        let (qdisc_server_after, qdisc_client_after) =
-            provider.read_endpoint_qdisc_stats(&prefix)?;
-
-        // 8. Stop server cleanly and unconditionally restore sysctls before scoring
-        target_guard.stop();
+        if warmup_status == BarrierWaitStatus::TimedOut {
+            let _ = sysctl_tx.restore();
+            return Err(ProviderError::Timeout {
+                command: "loadgen warmup-done barrier".to_owned(),
+                timeout: warmup_wait_timeout,
+            });
+        }
         sysctl_tx.restore()?;
 
+        let probe = match (probe_before, probe_after) {
+            (Some(before), Some(after)) => ProbeObservation::configured(before, after),
+            _ => ProbeObservation::Unconfigured,
+        };
         let obs = TrialAttemptObservation {
             expected_qdisc: effective_qdisc.to_owned(),
             qdisc_server_before,
@@ -3010,8 +4247,7 @@ pub fn run_local_netns_trial(
             qdisc_client_after,
             proc_stat_before,
             proc_stat_after,
-            probe_before,
-            probe_after,
+            probe,
             server_proc_before,
             server_proc_after,
             client_proc_before,
@@ -3026,14 +4262,31 @@ pub fn run_local_netns_trial(
     })
 }
 
+fn check_ready_helper_output(out: &ExecOutput) -> Result<bool, ProviderError> {
+    if out.is_success() {
+        return Ok(true);
+    }
+    let stderr = out.stderr.trim();
+    if stderr.contains("unsupported provider operation") {
+        return Err(ProviderError::Unsupported {
+            reason: stderr.to_owned(),
+        });
+    }
+    if stderr.contains("invalid provider input") {
+        return Err(invalid_input("target.ready", stderr.to_owned()));
+    }
+    Ok(false)
+}
+
 fn wait_for_target_ready(
     provider: &LocalNetns<SystemCommandRunner>,
     server_node: &NodeHandle,
     ready: &ReadyProbe,
     timeout: Duration,
     helper_override: Option<&Path>,
-    target_guard: &mut ChildGuard,
+    target_guard: &mut ProcessTreeGuard,
 ) -> Result<(), ProviderError> {
+    validate_supported_ready_probe(ready)?;
     let deadline = Instant::now() + timeout;
     let poll_timeout = Duration::from_millis(250);
     let helper_exe = helper_override.map(Path::to_path_buf).or_else(|| {
@@ -3060,17 +4313,37 @@ fn wait_for_target_ready(
         }
 
         let probe_ok = match ready {
-            ReadyProbe::Unix(_) => probe_ready_once(ready, poll_timeout).is_ok(),
+            ReadyProbe::Unix(_) => match probe_ready_once(ready, poll_timeout) {
+                Ok(()) => true,
+                Err(
+                    e @ (ProviderError::Unsupported { .. } | ProviderError::InvalidInput { .. }),
+                ) => {
+                    return Err(e);
+                }
+                Err(_) => false,
+            },
             ReadyProbe::Tcp(addr) => {
                 if let Some(ref exe) = helper_exe {
                     let req = ExecRequest::new(exe.display().to_string())
                         .args(["internal-probe-ready", "--tcp", addr])
                         .timeout(Duration::from_secs(2));
-                    provider
-                        .exec(server_node, &req)
-                        .is_ok_and(|o| o.is_success())
+                    match provider.exec(server_node, &req) {
+                        Ok(out) => check_ready_helper_output(&out)?,
+                        Err(
+                            e @ (ProviderError::Unsupported { .. }
+                            | ProviderError::InvalidInput { .. }),
+                        ) => return Err(e),
+                        Err(_) => false,
+                    }
                 } else {
-                    probe_ready_once(ready, poll_timeout).is_ok()
+                    match probe_ready_once(ready, poll_timeout) {
+                        Ok(()) => true,
+                        Err(
+                            e @ (ProviderError::Unsupported { .. }
+                            | ProviderError::InvalidInput { .. }),
+                        ) => return Err(e),
+                        Err(_) => false,
+                    }
                 }
             }
             ReadyProbe::Http(url) => {
@@ -3078,11 +4351,23 @@ fn wait_for_target_ready(
                     let req = ExecRequest::new(exe.display().to_string())
                         .args(["internal-probe-ready", "--http", url])
                         .timeout(Duration::from_secs(2));
-                    provider
-                        .exec(server_node, &req)
-                        .is_ok_and(|o| o.is_success())
+                    match provider.exec(server_node, &req) {
+                        Ok(out) => check_ready_helper_output(&out)?,
+                        Err(
+                            e @ (ProviderError::Unsupported { .. }
+                            | ProviderError::InvalidInput { .. }),
+                        ) => return Err(e),
+                        Err(_) => false,
+                    }
                 } else {
-                    probe_ready_once(ready, poll_timeout).is_ok()
+                    match probe_ready_once(ready, poll_timeout) {
+                        Ok(()) => true,
+                        Err(
+                            e @ (ProviderError::Unsupported { .. }
+                            | ProviderError::InvalidInput { .. }),
+                        ) => return Err(e),
+                        Err(_) => false,
+                    }
                 }
             }
         };

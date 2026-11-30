@@ -62,6 +62,108 @@ impl Default for LatencySummary {
     }
 }
 
+/// Compact sparse serializable representation of an [`HdrHistogram`],
+/// storing non-zero `(bucket_low_ns, bucket_high_ns, count)` bins plus exact
+/// bounds so separate loadgen processes can merge latency distributions
+/// losslessly without distorting combined percentiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparseLatencyHistogram {
+    /// Configured significant digits (`1..=4`).
+    pub sig_digits: u8,
+    /// Configured maximum trackable value in nanoseconds.
+    pub max_value_ns: u64,
+    /// Total number of recorded samples across all bins.
+    pub total_count: u64,
+    /// Exact minimum recorded value in nanoseconds (`0` when empty).
+    pub min_ns: u64,
+    /// Exact maximum recorded value in nanoseconds (`0` when empty).
+    pub max_ns: u64,
+    /// Non-zero `(bucket_low_ns, bucket_high_ns, count)` HDR bins in ascending order.
+    pub bins: Vec<(u64, u64, u64)>,
+}
+
+impl SparseLatencyHistogram {
+    /// Validate internal consistency of the sparse histogram (bin count sum
+    /// equals `total_count`, each bin has `low <= high` and `count > 0`).
+    pub fn validate(&self) -> Result<(), Error> {
+        let mut sum = 0u64;
+        for &(low, high, count) in &self.bins {
+            if low > high {
+                return Err(Error::Histogram(format!(
+                    "invalid sparse bin: low ({low}) > high ({high})"
+                )));
+            }
+            if count == 0 {
+                return Err(Error::Histogram(
+                    "sparse histogram bin count must be > 0".to_owned(),
+                ));
+            }
+            sum = sum.checked_add(count).ok_or_else(|| {
+                Error::Histogram("sparse histogram bin counts overflow u64".to_owned())
+            })?;
+        }
+        if sum != self.total_count {
+            return Err(Error::Histogram(format!(
+                "sparse histogram total_count ({}) does not match bin sum ({sum})",
+                self.total_count
+            )));
+        }
+        if self.total_count > 0 && self.min_ns > self.max_ns {
+            return Err(Error::Histogram(format!(
+                "sparse histogram min_ns ({}) > max_ns ({})",
+                self.min_ns, self.max_ns
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compute the exact merged quantile (nanoseconds) across one or more
+    /// [`SparseLatencyHistogram`]s using HDR highest-equivalent-value semantics
+    /// capped at `[global_min, global_max]`.
+    pub fn merged_value_at_quantile(hists: &[&Self], q: f64) -> Result<u64, Error> {
+        if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+            return Err(Error::Histogram(format!(
+                "quantile must be finite and in [0.0, 1.0], got {q}"
+            )));
+        }
+        let mut total_count = 0u64;
+        let mut min_ns = u64::MAX;
+        let mut max_ns = 0u64;
+        let mut merged_bins: Vec<(u64, u64, u64)> = Vec::new();
+        for hist in hists {
+            hist.validate()?;
+            if hist.total_count == 0 {
+                continue;
+            }
+            total_count = total_count.checked_add(hist.total_count).ok_or_else(|| {
+                Error::Histogram("merged sparse histogram count overflows u64".to_owned())
+            })?;
+            min_ns = min_ns.min(hist.min_ns);
+            max_ns = max_ns.max(hist.max_ns);
+            merged_bins.extend_from_slice(&hist.bins);
+        }
+        if total_count == 0 {
+            return Ok(0);
+        }
+        if q == 0.0 {
+            return Ok(min_ns);
+        }
+        if q == 1.0 {
+            return Ok(max_ns);
+        }
+        merged_bins.sort_unstable_by_key(|&(low, high, _)| (high, low));
+        let target_rank = ((q * total_count as f64).ceil() as u64).clamp(1, total_count);
+        let mut cumulative = 0u64;
+        for &(_, high, count) in &merged_bins {
+            cumulative = cumulative.saturating_add(count);
+            if cumulative >= target_rank {
+                return Ok(high.min(max_ns).max(min_ns));
+            }
+        }
+        Ok(max_ns)
+    }
+}
+
 /// High-Dynamic-Range log-linear histogram storing counts of non-negative `u64`
 /// samples (typically latencies in nanoseconds).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,6 +428,20 @@ impl HdrHistogram {
                 (low, high, c)
             })
             .collect()
+    }
+
+    /// Export a lossless [`SparseLatencyHistogram`] snapshot for JSON
+    /// serialization and exact cross-process percentile merging.
+    #[must_use]
+    pub fn to_sparse(&self) -> SparseLatencyHistogram {
+        SparseLatencyHistogram {
+            sig_digits: self.sig_digits,
+            max_value_ns: self.max_value,
+            total_count: self.total_count,
+            min_ns: self.min(),
+            max_ns: self.max(),
+            bins: self.non_zero_bins(),
+        }
     }
 
     fn counts_index(&self, value: u64) -> usize {
