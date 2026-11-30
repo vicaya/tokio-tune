@@ -27,17 +27,22 @@ pub const REQUIRED_GUARD_COUNTERS: &[&str] = &[
     "TcpExtListenDrops",
 ];
 
-/// Error counters that should match tightly (default 0 tolerance) when
-/// cross-checking the in-process probe against `ip netns exec <ns> nstat -az`.
+/// Error and retransmission counters that must match tightly (default `0`
+/// tolerance) when cross-checking the in-process probe against
+/// `ip netns exec <ns> nstat -az`, including `TcpRetransSegs` required by the
+/// §6.2 LAN zero-retransmit-increase guard.
 pub const STRICT_ERROR_COUNTERS: &[&str] = &[
     "UdpRcvbufErrors",
     "UdpSndbufErrors",
     "UdpInErrors",
     "Udp6RcvbufErrors",
     "Udp6SndbufErrors",
+    "TcpRetransSegs",
     "TcpInErrs",
     "TcpExtListenOverflows",
     "TcpExtListenDrops",
+    "TcpExtTCPSynRetrans",
+    "TcpExtTCPRetransFail",
 ];
 
 /// Non-monotonic gauge or static configuration fields present in `/proc/net/snmp`
@@ -98,10 +103,12 @@ impl TransportCountersSnapshot {
         }
     }
 
-    /// Return `true` if all [`REQUIRED_GUARD_COUNTERS`] were captured cleanly.
+    /// Return `true` if the network namespace identity and all
+    /// [`REQUIRED_GUARD_COUNTERS`] were captured cleanly.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.snmp_available
+        self.netns_inode.as_deref().is_some_and(|s| !s.is_empty())
+            && self.snmp_available
             && self.netstat_available
             && self.missing_required_counters.is_empty()
             && self.parse_errors.is_empty()
@@ -157,14 +164,19 @@ impl TransportCountersSnapshot {
 }
 
 /// Transport counter deltas between two [`TransportCountersSnapshot`]s, with
-/// explicit missing-counter, counter-regression, and netns-change detection.
+/// explicit missing-counter, counter-regression, and verified netns-identity
+/// detection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportCountersDelta {
     /// Network namespace inode of `before` snapshot.
     pub before_netns_inode: Option<String>,
     /// Network namespace inode of `after` snapshot.
     pub after_netns_inode: Option<String>,
-    /// `true` when `before` and `after` observed different network namespaces.
+    /// `true` iff BOTH `before` and `after` recorded a non-empty, identical
+    /// network namespace identity. Required for [`Self::complete`] to be `true`.
+    pub netns_verified: bool,
+    /// `true` when `before` and `after` observed differing network namespace
+    /// identities (or only one side was readable).
     pub netns_mismatch: bool,
     /// Per-counter deltas (`after - before`) for monotonic counters present in
     /// both snapshots.
@@ -175,9 +187,10 @@ pub struct TransportCountersDelta {
     pub regressed_counters: Vec<String>,
     /// Any parse errors carried over from `before` or `after`.
     pub parse_errors: Vec<String>,
-    /// `true` iff all required counters were present without regression, parse
-    /// errors, or netns mismatch. A trial with `complete == false` MUST be
-    /// discarded rather than scored as zero drops (§8).
+    /// `true` iff both snapshots verified the same network namespace and all
+    /// required counters were present without regression or parse errors. A
+    /// trial with `complete == false` MUST be discarded rather than scored as
+    /// zero drops (§8).
     pub complete: bool,
 }
 
@@ -185,6 +198,10 @@ impl TransportCountersDelta {
     /// Compute transport counter deltas between `before` and `after`.
     #[must_use]
     pub fn between(before: &TransportCountersSnapshot, after: &TransportCountersSnapshot) -> Self {
+        let netns_verified = matches!(
+            (&before.netns_inode, &after.netns_inode),
+            (Some(a), Some(b)) if !a.is_empty() && a == b
+        );
         let netns_mismatch = before.netns_inode != after.netns_inode;
 
         let mut missing_counters = Vec::new();
@@ -222,7 +239,8 @@ impl TransportCountersDelta {
         let mut parse_errors = before.parse_errors.clone();
         parse_errors.extend(after.parse_errors.iter().cloned());
 
-        let complete = before.snmp_available
+        let complete = netns_verified
+            && before.snmp_available
             && before.netstat_available
             && after.snmp_available
             && after.netstat_available
@@ -234,6 +252,7 @@ impl TransportCountersDelta {
         Self {
             before_netns_inode: before.netns_inode.clone(),
             after_netns_inode: after.netns_inode.clone(),
+            netns_verified,
             netns_mismatch,
             deltas,
             missing_counters,
@@ -531,13 +550,14 @@ pub fn parse_nstat_output(raw: &str) -> Result<BTreeMap<String, u64>, Error> {
 /// deltas against external `ip netns exec <ns> nstat -az` snapshots (§8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrossCheckTolerance {
-    /// Maximum allowed absolute difference for strict error counters
-    /// (`UdpRcvbufErrors`, `UdpSndbufErrors`, `TcpInErrs`, `ListenOverflows`,
-    /// `ListenDrops`, etc.). Defaults to `0` (exact match).
+    /// Maximum allowed absolute difference for strict error and retransmission
+    /// counters (`UdpRcvbufErrors`, `UdpSndbufErrors`, `TcpRetransSegs`,
+    /// `TcpInErrs`, `ListenOverflows`, `ListenDrops`, etc.). Defaults to `0`
+    /// (exact match).
     pub max_error_counter_diff: u64,
-    /// Maximum allowed absolute difference for traffic/volume counters
-    /// (`UdpInDatagrams`, `TcpInSegs`, `TcpOutSegs`, `TcpRetransSegs`, etc.)
-    /// to accommodate minor capture skew between the IPC fetch and `nstat`.
+    /// Maximum allowed absolute difference for ordinary traffic/volume counters
+    /// (`UdpInDatagrams`, `UdpOutDatagrams`, `TcpInSegs`, `TcpOutSegs`) to
+    /// accommodate minor capture skew between the IPC fetch and `nstat`.
     pub max_traffic_counter_diff: u64,
 }
 

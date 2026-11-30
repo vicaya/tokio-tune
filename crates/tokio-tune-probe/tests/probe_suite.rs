@@ -70,13 +70,16 @@ Udp6RcvbufErrors                3
 Udp6SndbufErrors                1
 ";
 
+#[allow(clippy::too_many_arguments)]
 fn write_mock_proc(
     root: &std::path::Path,
     snmp: Option<&str>,
     netstat: Option<&str>,
     snmp6: Option<&str>,
+    netns_inode: Option<&str>,
     stat: Option<&str>,
     status: Option<&str>,
+    task_statuses: &[(u64, &str)],
     clk_tck: Option<usize>,
 ) {
     fs::create_dir_all(root.join("proc/net")).unwrap();
@@ -90,11 +93,23 @@ fn write_mock_proc(
     if let Some(s) = snmp6 {
         fs::write(root.join("proc/net/snmp6"), s).unwrap();
     }
+    #[cfg(unix)]
+    if let Some(inode) = netns_inode {
+        fs::create_dir_all(root.join("proc/self/ns")).unwrap();
+        std::os::unix::fs::symlink(inode, root.join("proc/self/ns/net")).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = netns_inode;
     if let Some(s) = stat {
         fs::write(root.join("proc/self/stat"), s).unwrap();
     }
     if let Some(s) = status {
         fs::write(root.join("proc/self/status"), s).unwrap();
+    }
+    for (tid, raw) in task_statuses {
+        let dir = root.join(format!("proc/self/task/{tid}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("status"), raw).unwrap();
     }
     if let Some(hz) = clk_tck {
         let mut auxv = Vec::new();
@@ -116,8 +131,10 @@ fn proc_net_snmp_netstat_snmp6_parsers_missing_counters_and_nstat_crosscheck() {
         Some(SNMP_BEFORE),
         Some(NETSTAT_BEFORE),
         Some(SNMP6_BEFORE),
+        Some("net:[4026531992]"),
         None,
         None,
+        &[],
         None,
     );
     write_mock_proc(
@@ -125,15 +142,19 @@ fn proc_net_snmp_netstat_snmp6_parsers_missing_counters_and_nstat_crosscheck() {
         Some(SNMP_AFTER),
         Some(NETSTAT_AFTER),
         Some(SNMP6_AFTER),
+        Some("net:[4026531992]"),
         None,
         None,
+        &[],
         None,
     );
 
     let before = read_transport_counters_from_sysroot(before_dir.path());
     let after = read_transport_counters_from_sysroot(after_dir.path());
-    assert!(before.is_complete(), "before: {before:?}");
-    assert!(after.is_complete(), "after: {after:?}");
+    if cfg!(unix) {
+        assert!(before.is_complete(), "before: {before:?}");
+        assert!(after.is_complete(), "after: {after:?}");
+    }
     assert!(before.snmp6_available);
     assert_eq!(before.udp_rcvbuf_errors(), Some(0));
     assert_eq!(after.udp_rcvbuf_errors(), Some(4));
@@ -148,7 +169,10 @@ fn proc_net_snmp_netstat_snmp6_parsers_missing_counters_and_nstat_crosscheck() {
 
     // 2. Delta computes exact differences and ignores gauge TcpCurrEstab dropping (5 -> 2).
     let delta = TransportCountersDelta::between(&before, &after);
-    assert!(delta.is_complete(), "delta: {delta:?}");
+    if cfg!(unix) {
+        assert!(delta.netns_verified);
+        assert!(delta.is_complete(), "delta: {delta:?}");
+    }
     assert_eq!(delta.get("UdpInDatagrams"), Some(800));
     assert_eq!(delta.get("UdpOutDatagrams"), Some(750));
     assert_eq!(delta.udp_rcvbuf_errors(), Some(4));
@@ -173,8 +197,10 @@ Udp: 10 10 0
         Some(incomplete_snmp),
         Some(NETSTAT_BEFORE),
         None,
+        Some("net:[4026531992]"),
         None,
         None,
+        &[],
         None,
     );
     let inc_snap = read_transport_counters_from_sysroot(inc_dir.path());
@@ -198,16 +224,31 @@ Udp: 10 10 0
             .contains(&"UdpRcvbufErrors".to_owned())
     );
 
-    // 4. Netns inode change between before and after forces incomplete delta.
+    // 4. Unknown netns identity (None on BOTH sides) MUST NOT be marked complete!
+    let mut no_ns_before = before.clone();
+    let mut no_ns_after = after.clone();
+    no_ns_before.netns_inode = None;
+    no_ns_after.netns_inode = None;
+    assert!(!no_ns_before.is_complete());
+    let no_ns_delta = TransportCountersDelta::between(&no_ns_before, &no_ns_after);
+    assert!(!no_ns_delta.netns_verified);
+    assert!(!no_ns_delta.netns_mismatch);
+    assert!(
+        !no_ns_delta.is_complete(),
+        "delta with absent netns_inode on both sides must not be complete"
+    );
+
+    // 5. Netns inode change between before and after forces incomplete delta.
     let mut moved_after = after.clone();
     moved_after.netns_inode = Some("net:[999999]".to_owned());
     let mut base_before = before.clone();
     base_before.netns_inode = Some("net:[111111]".to_owned());
     let moved_delta = TransportCountersDelta::between(&base_before, &moved_after);
+    assert!(!moved_delta.netns_verified);
     assert!(moved_delta.netns_mismatch);
     assert!(!moved_delta.is_complete());
 
-    // 5. Monotonic counter regression forces incomplete delta.
+    // 6. Monotonic counter regression forces incomplete delta.
     let regressed_delta = TransportCountersDelta::between(&after, &before);
     assert!(!regressed_delta.is_complete());
     assert!(
@@ -216,7 +257,7 @@ Udp: 10 10 0
             .contains(&"UdpRcvbufErrors".to_owned())
     );
 
-    // 6. Malformed /proc/net/snmp & snmp6 & nstat inputs fail parsing explicitly.
+    // 7. Malformed /proc/net/snmp & snmp6 & nstat inputs fail parsing explicitly.
     assert!(parse_proc_net_paired("Udp: A B\n", "test").is_err());
     assert!(parse_proc_net_paired("Udp: A B\nTcp: 1 2\n", "test").is_err());
     assert!(parse_proc_net_paired("Udp: A B\nUdp: 1\n", "test").is_err());
@@ -226,7 +267,7 @@ Udp: 10 10 0
     assert!(parse_proc_net_snmp6("Udp6InDatagrams 1 extra\n").is_err());
     assert!(parse_nstat_output("UdpInDatagrams nope 0.0\n").is_err());
 
-    // 7. Parse `nstat -az` fixtures and verify cross_check_with_nstat passes & catches mismatches.
+    // 8. Parse `nstat -az` fixtures and verify cross_check_with_nstat passes & catches mismatches.
     let nstat_before_raw = "\
 #kernel
 UdpInDatagrams                  1000               0.0
@@ -262,10 +303,29 @@ TcpExtListenDrops               2                  0.0
     let nb = parse_nstat_output(nstat_before_raw).unwrap();
     let mut na = parse_nstat_output(nstat_after_raw).unwrap();
     let report = cross_check_with_nstat(&delta, &nb, &na, CrossCheckTolerance::default());
+    if cfg!(unix) {
+        assert!(
+            report.is_ok(),
+            "expected matching nstat cross-check: {report:?}"
+        );
+    }
+
+    // Strict tolerance on TcpRetransSegs (LAN health guard requires zero retransmit increase):
+    // a delta of 0 in probe vs 1 in nstat (or 2 vs 3) MUST fail cross_check_with_nstat by default!
+    let mut na_retrans = parse_nstat_output(nstat_after_raw).unwrap();
+    na_retrans.insert("TcpRetransSegs".to_owned(), 6); // nstat delta=3 vs probe delta=2
+    let retrans_report =
+        cross_check_with_nstat(&delta, &nb, &na_retrans, CrossCheckTolerance::default());
     assert!(
-        report.is_ok(),
-        "expected matching nstat cross-check: {report:?}"
+        !retrans_report.is_ok(),
+        "TcpRetransSegs discrepancy of 1 must fail default cross-check"
     );
+    assert!(retrans_report.mismatches.iter().any(|m| {
+        m.counter == "TcpRetransSegs"
+            && m.probe_delta == 2
+            && m.nstat_delta == 3
+            && m.max_allowed_diff == 0
+    }));
 
     // Any discrepancy in strict error counter (UdpRcvbufErrors) fails cross-check.
     na.insert("UdpRcvbufErrors".to_owned(), 5);
@@ -292,7 +352,7 @@ TcpExtListenDrops               2                  0.0
 
     // Nonzero IPv6 drop in nstat when probe had no snmp6 still flags mismatch.
     let v4_only_before = TransportCountersSnapshot::from_counters(
-        None,
+        Some("net:[4026531992]".to_owned()),
         before
             .counters
             .iter()
@@ -304,7 +364,7 @@ TcpExtListenDrops               2                  0.0
         false,
     );
     let v4_only_after = TransportCountersSnapshot::from_counters(
-        None,
+        Some("net:[4026531992]".to_owned()),
         after
             .counters
             .iter()
@@ -344,15 +404,17 @@ TcpExtListenDrops               2                  0.0
 }
 
 #[test]
-fn process_cpu_parser_handles_weird_comm_auxv_clktck_and_deltas() {
+fn process_cpu_parser_handles_weird_comm_per_thread_switches_and_deltas() {
     // comm containing spaces AND nested parentheses!
-    // Fields after `(comm)`: state(0), ppid(1), pgrp(2), session(3), tty(4), tpgid(5),
-    // flags(6), minflt(7), cminflt(8), majflt(9), cmajflt(10), utime(11)=250, stime(12)=50,
-    // cutime(13)=10, cstime(14)=5, priority(15)=20, nice(16)=0, num_threads(17)=8.
+    // Fields after `(comm)`: state(0), ppid(1), ..., utime(11)=250, stime(12)=50,
+    // cutime(13)=10, cstime(14)=5, priority(15)=20, nice(16)=0, num_threads(17)=8,
+    // itrealvalue(18)=0, starttime(19)=5168496.
     let stat_before =
-        "4242 (api (worker) #1) R 1 1 1 0 -1 4194304 100 0 0 0 250 50 10 5 20 0 8 0 1000\n";
+        "4242 (api (worker) #1) R 1 1 1 0 -1 4194304 100 0 0 0 250 50 10 5 20 0 8 0 5168496\n";
     let stat_after =
-        "4242 (api (worker) #1) R 1 1 1 0 -1 4194304 120 0 0 0 350 100 10 5 20 0 8 0 1000\n";
+        "4242 (api (worker) #1) R 1 1 1 0 -1 4194304 120 0 0 0 350 100 10 5 20 0 8 0 5168496\n";
+    // Leader thread barely switches (+1 voluntary), while worker thread 4243 switches +100
+    // and newly spawned worker 4245 switches +20 (and transient thread 4244 exits).
     let status_before = "\
 Name:\tapi
 VmRSS:\t   65536 kB
@@ -362,9 +424,15 @@ nonvoluntary_ctxt_switches:\t25
     let status_after = "\
 Name:\tapi
 VmRSS:\t   73728 kB
-voluntary_ctxt_switches:\t1450
-nonvoluntary_ctxt_switches:\t40
+voluntary_ctxt_switches:\t1001
+nonvoluntary_ctxt_switches:\t26
 ";
+    let t4242_b = "voluntary_ctxt_switches:\t1000\nnonvoluntary_ctxt_switches:\t25\n";
+    let t4242_a = "voluntary_ctxt_switches:\t1001\nnonvoluntary_ctxt_switches:\t26\n";
+    let t4243_b = "voluntary_ctxt_switches:\t500\nnonvoluntary_ctxt_switches:\t10\n";
+    let t4243_a = "voluntary_ctxt_switches:\t600\nnonvoluntary_ctxt_switches:\t15\n";
+    let t4244_b = "voluntary_ctxt_switches:\t12\nnonvoluntary_ctxt_switches:\t1\n";
+    let t4245_a = "voluntary_ctxt_switches:\t20\nnonvoluntary_ctxt_switches:\t3\n";
 
     let dir_b = TempDir::new().unwrap();
     let dir_a = TempDir::new().unwrap();
@@ -373,8 +441,10 @@ nonvoluntary_ctxt_switches:\t40
         None,
         None,
         None,
+        None,
         Some(stat_before),
         Some(status_before),
+        &[(4242, t4242_b), (4243, t4243_b), (4244, t4244_b)],
         Some(100),
     );
     write_mock_proc(
@@ -382,8 +452,10 @@ nonvoluntary_ctxt_switches:\t40
         None,
         None,
         None,
+        None,
         Some(stat_after),
         Some(status_after),
+        &[(4242, t4242_a), (4243, t4243_a), (4245, t4245_a)],
         Some(100),
     );
 
@@ -391,11 +463,13 @@ nonvoluntary_ctxt_switches:\t40
     let cpu_a = read_process_cpu_from_sysroot(dir_a.path());
     assert!(cpu_b.available && cpu_b.clk_tck_detected);
     assert_eq!(cpu_b.clk_tck_hz, 100);
+    assert_eq!(cpu_b.start_time_ticks, Some(5_168_496));
     assert_eq!(cpu_b.user_ns, 2_500_000_000);
     assert_eq!(cpu_b.system_ns, 500_000_000);
     assert_eq!(cpu_b.total_ns(), 3_000_000_000);
     assert_eq!(cpu_b.num_threads, Some(8));
     assert_eq!(cpu_b.rss_bytes, Some(65_536 * 1024));
+    assert_eq!(cpu_b.thread_ctxt_switches.len(), 3);
 
     let delta = tokio_tune_probe::ProcessCpuDelta::between(&cpu_b, &cpu_a, 1_000_000_000).unwrap();
     assert_eq!(delta.user_ns, 1_000_000_000);
@@ -404,8 +478,14 @@ nonvoluntary_ctxt_switches:\t40
     assert!((delta.cpu_utilization_cores.unwrap() - 1.5).abs() < 1e-9);
     assert!((delta.cpu_seconds_per_request(1500).unwrap() - 0.001).abs() < 1e-9);
     assert_eq!(delta.cpu_seconds_per_request(0), None);
-    assert_eq!(delta.voluntary_ctxt_switches_delta, Some(450));
-    assert_eq!(delta.nonvoluntary_ctxt_switches_delta, Some(15));
+    // Process-wide per-thread deltas: leader(+1) + worker4243(+100) + new4245(+20) = 121!
+    assert_eq!(delta.voluntary_ctxt_switches_delta, Some(121));
+    // Non-voluntary: leader(+1) + worker4243(+5) + new4245(+3) = 9!
+    assert_eq!(delta.nonvoluntary_ctxt_switches_delta, Some(9));
+    assert_eq!(delta.exited_threads_during_interval, 1);
+    // Leader-thread-only counters stay clearly separated (+1 / +1).
+    assert_eq!(delta.leader_voluntary_ctxt_switches_delta, Some(1));
+    assert_eq!(delta.leader_nonvoluntary_ctxt_switches_delta, Some(1));
 
     // Error paths: unavailable CPU, counter regression, bad stat/clk_tck.
     let unavail = tokio_tune_probe::ProcessCpuSnapshot::unavailable();
@@ -426,6 +506,8 @@ nonvoluntary_ctxt_switches:\t40
         let live = read_process_cpu();
         assert!(live.available);
         assert!(live.clk_tck_hz > 0);
+        assert!(live.start_time_ticks.is_some());
+        assert!(!live.thread_ctxt_switches.is_empty());
     }
 }
 
@@ -514,19 +596,22 @@ send_buffer = "32KiB"
         .await
         .expect("fetch before via tcp");
     assert_eq!(before.schema_version, 1);
+    assert_eq!(before.probe_instance_id, probe.instance_id());
     assert_eq!(before.runtime.num_workers, 2);
     assert_eq!(before.runtime.tokio_unstable_enabled, cfg!(tokio_unstable));
     assert!(before.sockets.iter().any(|s| s.section == "quic_public"));
     assert!(before.sockets.iter().any(|s| s.section == "verified_udp"));
 
-    // Do real Tokio async work + loopback UDP exchange so live runtime/netns counters advance!
+    // Do real Tokio async work + loopback UDP exchange + worker-thread context switches!
     let recv_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let recv_addr = recv_udp.local_addr().unwrap();
     let send_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut handles = Vec::new();
     for _ in 0..8 {
         handles.push(tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
         }));
     }
     for _ in 0..10 {
@@ -557,10 +642,16 @@ send_buffer = "32KiB"
     }
 
     if cfg!(target_os = "linux") {
+        assert!(delta.transport.netns_verified);
         assert!(delta.transport.is_complete());
         assert!(delta.transport.get("UdpInDatagrams").unwrap() >= 10);
         assert!(delta.transport.get("UdpOutDatagrams").unwrap() >= 10);
-        assert!(delta.cpu.is_some());
+        let cpu_delta = delta.cpu.as_ref().expect("linux cpu delta");
+        // Per-thread /proc/self/task/*/status captures worker-thread switches!
+        assert!(
+            cpu_delta.voluntary_ctxt_switches_delta.unwrap_or(0) >= 20,
+            "expected worker voluntary context switches >= 20, got {cpu_delta:?}"
+        );
 
         // If `nstat` is installed on the Linux runner, verify `parse_nstat_output` parses
         // real `nstat -az` output cleanly and matches our live counter snapshot keys.
@@ -574,6 +665,42 @@ send_buffer = "32KiB"
             }
         }
     }
+
+    // 4. ProbeDelta::between MUST reject mismatched process/probe identities (restarts & PID reuse!).
+    let mut wrong_pid = after.clone();
+    wrong_pid.pid = before.pid.wrapping_add(1);
+    assert!(matches!(
+        ProbeDelta::between(&before, &wrong_pid),
+        Err(Error::ProbeIdentityMismatch { .. })
+    ));
+
+    // Simulate container PID 1 restart: same PID, later monotonic_ns, different Probe instance!
+    let restarted_probe = Probe::current();
+    assert_ne!(restarted_probe.instance_id(), probe.instance_id());
+    let mut restarted_snap = restarted_probe.snapshot();
+    restarted_snap.monotonic_ns = before.monotonic_ns + 1_000_000;
+    assert_eq!(restarted_snap.pid, before.pid);
+    assert!(matches!(
+        ProbeDelta::between(&before, &restarted_snap),
+        Err(Error::ProbeIdentityMismatch { .. })
+    ));
+
+    // Changed kernel process starttime (PID reuse even if instance_id were forged).
+    let mut wrong_start = after.clone();
+    wrong_start.process_start_time_ticks =
+        Some(before.process_start_time_ticks.unwrap_or(0).wrapping_add(1));
+    assert!(matches!(
+        ProbeDelta::between(&before, &wrong_start),
+        Err(Error::ProbeIdentityMismatch { .. })
+    ));
+
+    // Empty probe_instance_id is rejected.
+    let mut empty_id = after.clone();
+    empty_id.probe_instance_id.clear();
+    assert!(matches!(
+        ProbeDelta::between(&before, &empty_id),
+        Err(Error::ProbeIdentityMismatch { .. })
+    ));
 
     // Exercise HTTP error codes (404, 405, 400, truncated 400, 431) on the local server.
     for (raw_req, expected_code) in [
@@ -619,7 +746,7 @@ send_buffer = "32KiB"
 
     tcp_server.shutdown().await;
 
-    // 4. Spin up Unix domain socket ProbeServer (cross-netns IPC mode) and verify cleanup on shutdown.
+    // 5. Spin up Unix domain socket ProbeServer (cross-netns IPC mode) and verify cleanup on shutdown.
     #[cfg(unix)]
     {
         let uds_dir = TempDir::new().unwrap();
@@ -633,6 +760,7 @@ send_buffer = "32KiB"
             .await
             .expect("fetch via unix");
         assert_eq!(uds_snap.pid, std::process::id());
+        assert_eq!(uds_snap.probe_instance_id, probe.instance_id());
         assert!(uds_snap.sockets.iter().any(|s| s.section == "grpc_in"));
 
         uds_server.shutdown().await;
@@ -642,7 +770,7 @@ send_buffer = "32KiB"
         );
     }
 
-    // 5. RuntimeMetricsDelta error checks (topology change & counter regression).
+    // 6. RuntimeMetricsDelta error checks (topology change & counter regression).
     let rt_a = capture_runtime_metrics(&tokio::runtime::Handle::current());
     let mut rt_diff_workers = rt_a.clone();
     rt_diff_workers.num_workers += 1;

@@ -1,6 +1,8 @@
-//! Safe (`#![forbid(unsafe_code)]`) Linux process CPU usage reader from
-//! `/proc/self/stat`, `/proc/self/auxv` (`AT_CLKTCK`), and `/proc/self/status`.
+//! Safe (`#![forbid(unsafe_code)]`) Linux process CPU usage and per-thread
+//! context-switch reader from `/proc/self/stat`, `/proc/self/auxv`
+//! (`AT_CLKTCK`), `/proc/self/status`, and `/proc/self/task/*/status`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -12,6 +14,16 @@ use crate::Error;
 /// not advertise `AT_CLKTCK`.
 pub const DEFAULT_CLK_TCK_HZ: u64 = 100;
 
+/// Per-thread cumulative context-switch counters read from
+/// `/proc/self/task/<tid>/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadContextSwitches {
+    /// Cumulative voluntary context switches for this OS thread.
+    pub voluntary: u64,
+    /// Cumulative involuntary context switches for this OS thread.
+    pub nonvoluntary: u64,
+}
+
 /// Point-in-time process CPU and scheduling statistics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessCpuSnapshot {
@@ -21,9 +33,13 @@ pub struct ProcessCpuSnapshot {
     pub clk_tck_hz: u64,
     /// `true` when `clk_tck_hz` was read directly from `/proc/self/auxv`.
     pub clk_tck_detected: bool,
-    /// Cumulative user-mode CPU time in nanoseconds (`utime`).
+    /// Process start time after system boot in clock ticks (`starttime`, field
+    /// 22 of `/proc/self/stat`), used to distinguish process incarnations even
+    /// when a container reuses the same PID.
+    pub start_time_ticks: Option<u64>,
+    /// Cumulative process-wide user-mode CPU time in nanoseconds (`utime`).
     pub user_ns: u64,
-    /// Cumulative kernel-mode CPU time in nanoseconds (`stime`).
+    /// Cumulative process-wide kernel-mode CPU time in nanoseconds (`stime`).
     pub system_ns: u64,
     /// Cumulative waited-for children user CPU time in nanoseconds (`cutime`).
     pub children_user_ns: u64,
@@ -31,10 +47,20 @@ pub struct ProcessCpuSnapshot {
     pub children_system_ns: u64,
     /// Current number of threads in this process (`num_threads`).
     pub num_threads: Option<u64>,
-    /// Cumulative voluntary context switches from `/proc/self/status`, if present.
-    pub voluntary_ctxt_switches: Option<u64>,
-    /// Cumulative involuntary context switches from `/proc/self/status`, if present.
-    pub nonvoluntary_ctxt_switches: Option<u64>,
+    /// Per-thread cumulative context-switch counters keyed by Linux TID from
+    /// `/proc/self/task/<tid>/status` (covers all Tokio worker and blocking
+    /// threads, unlike `/proc/self/status` which only reports the thread-group
+    /// leader).
+    #[serde(default)]
+    pub thread_ctxt_switches: BTreeMap<u64, ThreadContextSwitches>,
+    /// Cumulative voluntary context switches for the **thread-group leader
+    /// thread only** (read from `/proc/self/status`; does NOT include worker
+    /// threads).
+    pub leader_voluntary_ctxt_switches: Option<u64>,
+    /// Cumulative involuntary context switches for the **thread-group leader
+    /// thread only** (read from `/proc/self/status`; does NOT include worker
+    /// threads).
+    pub leader_nonvoluntary_ctxt_switches: Option<u64>,
     /// Resident set size (`VmRSS`) in bytes from `/proc/self/status`, if present.
     pub rss_bytes: Option<u64>,
 }
@@ -53,13 +79,15 @@ impl ProcessCpuSnapshot {
             available: false,
             clk_tck_hz: DEFAULT_CLK_TCK_HZ,
             clk_tck_detected: false,
+            start_time_ticks: None,
             user_ns: 0,
             system_ns: 0,
             children_user_ns: 0,
             children_system_ns: 0,
             num_threads: None,
-            voluntary_ctxt_switches: None,
-            nonvoluntary_ctxt_switches: None,
+            thread_ctxt_switches: BTreeMap::new(),
+            leader_voluntary_ctxt_switches: None,
+            leader_nonvoluntary_ctxt_switches: None,
             rss_bytes: None,
         }
     }
@@ -68,20 +96,34 @@ impl ProcessCpuSnapshot {
 /// Process CPU usage delta across a measurement interval.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessCpuDelta {
-    /// User-mode CPU time consumed during the interval (nanoseconds).
+    /// Process-wide user-mode CPU time consumed during the interval (nanoseconds).
     pub user_ns: u64,
-    /// Kernel-mode CPU time consumed during the interval (nanoseconds).
+    /// Process-wide kernel-mode CPU time consumed during the interval (nanoseconds).
     pub system_ns: u64,
-    /// Total process CPU time (`user_ns + system_ns`, nanoseconds).
+    /// Total process-wide CPU time (`user_ns + system_ns`, nanoseconds).
     pub total_ns: u64,
     /// Wall-clock duration of the interval (nanoseconds).
     pub wall_elapsed_ns: u64,
     /// Mean CPU cores utilized (`total_ns / wall_elapsed_ns`), if `wall_elapsed_ns > 0`.
     pub cpu_utilization_cores: Option<f64>,
-    /// Voluntary context switches during the interval, if available.
+    /// Process-wide voluntary context-switch delta summed across all OS threads
+    /// observed in `/proc/self/task/<tid>/status` (surviving threads' deltas
+    /// plus newly spawned threads' totals). `None` when per-thread task stats
+    /// were unavailable in either snapshot.
     pub voluntary_ctxt_switches_delta: Option<u64>,
-    /// Involuntary context switches during the interval, if available.
+    /// Process-wide involuntary context-switch delta summed across all OS
+    /// threads observed in `/proc/self/task/<tid>/status`. `None` when
+    /// per-thread task stats were unavailable in either snapshot.
     pub nonvoluntary_ctxt_switches_delta: Option<u64>,
+    /// Number of OS threads present in `before` that exited before `after`
+    /// (their final switches after `before` are no longer visible in `/proc/self/task`).
+    pub exited_threads_during_interval: usize,
+    /// Thread-group leader-only voluntary context-switch delta from
+    /// `/proc/self/status` (does NOT include Tokio worker threads).
+    pub leader_voluntary_ctxt_switches_delta: Option<u64>,
+    /// Thread-group leader-only involuntary context-switch delta from
+    /// `/proc/self/status` (does NOT include Tokio worker threads).
+    pub leader_nonvoluntary_ctxt_switches_delta: Option<u64>,
 }
 
 impl ProcessCpuDelta {
@@ -116,16 +158,59 @@ impl ProcessCpuDelta {
         let cpu_utilization_cores =
             (wall_elapsed_ns > 0).then(|| total_ns as f64 / wall_elapsed_ns as f64);
 
-        let voluntary_ctxt_switches_delta = match (
-            before.voluntary_ctxt_switches,
-            after.voluntary_ctxt_switches,
+        let (
+            voluntary_ctxt_switches_delta,
+            nonvoluntary_ctxt_switches_delta,
+            exited_threads_during_interval,
+        ) = if !before.thread_ctxt_switches.is_empty() && !after.thread_ctxt_switches.is_empty() {
+            let mut vol_sum = 0u64;
+            let mut nonvol_sum = 0u64;
+            for (tid, after_sw) in &after.thread_ctxt_switches {
+                if let Some(before_sw) = before.thread_ctxt_switches.get(tid) {
+                    let dv = after_sw
+                        .voluntary
+                        .checked_sub(before_sw.voluntary)
+                        .ok_or_else(|| Error::CounterRegression {
+                            counter: format!("cpu.task.{tid}.voluntary_ctxt_switches"),
+                            before: before_sw.voluntary,
+                            after: after_sw.voluntary,
+                        })?;
+                    let dnv = after_sw
+                        .nonvoluntary
+                        .checked_sub(before_sw.nonvoluntary)
+                        .ok_or_else(|| Error::CounterRegression {
+                            counter: format!("cpu.task.{tid}.nonvoluntary_ctxt_switches"),
+                            before: before_sw.nonvoluntary,
+                            after: after_sw.nonvoluntary,
+                        })?;
+                    vol_sum = vol_sum.saturating_add(dv);
+                    nonvol_sum = nonvol_sum.saturating_add(dnv);
+                } else {
+                    // Thread spawned during the interval: all of its switches occurred in-window.
+                    vol_sum = vol_sum.saturating_add(after_sw.voluntary);
+                    nonvol_sum = nonvol_sum.saturating_add(after_sw.nonvoluntary);
+                }
+            }
+            let exited = before
+                .thread_ctxt_switches
+                .keys()
+                .filter(|tid| !after.thread_ctxt_switches.contains_key(*tid))
+                .count();
+            (Some(vol_sum), Some(nonvol_sum), exited)
+        } else {
+            (None, None, 0)
+        };
+
+        let leader_voluntary_ctxt_switches_delta = match (
+            before.leader_voluntary_ctxt_switches,
+            after.leader_voluntary_ctxt_switches,
         ) {
             (Some(b), Some(a)) => a.checked_sub(b),
             _ => None,
         };
-        let nonvoluntary_ctxt_switches_delta = match (
-            before.nonvoluntary_ctxt_switches,
-            after.nonvoluntary_ctxt_switches,
+        let leader_nonvoluntary_ctxt_switches_delta = match (
+            before.leader_nonvoluntary_ctxt_switches,
+            after.leader_nonvoluntary_ctxt_switches,
         ) {
             (Some(b), Some(a)) => a.checked_sub(b),
             _ => None,
@@ -139,6 +224,9 @@ impl ProcessCpuDelta {
             cpu_utilization_cores,
             voluntary_ctxt_switches_delta,
             nonvoluntary_ctxt_switches_delta,
+            exited_threads_during_interval,
+            leader_voluntary_ctxt_switches_delta,
+            leader_nonvoluntary_ctxt_switches_delta,
         })
     }
 
@@ -180,12 +268,44 @@ pub fn read_process_cpu_from_sysroot(root: &Path) -> ProcessCpuSnapshot {
 
     if let Ok(status_raw) = fs::read_to_string(root.join("proc/self/status")) {
         let (vol, nonvol, rss) = parse_proc_status(&status_raw);
-        snap.voluntary_ctxt_switches = vol;
-        snap.nonvoluntary_ctxt_switches = nonvol;
+        snap.leader_voluntary_ctxt_switches = vol;
+        snap.leader_nonvoluntary_ctxt_switches = nonvol;
         snap.rss_bytes = rss;
     }
 
+    snap.thread_ctxt_switches = read_thread_ctxt_switches(root);
+
     snap
+}
+
+fn read_thread_ctxt_switches(root: &Path) -> BTreeMap<u64, ThreadContextSwitches> {
+    let mut out = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(root.join("proc/self/task")) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        let (vol, nonvol, _) = parse_proc_status(&raw);
+        if let (Some(voluntary), Some(nonvoluntary)) = (vol, nonvol) {
+            out.insert(
+                tid,
+                ThreadContextSwitches {
+                    voluntary,
+                    nonvoluntary,
+                },
+            );
+        }
+    }
+    out
 }
 
 /// Parse `AT_CLKTCK` (tag `17`) from `/proc/self/auxv` bytes without `unsafe`.
@@ -240,6 +360,7 @@ pub fn parse_proc_stat(raw: &str, clk_tck_hz: u64) -> Result<ProcessCpuSnapshot,
     //   13 -> cutime (field 16)
     //   14 -> cstime (field 17)
     //   17 -> num_threads (field 20)
+    //   19 -> starttime (field 22)
     if fields.len() <= 17 {
         return Err(Error::ParseProc {
             source_name: "/proc/self/stat".to_owned(),
@@ -262,18 +383,25 @@ pub fn parse_proc_stat(raw: &str, clk_tck_hz: u64) -> Result<ProcessCpuSnapshot,
     let cutime = parse_u64(13, "cutime")?;
     let cstime = parse_u64(14, "cstime")?;
     let num_threads = parse_u64(17, "num_threads")?;
+    let start_time_ticks = if fields.len() > 19 {
+        Some(parse_u64(19, "starttime")?)
+    } else {
+        None
+    };
 
     Ok(ProcessCpuSnapshot {
         available: true,
         clk_tck_hz,
         clk_tck_detected: false,
+        start_time_ticks,
         user_ns: ticks_to_ns(utime, clk_tck_hz),
         system_ns: ticks_to_ns(stime, clk_tck_hz),
         children_user_ns: ticks_to_ns(cutime, clk_tck_hz),
         children_system_ns: ticks_to_ns(cstime, clk_tck_hz),
         num_threads: Some(num_threads),
-        voluntary_ctxt_switches: None,
-        nonvoluntary_ctxt_switches: None,
+        thread_ctxt_switches: BTreeMap::new(),
+        leader_voluntary_ctxt_switches: None,
+        leader_nonvoluntary_ctxt_switches: None,
         rss_bytes: None,
     })
 }

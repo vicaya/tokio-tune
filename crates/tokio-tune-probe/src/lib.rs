@@ -17,7 +17,10 @@ pub mod server;
 pub mod socket;
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio_tune::SocketVerification;
 
-pub use cpu::{ProcessCpuDelta, ProcessCpuSnapshot};
+pub use cpu::{ProcessCpuDelta, ProcessCpuSnapshot, ThreadContextSwitches};
 pub use netns::{
     CounterMismatch, CrossCheckTolerance, NstatCrossCheckReport, REQUIRED_GUARD_COUNTERS,
     STRICT_ERROR_COUNTERS, TransportCountersDelta, TransportCountersSnapshot,
@@ -38,6 +41,30 @@ pub use socket::{
     inspect_std_tcp_stream, inspect_std_udp, inspect_tokio_tcp_listener, inspect_tokio_tcp_stream,
     inspect_tokio_udp,
 };
+
+static NEXT_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_probe_instance_id() -> String {
+    let seq = NEXT_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Ok(uuid) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") {
+        let trimmed = uuid.trim();
+        if !trimmed.is_empty() {
+            return format!("{trimmed}-{seq}");
+        }
+    }
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u32(std::process::id());
+    h1.write_u64(seq);
+    h1.write_u128(now_ns);
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(h1.finish());
+    h2.write_u64(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    format!("{:016x}{:016x}-{seq}", h1.finish(), h2.finish())
+}
 
 /// Errors returned by `tokio-tune-probe`.
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +99,15 @@ pub enum Error {
         before: u64,
         /// Later value.
         after: u64,
+    },
+
+    /// Snapshots passed to [`ProbeDelta::between`] did not originate from the
+    /// same process incarnation and [`Probe`] instance (e.g. service restarted
+    /// mid-trial, even if a container reused the same PID).
+    #[error("probe snapshot identity mismatch: {reason}")]
+    ProbeIdentityMismatch {
+        /// Detailed explanation of the mismatched identity field.
+        reason: String,
     },
 
     /// Tokio runtime worker count changed between snapshots.
@@ -119,6 +155,13 @@ pub struct ProbeSnapshot {
     pub schema_version: u32,
     /// Process ID of the probed service.
     pub pid: u32,
+    /// Unique identifier for the [`Probe`] instance that produced this
+    /// snapshot, distinguishing service restarts even when a container reuses
+    /// the same PID.
+    pub probe_instance_id: String,
+    /// Kernel process start time in clock ticks after boot (`starttime` from
+    /// `/proc/self/stat`), if available.
+    pub process_start_time_ticks: Option<u64>,
     /// Wall-clock timestamp in nanoseconds since Unix epoch.
     pub timestamp_unix_ns: u64,
     /// Monotonic elapsed nanoseconds since the [`Probe`] instance was created.
@@ -151,7 +194,45 @@ pub struct ProbeDelta {
 
 impl ProbeDelta {
     /// Compute the delta between `before` and `after` [`ProbeSnapshot`]s.
+    ///
+    /// Verifies that both snapshots originated from the exact same process
+    /// incarnation (`pid`, `process_start_time_ticks`) and [`Probe`] instance
+    /// (`probe_instance_id`) so a mid-trial service restart (even with reused
+    /// container PID) can never produce bogus deltas.
     pub fn between(before: &ProbeSnapshot, after: &ProbeSnapshot) -> Result<Self, Error> {
+        if before.schema_version != after.schema_version {
+            return Err(Error::ProbeIdentityMismatch {
+                reason: format!(
+                    "schema_version changed ({} -> {})",
+                    before.schema_version, after.schema_version
+                ),
+            });
+        }
+        if before.pid != after.pid {
+            return Err(Error::ProbeIdentityMismatch {
+                reason: format!("process PID changed ({} -> {})", before.pid, after.pid),
+            });
+        }
+        if before.probe_instance_id.is_empty()
+            || after.probe_instance_id.is_empty()
+            || before.probe_instance_id != after.probe_instance_id
+        {
+            return Err(Error::ProbeIdentityMismatch {
+                reason: format!(
+                    "probe_instance_id mismatch (`{}` -> `{}`)",
+                    before.probe_instance_id, after.probe_instance_id
+                ),
+            });
+        }
+        if before.process_start_time_ticks != after.process_start_time_ticks {
+            return Err(Error::ProbeIdentityMismatch {
+                reason: format!(
+                    "process_start_time_ticks changed ({:?} -> {:?})",
+                    before.process_start_time_ticks, after.process_start_time_ticks
+                ),
+            });
+        }
+
         let elapsed_ns = after
             .monotonic_ns
             .checked_sub(before.monotonic_ns)
@@ -184,6 +265,7 @@ impl ProbeDelta {
 }
 
 struct ProbeInner {
+    instance_id: String,
     handle: Handle,
     started_at: Instant,
     sysroot: PathBuf,
@@ -199,6 +281,7 @@ pub struct Probe {
 impl std::fmt::Debug for Probe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Probe")
+            .field("instance_id", &self.inner.instance_id)
             .field("sysroot", &self.inner.sysroot)
             .finish()
     }
@@ -223,12 +306,19 @@ impl Probe {
     pub fn with_sysroot(handle: Handle, sysroot: PathBuf) -> Self {
         Self {
             inner: Arc::new(ProbeInner {
+                instance_id: generate_probe_instance_id(),
                 handle,
                 started_at: Instant::now(),
                 sysroot,
                 sockets: RwLock::new(BTreeMap::new()),
             }),
         }
+    }
+
+    /// Unique identifier for this [`Probe`] instance.
+    #[must_use]
+    pub fn instance_id(&self) -> &str {
+        &self.inner.instance_id
     }
 
     /// Record (or update) a [`SocketBufferSnapshot`] keyed by its section name.
@@ -312,9 +402,12 @@ impl Probe {
             .cloned()
             .collect();
 
+        let process_start_time_ticks = cpu.start_time_ticks;
         ProbeSnapshot {
             schema_version: 1,
             pid: std::process::id(),
+            probe_instance_id: self.inner.instance_id.clone(),
+            process_start_time_ticks,
             timestamp_unix_ns,
             monotonic_ns,
             runtime,
