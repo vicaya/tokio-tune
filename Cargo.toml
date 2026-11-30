@@ -15,6 +15,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
 
 [workspace.dependencies]
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
@@ -26,8 +27,11 @@ rcgen = "0.14"
 regex = "1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
 syn = { version = "3", features = ["full"] }
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"] }
 tokio-stream = { version = "0.1", features = ["net"] }

@@ -1,0 +1,23 @@
+[package]
+name = "cargo-tokio-tune"
+description = "Companion sysctl emitter, coherence checker, and tuning CLI for tokio-tune"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio-tune = { workspace = true, default-features = false }
+
+[dev-dependencies]
+serde_yaml_ng = { workspace = true }
+tempfile = { workspace = true }

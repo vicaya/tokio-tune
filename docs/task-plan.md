@@ -21,7 +21,7 @@
 |---|---|---:|---|
 | **Foundation** | Repo bootstrap, design doc, task plan | 3 / 3 | ✅ Merged |
 | **Phase 0 – Core** | Workspace, schema v2, host detect, Tokio builder, `#[tokio_tune::main]` | 0 / 5 | 🔄 PRs #4–#8 ready |
-| **Phase 1 – Adapters + sysctl** | quinn/tonic/hyper adapters, derived/baseline sysctl emitter, coherence checks | 0 / 3 | 🔄 In Progress (`P1.1` ready, `P1.2`) |
+| **Phase 1 – Adapters + sysctl** | quinn/tonic/hyper adapters, derived/baseline sysctl emitter, coherence checks | 0 / 3 | 🔄 In Progress (`P1.1`–`P1.2` ready, `P1.3`) |
 | **Phase 2 – Local harness** | Probe, open-loop loadgen, stats/TOST, 3-netns `LocalNetns` runner | 0 / 4 | ⬜ Planned |
 | **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | ⬜ Planned |
 | **Phase 4 – Smarter search** | Surrogate model + successive halving, sensitivity, searched sysctls, per-class `when` | 0 / 2 | ⬜ Planned |
@@ -156,8 +156,8 @@ Every implementation PR should satisfy the following before merge:
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
 | **P1.1** | `tokio-tune-quinn` adapter (quinn 0.11) | `antigravity/adapter-quinn` | P0.4 | 🔄 In Progress | [#9](https://github.com/vicaya/tokio-tune/pull/9) |
-| **P1.2** | `tokio-tune-tonic` and `tokio-tune-hyper` adapters | `antigravity/adapters-tonic-hyper` | P0.4 | 🔄 In Progress | — |
-| **P1.3** | Sysctl emitter, coherence checks, k8s split, and initial `cargo-tokio-tune` CLI | `*/sysctl-emitter-cli` | P0.4 | ⬜ Planned | — |
+| **P1.2** | `tokio-tune-tonic` and `tokio-tune-hyper` adapters | `antigravity/adapters-tonic-hyper` | P0.4 | 🔄 In Progress | [#10](https://github.com/vicaya/tokio-tune/pull/10) |
+| **P1.3** | Sysctl emitter, coherence checks, k8s split, and initial `cargo-tokio-tune` CLI | `antigravity/sysctl-emitter-cli` | P0.4 | 🔄 In Progress | — |
 
 #### P1.1 — Quinn adapter (`tokio-tune-quinn`)
 - **Deliverables:**
@@ -337,7 +337,7 @@ Every implementation PR should satisfy the following before merge:
 |---|---|---|---|
 | Tokio 1.x builder APIs (`global_queue_interval` adaptive default, `max_io_events_per_tick`, `tokio_unstable` `disable_lifo_slot` & `RuntimeMetrics`) | P0.4 / P2.1 | 🔄 Partial (P0.4 done) | Verified `enable_all`, `worker_threads`, `max_blocking_threads`, `event_interval`, `global_queue_interval` (unset on `auto`), `max_io_events_per_tick`, and `#[cfg(tokio_unstable)] disable_lifo_slot` against Tokio 1.x; `RuntimeMetrics` remaining for P2.1 |
 | `quinn` 0.11 `TransportConfig` (`ack_frequency`, BBR controller, `EndpointConfig`) | P1.1 | ✅ Verified | Verified against `quinn 0.11.12` / `quinn-proto 0.11.19`: `BbrConfig`/`CubicConfig`/`NewRenoConfig`, `AckFrequencyConfig` (`ack_eliciting_threshold`, `max_ack_delay`), `MtuDiscoveryConfig` (`upper_bound` raised when `initial_mtu > 1452`), `EndpointConfig` (`max_udp_payload_size` default 1472, raised when `initial_mtu > 1472`) |
-| Kubernetes safe sysctl allowlist for the target cluster version (vs namespaced-but-unsafe settings requiring `allowedUnsafeSysctls`) | P1.3 | ⬜ Pending | Confirm default `k8s-sysctls.yaml` excludes unsafe sysctls like `net.core.somaxconn` |
+| Kubernetes safe sysctl allowlist for the target cluster version (vs namespaced-but-unsafe settings requiring `allowedUnsafeSysctls`) | P1.3 | ✅ Verified | Verified against Kubernetes official docs (`sysctl-cluster`): safe set is version-gated (`ip_local_port_range` always safe; `tcp_rmem`/`tcp_wmem` since 1.32 / kernel ≥ 4.15; `tcp_slow_start_after_idle` & `tcp_notsent_lowat` since 1.37); `net.core.somaxconn` & `tcp_congestion_control` remain unsafe namespaced; `rmem_max`/`wmem_max`/`default_qdisc`/`netdev_*`/`udp_mem` are host-only. Enforced with 3-bucket YAML split & `serde_yaml_ng` validation tests. |
 | `sch_netem` availability (`linux-modules-extra-$(uname -r)`) and passwordless `sudo` netns/tc on GitHub-hosted `ubuntu-24.04` & `ubuntu-24.04-arm` | P2.4 / P3.2 | ⬜ Pending | Verify during live GHA smoke run |
 | `ubuntu-24.04-arm` availability under repo visibility/plan | P3.2 | ⬜ Pending | Already ran on PR #1 CI (`Format, lint, test, docs (aarch64)` succeeded); confirm `sudo` + netns/netem there |
 | Mermaid chart rendering in `GITHUB_STEP_SUMMARY` vs `report.md` | P3.2 | ⬜ Pending | Fall back to tables + `<details>` in step summary if unsupported (§9.6) |
