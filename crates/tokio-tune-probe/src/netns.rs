@@ -210,11 +210,15 @@ impl TransportCountersDelta {
                 missing_counters.push(req.to_owned());
             }
         }
-        // If IPv6 UDP error counters were present in one snapshot and vanished
-        // in the other, flag them missing rather than silently dropping them.
-        for v6_key in ["Udp6RcvbufErrors", "Udp6SndbufErrors"] {
-            if before.counters.contains_key(v6_key) != after.counters.contains_key(v6_key) {
-                missing_counters.push(v6_key.to_owned());
+        // If any optional strict error/retransmission counter was present in one
+        // snapshot and vanished in the other, flag it missing rather than silently
+        // dropping it.
+        for &strict_key in STRICT_ERROR_COUNTERS {
+            if !REQUIRED_GUARD_COUNTERS.contains(&strict_key)
+                && before.counters.contains_key(strict_key)
+                    != after.counters.contains_key(strict_key)
+            {
+                missing_counters.push(strict_key.to_owned());
             }
         }
 
@@ -589,7 +593,11 @@ pub struct CounterMismatch {
 pub struct NstatCrossCheckReport {
     /// `true` if the probe delta itself was complete.
     pub probe_complete: bool,
-    /// Required counters missing from `nstat_before` or `nstat_after`.
+    /// Counters present in `nstat` (or required) that were unavailable in the
+    /// in-process probe delta (distinguished from a measured zero).
+    pub missing_in_probe: Vec<String>,
+    /// Required or probe-reported strict counters missing from `nstat_before`
+    /// or `nstat_after`.
     pub missing_in_nstat: Vec<String>,
     /// Counters that regressed (`after < before`) in `nstat`.
     pub nstat_regressed: Vec<String>,
@@ -602,6 +610,7 @@ impl NstatCrossCheckReport {
     #[must_use]
     pub fn is_ok(&self) -> bool {
         self.probe_complete
+            && self.missing_in_probe.is_empty()
             && self.missing_in_nstat.is_empty()
             && self.nstat_regressed.is_empty()
             && self.mismatches.is_empty()
@@ -617,24 +626,44 @@ pub fn cross_check_with_nstat(
     nstat_after: &BTreeMap<String, u64>,
     tolerance: CrossCheckTolerance,
 ) -> NstatCrossCheckReport {
+    let mut missing_in_probe = Vec::new();
     let mut missing_in_nstat = Vec::new();
     let mut nstat_regressed = Vec::new();
     let mut mismatches = Vec::new();
 
     let mut keys_to_check: Vec<&str> = REQUIRED_GUARD_COUNTERS.to_vec();
-    for extra in ["Udp6RcvbufErrors", "Udp6SndbufErrors"] {
-        let probe_has = probe.deltas.contains_key(extra);
-        let nstat_nonzero = match (nstat_before.get(extra), nstat_after.get(extra)) {
-            (Some(&b), Some(&a)) => a != b,
-            _ => false,
-        };
-        if probe_has || nstat_nonzero {
-            keys_to_check.push(extra);
+    for &strict_key in STRICT_ERROR_COUNTERS {
+        if REQUIRED_GUARD_COUNTERS.contains(&strict_key) {
+            continue;
+        }
+        let probe_has = probe.deltas.contains_key(strict_key);
+        let nstat_has =
+            nstat_before.contains_key(strict_key) || nstat_after.contains_key(strict_key);
+        if probe_has || nstat_has {
+            keys_to_check.push(strict_key);
         }
     }
 
     for key in keys_to_check {
-        let (Some(&nb), Some(&na)) = (nstat_before.get(key), nstat_after.get(key)) else {
+        let probe_delta = probe.get(key);
+        let nstat_pair = (
+            nstat_before.get(key).copied(),
+            nstat_after.get(key).copied(),
+        );
+
+        let Some(probe_delta) = probe_delta else {
+            missing_in_probe.push(key.to_owned());
+            if let (Some(nb), Some(na)) = nstat_pair {
+                if na < nb {
+                    nstat_regressed.push(key.to_owned());
+                }
+            } else {
+                missing_in_nstat.push(key.to_owned());
+            }
+            continue;
+        };
+
+        let (Some(nb), Some(na)) = nstat_pair else {
             missing_in_nstat.push(key.to_owned());
             continue;
         };
@@ -647,19 +676,10 @@ pub fn cross_check_with_nstat(
         } else {
             tolerance.max_traffic_counter_diff
         };
-        if let Some(probe_delta) = probe.get(key) {
-            if probe_delta.abs_diff(nstat_delta) > max_allowed_diff {
-                mismatches.push(CounterMismatch {
-                    counter: key.to_owned(),
-                    probe_delta,
-                    nstat_delta,
-                    max_allowed_diff,
-                });
-            }
-        } else if nstat_delta > max_allowed_diff {
+        if probe_delta.abs_diff(nstat_delta) > max_allowed_diff {
             mismatches.push(CounterMismatch {
                 counter: key.to_owned(),
-                probe_delta: 0,
+                probe_delta,
                 nstat_delta,
                 max_allowed_diff,
             });
@@ -668,6 +688,7 @@ pub fn cross_check_with_nstat(
 
     NstatCrossCheckReport {
         probe_complete: probe.is_complete(),
+        missing_in_probe,
         missing_in_nstat,
         nstat_regressed,
         mismatches,

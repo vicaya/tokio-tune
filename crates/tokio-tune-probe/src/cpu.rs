@@ -15,9 +15,15 @@ use crate::Error;
 pub const DEFAULT_CLK_TCK_HZ: u64 = 100;
 
 /// Per-thread cumulative context-switch counters read from
-/// `/proc/self/task/<tid>/status`.
+/// `/proc/self/task/<tid>/status` and thread identity (`starttime`) from
+/// `/proc/self/task/<tid>/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadContextSwitches {
+    /// Kernel thread start time in clock ticks after boot (`starttime`, field
+    /// 22 of `/proc/self/task/<tid>/stat`), used to detect Linux TID reuse
+    /// when a transient thread exits and a new thread inherits the same TID.
+    #[serde(default)]
+    pub start_time_ticks: Option<u64>,
     /// Cumulative voluntary context switches for this OS thread.
     pub voluntary: u64,
     /// Cumulative involuntary context switches for this OS thread.
@@ -165,38 +171,65 @@ impl ProcessCpuDelta {
         ) = if !before.thread_ctxt_switches.is_empty() && !after.thread_ctxt_switches.is_empty() {
             let mut vol_sum = 0u64;
             let mut nonvol_sum = 0u64;
+            let mut exited = 0usize;
+            let mut identity_verified = true;
             for (tid, after_sw) in &after.thread_ctxt_switches {
                 if let Some(before_sw) = before.thread_ctxt_switches.get(tid) {
-                    let dv = after_sw
-                        .voluntary
-                        .checked_sub(before_sw.voluntary)
-                        .ok_or_else(|| Error::CounterRegression {
-                            counter: format!("cpu.task.{tid}.voluntary_ctxt_switches"),
-                            before: before_sw.voluntary,
-                            after: after_sw.voluntary,
-                        })?;
-                    let dnv = after_sw
-                        .nonvoluntary
-                        .checked_sub(before_sw.nonvoluntary)
-                        .ok_or_else(|| Error::CounterRegression {
-                            counter: format!("cpu.task.{tid}.nonvoluntary_ctxt_switches"),
-                            before: before_sw.nonvoluntary,
-                            after: after_sw.nonvoluntary,
-                        })?;
-                    vol_sum = vol_sum.saturating_add(dv);
-                    nonvol_sum = nonvol_sum.saturating_add(dnv);
+                    match (before_sw.start_time_ticks, after_sw.start_time_ticks) {
+                        (Some(b_start), Some(a_start)) if b_start == a_start => {
+                            let dv = after_sw
+                                .voluntary
+                                .checked_sub(before_sw.voluntary)
+                                .ok_or_else(|| Error::CounterRegression {
+                                    counter: format!("cpu.task.{tid}.voluntary_ctxt_switches"),
+                                    before: before_sw.voluntary,
+                                    after: after_sw.voluntary,
+                                })?;
+                            let dnv = after_sw
+                                .nonvoluntary
+                                .checked_sub(before_sw.nonvoluntary)
+                                .ok_or_else(|| Error::CounterRegression {
+                                    counter: format!("cpu.task.{tid}.nonvoluntary_ctxt_switches"),
+                                    before: before_sw.nonvoluntary,
+                                    after: after_sw.nonvoluntary,
+                                })?;
+                            vol_sum = vol_sum.saturating_add(dv);
+                            nonvol_sum = nonvol_sum.saturating_add(dnv);
+                        }
+                        (Some(_), Some(_)) => {
+                            // Linux reused `tid` for a different thread incarnation: treat the
+                            // earlier thread as exited and attribute all of the replacement
+                            // thread's switches to this interval without subtracting the dead
+                            // thread's totals.
+                            exited = exited.saturating_add(1);
+                            vol_sum = vol_sum.saturating_add(after_sw.voluntary);
+                            nonvol_sum = nonvol_sum.saturating_add(after_sw.nonvoluntary);
+                        }
+                        _ => {
+                            // Cannot verify whether `tid` is the same thread incarnation or a
+                            // reused TID without `starttime` on both snapshots; fail closed.
+                            identity_verified = false;
+                            break;
+                        }
+                    }
                 } else {
                     // Thread spawned during the interval: all of its switches occurred in-window.
                     vol_sum = vol_sum.saturating_add(after_sw.voluntary);
                     nonvol_sum = nonvol_sum.saturating_add(after_sw.nonvoluntary);
                 }
             }
-            let exited = before
-                .thread_ctxt_switches
-                .keys()
-                .filter(|tid| !after.thread_ctxt_switches.contains_key(*tid))
-                .count();
-            (Some(vol_sum), Some(nonvol_sum), exited)
+            if identity_verified {
+                exited = exited.saturating_add(
+                    before
+                        .thread_ctxt_switches
+                        .keys()
+                        .filter(|tid| !after.thread_ctxt_switches.contains_key(*tid))
+                        .count(),
+                );
+                (Some(vol_sum), Some(nonvol_sum), exited)
+            } else {
+                (None, None, 0)
+            }
         } else {
             (None, None, 0)
         };
@@ -278,6 +311,13 @@ pub fn read_process_cpu_from_sysroot(root: &Path) -> ProcessCpuSnapshot {
     snap
 }
 
+fn parse_stat_start_time_ticks(raw: &str) -> Option<u64> {
+    let close_paren = raw.rfind(')')?;
+    let after_comm = &raw[close_paren + 1..];
+    // Field 22 (`starttime`) is index 19 after `(comm)`.
+    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
 fn read_thread_ctxt_switches(root: &Path) -> BTreeMap<u64, ThreadContextSwitches> {
     let mut out = BTreeMap::new();
     let Ok(entries) = fs::read_dir(root.join("proc/self/task")) else {
@@ -291,14 +331,27 @@ fn read_thread_ctxt_switches(root: &Path) -> BTreeMap<u64, ThreadContextSwitches
         else {
             continue;
         };
+        let Ok(stat_before) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(start_before) = parse_stat_start_time_ticks(&stat_before) else {
+            continue;
+        };
         let Ok(raw) = fs::read_to_string(entry.path().join("status")) else {
             continue;
         };
+        let Ok(stat_after) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if parse_stat_start_time_ticks(&stat_after) != Some(start_before) {
+            continue;
+        }
         let (vol, nonvol, _) = parse_proc_status(&raw);
         if let (Some(voluntary), Some(nonvoluntary)) = (vol, nonvol) {
             out.insert(
                 tid,
                 ThreadContextSwitches {
+                    start_time_ticks: Some(start_before),
                     voluntary,
                     nonvoluntary,
                 },
