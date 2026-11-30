@@ -579,7 +579,7 @@ async fn wire_http2_settings_match_profile_on_server_and_client() {
 }
 
 #[test]
-fn endpoint_rejects_https_scheme_while_configure_and_apply_preserve_caller_endpoint() {
+fn endpoint_restricts_destinations_to_plaintext_http_and_unix_while_preserving_caller_endpoints() {
     let profile = Profile::from_toml_str(
         r#"
         schema_version = 2
@@ -589,18 +589,33 @@ fn endpoint_rejects_https_scheme_while_configure_and_apply_preserve_caller_endpo
     )
     .expect("valid profile");
 
-    for uri in ["https://example.com:443", "HTTPS://example.com:443"] {
-        let err = endpoint(&profile, "grpc", uri).expect_err("https must be rejected");
+    for (uri, expected_scheme) in [
+        ("https://example.com:443", "https"),
+        ("HTTPS://example.com:443", "https"),
+        ("grpcs://localhost:443", "grpcs"),
+        ("ftp://localhost:21", "ftp"),
+        ("/service", "<none>"),
+        ("localhost:50051", "<none>"),
+    ] {
+        let err = endpoint(&profile, "grpc", uri)
+            .expect_err(&format!("destination `{uri}` must be rejected"));
         assert!(
-            matches!(err, Error::UnsupportedScheme { ref scheme, .. } if scheme == "https"),
+            matches!(err, Error::UnsupportedScheme { ref scheme, .. } if scheme == expected_scheme),
             "unexpected error for {uri}: {err:?}"
         );
-        assert!(err.to_string().contains("configure_endpoint"));
+    }
+    for invalid_uri in ["http:/no-host", "http:///no-host"] {
+        assert!(matches!(
+            endpoint(&profile, "grpc", invalid_uri),
+            Err(Error::InvalidEndpoint { .. })
+        ));
     }
 
-    // Unix domain sockets and plaintext HTTP stay accepted.
+    // Unix domain sockets and plaintext HTTP (with host authority) stay accepted.
     assert!(endpoint(&profile, "grpc", "unix:///tmp/tokio-tune-test.sock").is_ok());
+    assert!(endpoint(&profile, "grpc", "unix:/tmp/tokio-tune-test.sock").is_ok());
     assert!(endpoint(&profile, "grpc", "http://127.0.0.1:50051").is_ok());
+    assert!(endpoint(&profile, "grpc", "HTTP://127.0.0.1:50051").is_ok());
 
     // Caller-constructed https:// endpoints work via configure_endpoint / apply_endpoint.
     let resolved = profile.resolve_for_current_host().unwrap();

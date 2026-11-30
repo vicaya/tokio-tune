@@ -438,10 +438,12 @@ pub fn configure_endpoint(
 /// Build a plaintext (`http://` or `unix:`) client [`tonic::transport::Endpoint`]
 /// for `dst` and collect any warnings from a resolved `[h2.<name>]` section.
 ///
-/// Returns [`Error::UnsupportedScheme`] for `https://` destinations because this
-/// adapter intentionally does not force a TLS crypto provider or root-store
-/// feature on Tonic; for HTTPS, construct an [`Endpoint`] with `.tls_config(...)`
-/// and apply the profile via [`configure_endpoint`] or [`apply_endpoint`].
+/// Only explicit `http://` (with a host authority) and `unix:` destinations are
+/// accepted. Any other scheme (such as `https://` or `grpcs://`) or missing
+/// scheme (such as `/service`) fails fast with [`Error::UnsupportedScheme`].
+/// For TLS or custom transports, construct a [`tonic::transport::Endpoint`]
+/// directly (for example with `.tls_config(...)`) and apply the profile via
+/// [`configure_endpoint`] or [`apply_endpoint`].
 pub fn endpoint_from_resolved_with_warnings(
     resolved: &ResolvedProfile,
     name: &str,
@@ -449,13 +451,20 @@ pub fn endpoint_from_resolved_with_warnings(
 ) -> Result<(Endpoint, Vec<TonicWarning>), Error> {
     let h2 = h2_section(resolved, name)?;
     let ep = Endpoint::from_shared(dst).map_err(|source| Error::InvalidEndpoint { source })?;
-    if let Some(scheme) = ep.uri().scheme_str()
-        && scheme.eq_ignore_ascii_case("https")
-    {
-        return Err(Error::UnsupportedScheme {
-            scheme: scheme.to_ascii_lowercase(),
-            reason: "tokio_tune_tonic::endpoint constructs plaintext endpoints without TLS; configure TLS on tonic::transport::Endpoint via `.tls_config(...)` and pass it to `configure_endpoint` or `apply_endpoint`".to_owned(),
-        });
+    match ep.uri().scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") && ep.uri().authority().is_some() => {}
+        Some(scheme) => {
+            return Err(Error::UnsupportedScheme {
+                scheme: scheme.to_ascii_lowercase(),
+                reason: "tokio_tune_tonic::endpoint only constructs plaintext `http://<host>` or `unix:` endpoints; for TLS or custom transports construct a `tonic::transport::Endpoint` (with `.tls_config(...)` for HTTPS) and pass it to `configure_endpoint` or `apply_endpoint`".to_owned(),
+            });
+        }
+        None => {
+            return Err(Error::UnsupportedScheme {
+                scheme: "<none>".to_owned(),
+                reason: "tokio_tune_tonic::endpoint requires an explicit `http://<host>` or `unix:` destination URI".to_owned(),
+            });
+        }
     }
     apply_endpoint(ep, name, h2)
 }
@@ -464,8 +473,9 @@ pub fn endpoint_from_resolved_with_warnings(
 /// for `[h2.<name>]` and `dst` by resolving `profile` for the current host,
 /// logging any warnings to `stderr`.
 ///
-/// For `https://` destinations, returns [`Error::UnsupportedScheme`]; configure
-/// TLS on an [`Endpoint`] first and pass it to [`configure_endpoint`] or
+/// Rejects missing or non-`http`/`unix` schemes (including `https://` and
+/// `grpcs://`) with [`Error::UnsupportedScheme`]; for TLS or custom transports,
+/// construct an [`Endpoint`] first and pass it to [`configure_endpoint`] or
 /// [`apply_endpoint`].
 pub fn endpoint(profile: &Profile, name: &str, dst: impl Into<Bytes>) -> Result<Endpoint, Error> {
     let resolved = profile.resolve_for_current_host()?;
