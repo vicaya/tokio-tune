@@ -1,20 +1,39 @@
-//! `cargo-tokio-tune` command-line interface (`explain`, `check`, `sysctl`).
+//! `cargo-tokio-tune` command-line interface (`explain`, `check`, `sysctl`,
+//! `env setup|teardown`, `run`).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
-use tokio_tune::{ByteSize, HostFingerprint, Profile, ProfileSource, ResolvedProfile};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use semver::Version;
+use tokio_tune::{
+    ByteSize, DurationSpec, HostFingerprint, Profile, ProfileSource, ResolvedProfile,
+};
 
+use crate::harness_config::{
+    ConfigError, CpuAllocation, HarnessConfig, ReadyProbe, ScenarioConfig, default_scenarios,
+};
+use crate::netns_runner::{
+    ContaminationThresholds, DEFAULT_ENDPOINT_QDISC, DEFAULT_SERVER_IP, LocalNetns,
+    LocalNetnsConfig, TrialExecutionSpec, allocate_byte_budget, build_loadgen_args,
+    detect_host_allowed_cpus, probe_ready_once, run_local_netns_trial, split_qdisc_and_sysctls,
+    validate_qdisc_name,
+};
+use crate::provider::{
+    DEFAULT_NETNS_PREFIX, NodeHandle, NodeRole, Provider, ProviderError, ProvisionedNodes,
+    TopologySpec,
+};
+use crate::stats::{Regime, StatsError, append_trial_jsonl};
 use crate::sysctl::{
     DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError, HostKernelCaps, K8sVersion,
     SearchedSysctls, SysctlEmitOptions, emit_bundle, parse_target_kernel, plan_sysctls,
     write_bundle,
 };
-use semver::Version;
 
 /// Errors returned by CLI execution.
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +49,18 @@ pub enum CliError {
     /// Sysctl planning, coherence checking, or emission failed.
     #[error(transparent)]
     Sysctl(#[from] SysctlError),
+
+    /// Harness configuration (`tokio-tune.toml`) parsing or validation failed.
+    #[error(transparent)]
+    HarnessConfig(#[from] ConfigError),
+
+    /// Provider / local netns execution or telemetry error.
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+
+    /// Statistical evaluation or `trials-*.jsonl` I/O error.
+    #[error(transparent)]
+    Stats(#[from] StatsError),
 
     /// Failed to read or parse `--searched-json`.
     #[error("failed to load searched sysctls from {}: {reason}", path.display())]
@@ -73,6 +104,15 @@ pub enum Command {
     /// Emit companion `sysctl/99-<svc>.conf`, 3-bucket Kubernetes YAML
     /// manifests, and `host-notes.md`.
     Sysctl(SysctlArgs),
+    /// Manage the local 3-namespace (`client` ↔ `path` ↔ `server`) trial
+    /// environment (`docs/design.md` §8).
+    Env(EnvArgs),
+    /// Execute a single local 3-netns trial against a target configured in
+    /// `tokio-tune.toml` (`docs/design.md` §8, §11).
+    Run(RunArgs),
+    /// Internal readiness probe helper invoked inside `netns: server`.
+    #[command(name = "internal-probe-ready", hide = true)]
+    InternalProbeReady(InternalProbeReadyArgs),
 }
 
 /// Arguments for `cargo tokio-tune explain`.
@@ -192,6 +232,227 @@ pub struct SysctlArgs {
     pub workflow_run: Option<String>,
 }
 
+/// Arguments for `cargo tokio-tune env`.
+#[derive(Debug, Args)]
+pub struct EnvArgs {
+    /// Environment lifecycle action (`setup` or `teardown`).
+    #[command(subcommand)]
+    pub action: EnvAction,
+}
+
+/// Subcommands under `cargo tokio-tune env`.
+#[derive(Debug, Subcommand)]
+pub enum EnvAction {
+    /// Provision the 3-namespace (`client` ↔ `path` ↔ `server`) topology.
+    Setup(EnvSetupArgs),
+    /// Tear down the 3-namespace topology idempotently.
+    Teardown(EnvTeardownArgs),
+}
+
+/// Arguments for `cargo tokio-tune env setup`.
+#[derive(Debug, Args)]
+pub struct EnvSetupArgs {
+    /// Optional `tokio-tune.toml` harness config used to select initial scenario and CPU split.
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Scenario name from `--config` (or `"lan"`/`"cross_region"` defaults).
+    #[arg(long, default_value = "lan")]
+    pub scenario: String,
+
+    /// Short ASCII prefix for namespace and veth names (default `"tt"`).
+    #[arg(long, default_value = DEFAULT_NETNS_PREFIX)]
+    pub prefix: String,
+
+    /// Link MTU in bytes applied to all veth pairs (default `1500`).
+    #[arg(long, default_value_t = 1500)]
+    pub mtu: u16,
+
+    /// Endpoint qdisc attached explicitly to server & client veths (`fq`, `fq_codel`, `cake`, `pfifo_fast`).
+    #[arg(long, default_value = DEFAULT_ENDPOINT_QDISC)]
+    pub qdisc: String,
+
+    /// Prefix privileged `ip`/`tc`/`sysctl`/`modprobe` commands with `sudo -n`.
+    #[arg(long)]
+    pub sudo: bool,
+
+    /// Print the planned 3-netns commands without executing privileged operations.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `cargo tokio-tune env teardown`.
+#[derive(Debug, Args)]
+pub struct EnvTeardownArgs {
+    /// Short ASCII prefix for namespace and veth names (default `"tt"`).
+    #[arg(long, default_value = DEFAULT_NETNS_PREFIX)]
+    pub prefix: String,
+
+    /// Prefix privileged `ip` commands with `sudo -n`.
+    #[arg(long)]
+    pub sudo: bool,
+
+    /// Print teardown targets without executing privileged commands.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// CLI load regime selector (`docs/design.md` §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliRegime {
+    /// 5% of baseline knee (latency equivalence + idle CPU guard).
+    Idle,
+    /// 50% of baseline knee (latency equivalence).
+    Moderate,
+    /// 90% of baseline knee (minimize p99).
+    Peak,
+    /// 110% of baseline knee (no collapse).
+    Overload,
+    /// Sustainable knee search.
+    Knee,
+}
+
+impl From<CliRegime> for Regime {
+    fn from(r: CliRegime) -> Self {
+        match r {
+            CliRegime::Idle => Self::Idle,
+            CliRegime::Moderate => Self::Moderate,
+            CliRegime::Peak => Self::Peak,
+            CliRegime::Overload => Self::Overload,
+            CliRegime::Knee => Self::Knee,
+        }
+    }
+}
+
+/// Arguments for `cargo tokio-tune run`.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Path to `tokio-tune.toml` harness configuration.
+    #[arg(short, long)]
+    pub config: PathBuf,
+
+    /// Optional candidate `profile.toml` exported via `TOKIO_TUNE_PROFILE`.
+    #[arg(short, long)]
+    pub profile: Option<PathBuf>,
+
+    /// Scenario name declared in `tokio-tune.toml` (defaults to the first scenario).
+    #[arg(long)]
+    pub scenario: Option<String>,
+
+    /// Load regime under test.
+    #[arg(long, value_enum, default_value_t = CliRegime::Peak)]
+    pub regime: CliRegime,
+
+    /// Offered open-loop arrival rate in requests/sec.
+    #[arg(long, default_value_t = 1000.0)]
+    pub rate: f64,
+
+    /// Measurement duration (e.g. `"10s"`, `"2s"`).
+    #[arg(long, default_value = "10s")]
+    pub duration: DurationSpec,
+
+    /// Warmup duration excluded from latency/goodput stats (e.g. `"2s"`).
+    #[arg(long, default_value = "2s")]
+    pub warmup: DurationSpec,
+
+    /// Run identifier stamped onto `TrialRecord`.
+    #[arg(long, default_value = "local-run")]
+    pub run_id: String,
+
+    /// Shard identifier stamped onto `TrialRecord`.
+    #[arg(long, default_value = "local-0")]
+    pub shard_id: String,
+
+    /// Candidate identifier stamped onto `TrialRecord`.
+    #[arg(long, default_value = "candidate")]
+    pub candidate_id: String,
+
+    /// Mark this trial as the un-tuned baseline.
+    #[arg(long)]
+    pub baseline: bool,
+
+    /// Endpoint qdisc attached explicitly to server & client veths (`fq`, `fq_codel`, `cake`, `pfifo_fast`).
+    #[arg(long, default_value = DEFAULT_ENDPOINT_QDISC)]
+    pub qdisc: String,
+
+    /// Candidate sysctl overrides (`key=value`, repeatable; netns-scoped applied in server ns, host-scoped globally, restored on exit).
+    #[arg(long = "sysctl", value_name = "KEY=VAL")]
+    pub sysctls: Vec<String>,
+
+    /// Append JSONL trial record(s) to this path (writes summary JSON to stdout if omitted).
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Short ASCII prefix for namespace and veth names (default `"tt"`).
+    #[arg(long, default_value = DEFAULT_NETNS_PREFIX)]
+    pub prefix: String,
+
+    /// Link MTU in bytes (default `1500`).
+    #[arg(long, default_value_t = 1500)]
+    pub mtu: u16,
+
+    /// Prefix privileged `ip`/`tc`/`sysctl` commands with `sudo -n`.
+    #[arg(long)]
+    pub sudo: bool,
+
+    /// Path to `tokio-tune-loadgen` executable.
+    #[arg(long, default_value = "tokio-tune-loadgen")]
+    pub loadgen_bin: PathBuf,
+
+    /// Optional PEM CA certificate path forwarded to `quinn` workloads (`--ca-cert`).
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Optional application-layer byte cap split across workloads (`--max-bytes`).
+    #[arg(long)]
+    pub max_bytes: Option<ByteSize>,
+
+    /// Maximum allowed host CPU steal percentage before discarding a trial (default `2.0`).
+    #[arg(long, default_value_t = 2.0)]
+    pub max_steal_pct: f64,
+
+    /// Maximum allowed loadgen CPU saturation percentage before discarding a trial (default `80.0`).
+    #[arg(long, default_value_t = 80.0)]
+    pub max_loadgen_cpu_pct: f64,
+
+    /// Maximum re-queues when a trial is discarded due to contamination/qdisc/nstat (default `2`).
+    #[arg(long, default_value_t = 2)]
+    pub max_retries: usize,
+
+    /// Provision the 3-netns topology before executing the trial.
+    #[arg(long)]
+    pub provision: bool,
+
+    /// Tear down the 3-netns topology after the trial finishes (even on error).
+    #[arg(long)]
+    pub teardown: bool,
+
+    /// Validate configuration and print the resolved trial plan without running privileged commands.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Hidden helper arguments for `cargo-tokio-tune internal-probe-ready`.
+#[derive(Debug, Args)]
+pub struct InternalProbeReadyArgs {
+    /// TCP socket address to probe (`127.0.0.1:8080`).
+    #[arg(long)]
+    pub tcp: Option<String>,
+    /// HTTP URL to probe (`http://127.0.0.1:8080/healthz`).
+    #[arg(long)]
+    pub http: Option<String>,
+    /// Unix socket path to probe.
+    #[arg(long)]
+    pub unix: Option<PathBuf>,
+    /// Single-attempt probe timeout in milliseconds.
+    #[arg(long, default_value_t = 250)]
+    pub timeout_ms: u64,
+}
+
 /// Normalize Cargo subcommand invocation (`cargo tokio-tune ...` passes
 /// `"tokio-tune"` as `argv[1]`) so both `cargo tokio-tune <cmd>` and
 /// `cargo-tokio-tune <cmd>` work identically.
@@ -248,6 +509,9 @@ where
         Command::Explain(args) => run_explain(args, stdout),
         Command::Check(args) => run_check(args, stdout, stderr),
         Command::Sysctl(args) => run_sysctl(args, stdout, stderr),
+        Command::Env(args) => run_env(args, stdout),
+        Command::Run(args) => run_trial_cmd(args, stdout, stderr),
+        Command::InternalProbeReady(args) => run_internal_probe_ready(args),
     }
 }
 
@@ -443,5 +707,354 @@ fn run_sysctl<W1: Write, W2: Write>(
         write!(stdout, "{}", bundle.sysctl_conf)?;
     }
 
+    Ok(())
+}
+
+fn parse_sysctl_overrides(raw: &[String]) -> Result<BTreeMap<String, String>, ProviderError> {
+    let mut map = BTreeMap::new();
+    for item in raw {
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(ProviderError::InvalidInput {
+                field: "sysctl".to_owned(),
+                reason: format!("expected `key=value`, got `{item}`"),
+            });
+        };
+        map.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    Ok(map)
+}
+
+fn resolve_scenario<'a>(
+    scenarios: &'a [ScenarioConfig],
+    requested: Option<&str>,
+) -> Result<&'a ScenarioConfig, ProviderError> {
+    match requested {
+        Some(name) => {
+            scenarios
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or_else(|| ProviderError::InvalidInput {
+                    field: "scenario".to_owned(),
+                    reason: format!("scenario `{name}` not found"),
+                })
+        }
+        None => scenarios
+            .first()
+            .ok_or_else(|| ProviderError::InvalidInput {
+                field: "scenario".to_owned(),
+                reason: "no scenarios configured".to_owned(),
+            }),
+    }
+}
+
+fn run_env<W: Write>(args: EnvArgs, stdout: &mut W) -> Result<(), CliError> {
+    match args.action {
+        EnvAction::Setup(setup) => {
+            let (scenario, cpu_alloc) = if let Some(ref cfg_path) = setup.config {
+                let harness = HarnessConfig::from_file(cfg_path)?;
+                let scen = resolve_scenario(&harness.scenarios, Some(&setup.scenario))?.clone();
+                (scen, harness.target.server_cpus)
+            } else {
+                let defaults = default_scenarios();
+                let scen = resolve_scenario(&defaults, Some(&setup.scenario))?.clone();
+                (scen, CpuAllocation::Half)
+            };
+
+            let allowed = detect_host_allowed_cpus();
+            let (server_cpus, client_cpus) = cpu_alloc.partition_for_allowed_cpus(&allowed)?;
+            let mut topology = TopologySpec::new(
+                "env-setup",
+                server_cpus.clone(),
+                client_cpus.clone(),
+                scenario,
+            );
+            topology.prefix = setup.prefix.clone();
+            topology.mtu = setup.mtu;
+            topology.validate()?;
+
+            let provider = LocalNetns::new(LocalNetnsConfig {
+                prefix: setup.prefix.clone(),
+                mtu: setup.mtu,
+                use_sudo: setup.sudo,
+                default_qdisc: setup.qdisc.clone(),
+            })?;
+
+            if setup.dry_run {
+                let cmds = provider.plan_setup_commands(&topology, &setup.qdisc)?;
+                if setup.json {
+                    let payload = serde_json::json!({
+                        "dry_run": true,
+                        "prefix": topology.prefix,
+                        "mtu": topology.mtu,
+                        "qdisc": setup.qdisc,
+                        "scenario": topology.scenario.name,
+                        "server_cpus": server_cpus,
+                        "client_cpus": client_cpus,
+                        "commands": cmds,
+                    });
+                    writeln!(stdout, "{}", serde_json::to_string_pretty(&payload)?)?;
+                } else {
+                    writeln!(
+                        stdout,
+                        "Dry-run 3-netns setup (prefix={}, mtu={}, qdisc={}, scenario={}, server_cpus={:?}, client_cpus={:?}):",
+                        topology.prefix,
+                        topology.mtu,
+                        setup.qdisc,
+                        topology.scenario.name,
+                        server_cpus,
+                        client_cpus
+                    )?;
+                    for cmd in &cmds {
+                        writeln!(stdout, "  {} {}", cmd.program, cmd.args.join(" "))?;
+                    }
+                }
+                return Ok(());
+            }
+
+            let nodes = provider.provision(&topology)?;
+            if setup.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&nodes)?)?;
+            } else {
+                writeln!(
+                    stdout,
+                    "Provisioned 3-netns topology (prefix={}, server={}, client={}, mtu={}, qdisc={})",
+                    topology.prefix,
+                    nodes.server.address,
+                    nodes.clients[0].address,
+                    topology.mtu,
+                    setup.qdisc
+                )?;
+            }
+            Ok(())
+        }
+        EnvAction::Teardown(td) => {
+            let provider = LocalNetns::new(LocalNetnsConfig {
+                prefix: td.prefix.clone(),
+                use_sudo: td.sudo,
+                ..LocalNetnsConfig::default()
+            })?;
+            let names = provider.names()?;
+            if td.dry_run {
+                writeln!(
+                    stdout,
+                    "Dry-run teardown: {}, {}, {}",
+                    names.client_ns, names.path_ns, names.server_ns
+                )?;
+                return Ok(());
+            }
+            provider.teardown_prefix(&td.prefix)?;
+            writeln!(
+                stdout,
+                "Torn down 3-netns topology ({}, {}, {})",
+                names.client_ns, names.path_ns, names.server_ns
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn run_trial_cmd<W1: Write, W2: Write>(
+    args: RunArgs,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<(), CliError> {
+    let harness = HarnessConfig::from_file(&args.config)?;
+    let scenario = resolve_scenario(&harness.scenarios, args.scenario.as_deref())?.clone();
+    let raw_sysctls = parse_sysctl_overrides(&args.sysctls)?;
+    let (qdisc_from_sysctl, filtered_sysctls) = split_qdisc_and_sysctls(&raw_sysctls)?;
+    let effective_qdisc = qdisc_from_sysctl
+        .as_deref()
+        .unwrap_or(args.qdisc.as_str())
+        .to_owned();
+    validate_qdisc_name(&effective_qdisc)?;
+
+    if !args.rate.is_finite() || args.rate <= 0.0 {
+        return Err(CliError::Provider(ProviderError::InvalidInput {
+            field: "rate".to_owned(),
+            reason: "offered rate must be finite and > 0".to_owned(),
+        }));
+    }
+    if args.duration.is_zero() {
+        return Err(CliError::Provider(ProviderError::InvalidInput {
+            field: "duration".to_owned(),
+            reason: "measurement duration must be > 0".to_owned(),
+        }));
+    }
+
+    let contamination = ContaminationThresholds {
+        max_steal_ratio: args.max_steal_pct / 100.0,
+        max_loadgen_cpu_utilization: args.max_loadgen_cpu_pct / 100.0,
+    };
+    contamination.validate()?;
+
+    let allowed = detect_host_allowed_cpus();
+    let (server_cpus, client_cpus) = harness
+        .target
+        .server_cpus
+        .partition_for_allowed_cpus(&allowed)?;
+
+    let mut topology = TopologySpec::new(
+        args.run_id.clone(),
+        server_cpus.clone(),
+        client_cpus.clone(),
+        scenario.clone(),
+    );
+    topology.prefix = args.prefix.clone();
+    topology.mtu = args.mtu;
+    topology.validate()?;
+
+    let provider = LocalNetns::new(LocalNetnsConfig {
+        prefix: args.prefix.clone(),
+        mtu: args.mtu,
+        use_sudo: args.sudo,
+        default_qdisc: effective_qdisc.clone(),
+    })?;
+
+    if args.dry_run {
+        let setup_cmds = provider.plan_setup_commands(&topology, &effective_qdisc)?;
+        let weights = harness.normalized_workload_weights();
+        let shares: Vec<f64> = weights.iter().map(|(_, share)| *share).collect();
+        let byte_allocs = args
+            .max_bytes
+            .map(|b| allocate_byte_budget(b.as_bytes(), &shares));
+        let mut loadgen_plans = Vec::with_capacity(harness.workloads.len());
+        for (idx, (w, &share)) in harness.workloads.iter().zip(shares.iter()).enumerate() {
+            let lg_args = build_loadgen_args(
+                w,
+                (args.rate * share).max(0.001),
+                args.duration.as_duration(),
+                args.warmup.as_duration(),
+                DEFAULT_SERVER_IP,
+                args.ca_cert.as_deref(),
+                byte_allocs.as_ref().map(|allocs| allocs[idx]),
+            )?;
+            loadgen_plans.push(serde_json::json!({
+                "workload": w.name,
+                "program": args.loadgen_bin.display().to_string(),
+                "args": lg_args,
+            }));
+        }
+        let plan = serde_json::json!({
+            "dry_run": true,
+            "run_id": args.run_id,
+            "scenario": scenario.name,
+            "effective_netem_limit": scenario.netem.effective_limit(u64::from(args.mtu)),
+            "regime": Regime::from(args.regime),
+            "offered_rps": args.rate,
+            "qdisc": effective_qdisc,
+            "sysctls": filtered_sysctls,
+            "server_cpus": server_cpus,
+            "client_cpus": client_cpus,
+            "setup_commands": setup_cmds.len(),
+            "loadgen_invocations": loadgen_plans,
+        });
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&plan)?)?;
+        return Ok(());
+    }
+
+    let nodes = if args.provision {
+        provider.provision(&topology)?
+    } else {
+        let names = provider.names()?;
+        ProvisionedNodes {
+            run_id: args.run_id.clone(),
+            server: NodeHandle {
+                id: format!("{}-server", args.prefix),
+                role: NodeRole::Server,
+                address: DEFAULT_SERVER_IP.to_owned(),
+                namespace: Some(names.server_ns),
+                interface: Some(names.server_veth),
+                allowed_cpus: server_cpus,
+                metadata: BTreeMap::from([("prefix".to_owned(), args.prefix.clone())]),
+            },
+            clients: vec![NodeHandle {
+                id: format!("{}-client", args.prefix),
+                role: NodeRole::Client,
+                address: crate::netns_runner::DEFAULT_CLIENT_IP.to_owned(),
+                namespace: Some(names.client_ns),
+                interface: Some(names.client_veth),
+                allowed_cpus: client_cpus,
+                metadata: BTreeMap::from([("prefix".to_owned(), args.prefix.clone())]),
+            }],
+            router: Some(NodeHandle {
+                id: format!("{}-path", args.prefix),
+                role: NodeRole::Router,
+                address: crate::netns_runner::DEFAULT_PATH_SERVER_IP.to_owned(),
+                namespace: Some(names.path_ns),
+                interface: Some(names.path_server_veth),
+                allowed_cpus: Vec::new(),
+                metadata: BTreeMap::from([("prefix".to_owned(), args.prefix.clone())]),
+            }),
+        }
+    };
+
+    let spec = TrialExecutionSpec {
+        run_id: args.run_id.clone(),
+        shard_id: args.shard_id,
+        candidate_id: if args.baseline {
+            "baseline".to_owned()
+        } else {
+            args.candidate_id
+        },
+        is_baseline: args.baseline,
+        profile_path: args.profile,
+        scenario_name: scenario.name,
+        regime: args.regime.into(),
+        offered_rps: args.rate,
+        duration: args.duration.as_duration(),
+        warmup: args.warmup.as_duration(),
+        pair_index: None,
+        ab_order: None,
+        qdisc: effective_qdisc,
+        sysctls: raw_sysctls,
+        knobs: BTreeMap::new(),
+        loadgen_bin: args.loadgen_bin,
+        quinn_ca_cert: args.ca_cert,
+        max_bytes: args.max_bytes.map(ByteSize::as_bytes),
+        probe_ready_helper: None,
+        contamination,
+        max_retries: args.max_retries,
+    };
+
+    let trial_res = run_local_netns_trial(&provider, &harness, &nodes, &spec);
+    if args.teardown
+        && let Err(td_err) = provider.teardown(&args.run_id)
+    {
+        writeln!(stderr, "warning: teardown failed: {td_err}")?;
+    }
+    let outcome = trial_res?;
+
+    if let Some(ref out_path) = args.out {
+        for attempt in &outcome.attempts {
+            append_trial_jsonl(out_path, attempt)?;
+        }
+        writeln!(
+            stdout,
+            "wrote {} trial attempt(s) to {} (final status: {:?})",
+            outcome.attempts.len(),
+            out_path.display(),
+            outcome.record.status
+        )?;
+    } else {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&outcome)?)?;
+    }
+    Ok(())
+}
+
+fn run_internal_probe_ready(args: InternalProbeReadyArgs) -> Result<(), CliError> {
+    let timeout = Duration::from_millis(args.timeout_ms.max(1));
+    let probe = if let Some(tcp) = args.tcp {
+        ReadyProbe::Tcp(tcp)
+    } else if let Some(http) = args.http {
+        ReadyProbe::Http(http)
+    } else if let Some(unix) = args.unix {
+        ReadyProbe::Unix(unix)
+    } else {
+        return Err(CliError::Provider(ProviderError::InvalidInput {
+            field: "internal-probe-ready".to_owned(),
+            reason: "one of --tcp, --http, or --unix must be specified".to_owned(),
+        }));
+    };
+    probe_ready_once(&probe, timeout)?;
     Ok(())
 }
