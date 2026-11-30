@@ -419,48 +419,63 @@ impl CpuAllocation {
         }
     }
 
-    /// Resolve disjoint `(server_cpus, client_cpus)` sets on a host with
-    /// `total_cpus` logical CPUs (`0..total_cpus`).
-    pub fn partition_for_host(
+    /// Resolve disjoint `(server_cpus, client_cpus)` sets from the host's
+    /// allowed logical CPU IDs (for example from Linux `Cpus_allowed_list` /
+    /// `sched_getaffinity`, such as `&[4, 5, 6, 7]` on a cgroup-pinned runner).
+    pub fn partition_for_allowed_cpus(
         &self,
-        total_cpus: usize,
+        allowed_cpus: &[usize],
     ) -> Result<(Vec<usize>, Vec<usize>), ConfigError> {
         self.validate()?;
-        if total_cpus < 2 {
+        let mut allowed_set = BTreeSet::new();
+        for &cpu in allowed_cpus {
+            if !allowed_set.insert(cpu) {
+                return Err(validation_err(
+                    "target.server_cpus",
+                    format!("duplicate CPU index {cpu} in host allowed CPU set"),
+                ));
+            }
+        }
+        let allowed: Vec<usize> = allowed_set.iter().copied().collect();
+        if allowed.len() < 2 {
             return Err(validation_err(
                 "target.server_cpus",
                 format!(
-                    "need at least 2 host CPUs to isolate server and loadgen, got {total_cpus}"
+                    "need at least 2 allowed host CPUs to isolate server and loadgen, got {}",
+                    allowed.len()
                 ),
             ));
         }
+
         let server: Vec<usize> = match self {
-            Self::Half => (0..(total_cpus / 2)).collect(),
+            Self::Half => allowed[..(allowed.len() / 2)].to_vec(),
             Self::Count(n) => {
-                if *n == 0 || *n >= total_cpus {
+                if *n == 0 || *n >= allowed.len() {
                     return Err(validation_err(
                         "target.server_cpus",
                         format!(
-                            "server_cpus count {n} must leave at least 1 CPU for loadgen on {total_cpus}-CPU host"
+                            "server_cpus count {n} must leave at least 1 CPU for loadgen among {} allowed CPUs ({allowed:?})",
+                            allowed.len()
                         ),
                     ));
                 }
-                (0..*n).collect()
+                allowed[..*n].to_vec()
             }
             Self::List(list) => {
                 for &cpu in list {
-                    if cpu >= total_cpus {
+                    if !allowed_set.contains(&cpu) {
                         return Err(validation_err(
                             "target.server_cpus",
-                            format!("CPU index {cpu} out of range for {total_cpus}-CPU host"),
+                            format!("CPU index {cpu} is not in allowed host CPUs {allowed:?}"),
                         ));
                     }
                 }
-                if list.len() >= total_cpus {
+                if list.len() >= allowed.len() {
                     return Err(validation_err(
                         "target.server_cpus",
                         format!(
-                            "server_cpus list uses all {total_cpus} CPUs, leaving none for loadgen"
+                            "server_cpus list uses all {} allowed CPUs ({allowed:?}), leaving none for loadgen",
+                            allowed.len()
                         ),
                     ));
                 }
@@ -470,11 +485,29 @@ impl CpuAllocation {
             }
         };
         let server_set: BTreeSet<usize> = server.iter().copied().collect();
-        let client: Vec<usize> = (0..total_cpus)
+        let client: Vec<usize> = allowed
+            .into_iter()
             .filter(|c| !server_set.contains(c))
             .collect();
         Ok((server, client))
     }
+
+    /// Convenience wrapper over [`Self::partition_for_allowed_cpus`] for an
+    /// unrestricted host whose allowed CPUs are `0..total_cpus`.
+    pub fn partition_for_host(
+        &self,
+        total_cpus: usize,
+    ) -> Result<(Vec<usize>, Vec<usize>), ConfigError> {
+        let allowed: Vec<usize> = (0..total_cpus).collect();
+        self.partition_for_allowed_cpus(&allowed)
+    }
+}
+
+/// Parse a Linux CPU list string (such as `"4-7"` or `"0-1,4,6-7"`, matching
+/// `/proc/self/status` `Cpus_allowed_list` and `taskset -c`) into a sorted,
+/// deduplicated vector of logical CPU IDs.
+pub fn parse_linux_cpu_list(raw: &str) -> Result<Vec<usize>, ConfigError> {
+    parse_cpu_list(raw).map_err(|reason| validation_err("target.server_cpus", reason))
 }
 
 fn parse_cpu_list(raw: &str) -> Result<Vec<usize>, String> {

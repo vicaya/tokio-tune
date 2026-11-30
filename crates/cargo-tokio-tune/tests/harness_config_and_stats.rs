@@ -6,16 +6,16 @@ use std::time::Duration;
 use cargo_tokio_tune::harness_config::{
     AggregateMethod, ConfigError, CpuAllocation, DEFAULT_NETEM_MTU_BYTES, DERIVED_SYSCTL_KEYS,
     EquivalenceMarginConfig, HarnessConfig, KnobDomain, KnobValue, MIN_NETEM_LIMIT_PACKETS,
-    NetemConfig, PayloadSpec, ReadyProbe, ScenarioConfig, WorkloadDriver,
+    NetemConfig, PayloadSpec, ReadyProbe, ScenarioConfig, WorkloadDriver, parse_linux_cpu_list,
 };
 use cargo_tokio_tune::stats::{
-    AbOrder, CandidateEvaluation, CandidateScenarioScore, CpuRequestSample, GuardVerdict,
-    KneeCalibrationConfig, KneeProbeResult, LatencyPercentiles, NetworkHealthInput, PairedSample,
-    PairedSummary, Regime, RegimeRole, RegimeSchedule, StatsError, TRIAL_SCHEMA_VERSION,
-    TostVerdict, TrialRecord, TrialStatus, append_trial_jsonl, calibrate_knee,
-    evaluate_idle_cpu_guard, evaluate_latency_equivalence, evaluate_network_health_guard,
-    evaluate_overload_guard, evaluate_tost, rank_candidates, rank_minimax_regret,
-    read_trials_jsonl, student_t_cdf, student_t_quantile, write_trials_jsonl,
+    AbOrder, CandidateEvaluation, CandidateScenarioScore, CpuRequestSample, CrossCheckPolicy,
+    GuardVerdict, KneeCalibrationConfig, KneeProbeResult, LatencyPercentiles, NetworkHealthInput,
+    PairedSample, PairedSummary, Regime, RegimeRole, RegimeSchedule, StatsError,
+    TRIAL_SCHEMA_VERSION, TostVerdict, TrialRecord, TrialStatus, append_trial_jsonl,
+    calibrate_knee, evaluate_idle_cpu_guard, evaluate_latency_equivalence,
+    evaluate_network_health_guard, evaluate_overload_guard, evaluate_tost, rank_candidates,
+    rank_minimax_regret, read_trials_jsonl, student_t_cdf, student_t_quantile, write_trials_jsonl,
 };
 use tempfile::tempdir;
 use tokio_tune::{Bandwidth, DurationSpec, HostFingerprint, Percent};
@@ -364,6 +364,51 @@ fn default_scenarios_cpu_partitions_and_bdp_safe_netem_limit() {
             .partition_for_host(4)
             .unwrap(),
         (vec![0, 2], vec![1, 3])
+    );
+
+    // Restricted-affinity runners (e.g. cgroup/taskset pinned to CPUs 4-7 or 0,2,4,6)
+    let pinned_4_7 = parse_linux_cpu_list("4-7").unwrap();
+    assert_eq!(pinned_4_7, vec![4, 5, 6, 7]);
+    assert_eq!(
+        CpuAllocation::Half
+            .partition_for_allowed_cpus(&pinned_4_7)
+            .unwrap(),
+        (vec![4, 5], vec![6, 7])
+    );
+    assert_eq!(
+        CpuAllocation::Count(2)
+            .partition_for_allowed_cpus(&pinned_4_7)
+            .unwrap(),
+        (vec![4, 5], vec![6, 7])
+    );
+    assert_eq!(
+        CpuAllocation::List(vec![4, 5])
+            .partition_for_allowed_cpus(&pinned_4_7)
+            .unwrap(),
+        (vec![4, 5], vec![6, 7])
+    );
+    // Unsorted / non-contiguous allowed CPU mask
+    assert_eq!(
+        CpuAllocation::Half
+            .partition_for_allowed_cpus(&[6, 0, 4, 2])
+            .unwrap(),
+        (vec![0, 2], vec![4, 6])
+    );
+    // Reject CPU IDs outside the runner's allowed affinity mask and duplicate allowed IDs
+    assert!(
+        CpuAllocation::List(vec![0, 1])
+            .partition_for_allowed_cpus(&pinned_4_7)
+            .is_err()
+    );
+    assert!(
+        CpuAllocation::Half
+            .partition_for_allowed_cpus(&[4, 4, 5])
+            .is_err()
+    );
+    assert!(
+        CpuAllocation::Half
+            .partition_for_allowed_cpus(&[4])
+            .is_err()
     );
 
     // Parsed CPU list formats & serialization roundtrip
@@ -987,7 +1032,27 @@ fn paired_summary_and_tost_cover_equivalence_noise_regression_and_boundaries() {
         evaluate_latency_equivalence(&reg_samples, &eq_samples, &margin, 0.05, 4).unwrap();
     assert!(!joint_fail_p50.passed);
 
-    // 9. Error inputs
+    // 9. Duplicate/replayed pair_index MUST be rejected before computing df or checking min_pairs
+    let replayed = vec![
+        PairedSample::new(7, AbOrder::Ab, 10_000_000.0, 10_000_000.0),
+        PairedSample::new(7, AbOrder::Ab, 10_000_000.0, 10_000_000.0),
+        PairedSample::new(7, AbOrder::Ab, 10_000_000.0, 10_000_000.0),
+        PairedSample::new(7, AbOrder::Ab, 10_000_000.0, 10_000_000.0),
+    ];
+    assert!(matches!(
+        evaluate_tost(&replayed, &margin, 0.05, 4),
+        Err(StatsError::InvalidInput { ref reason, .. }) if reason.contains("duplicate pair_index 7")
+    ));
+    assert!(matches!(
+        evaluate_tost(&replayed[..2], &margin, 0.05, 4),
+        Err(StatsError::InvalidInput { ref reason, .. }) if reason.contains("duplicate pair_index 7")
+    ));
+    assert!(matches!(
+        PairedSummary::from_samples(&replayed, 0.05),
+        Err(StatsError::InvalidInput { ref reason, .. }) if reason.contains("duplicate pair_index 7")
+    ));
+
+    // 10. Error inputs
     assert!(PairedSummary::from_samples(&eq_samples[..1], 0.05).is_err());
     assert!(PairedSummary::from_samples(&eq_samples, 0.5).is_err());
     let neg_sample = vec![
@@ -1089,6 +1154,18 @@ fn idle_cpu_guard_enforces_ratio_and_discards_missing_telemetry() {
     assert!(evaluate_idle_cpu_guard(&base, &cand_ok, 0.95).is_err());
 }
 
+fn passing_nstat_cross_check(delta: &TransportCountersDelta) -> NstatCrossCheckReport {
+    let mut nstat_b = BTreeMap::new();
+    let mut nstat_a = BTreeMap::new();
+    for (k, &v) in &delta.deltas {
+        nstat_b.insert(k.clone(), 100);
+        nstat_a.insert(k.clone(), 100 + v);
+    }
+    let xc = cross_check_with_nstat(delta, &nstat_b, &nstat_a, CrossCheckTolerance::default());
+    assert!(xc.is_ok());
+    xc
+}
+
 #[test]
 fn network_health_guard_checks_udp_buffers_lan_retransmits_and_discards_missing_counters() {
     let srv_clean = make_complete_delta("net:[10]", 0, 0, 2, Some(0), Some(0));
@@ -1096,39 +1173,58 @@ fn network_health_guard_checks_udp_buffers_lan_retransmits_and_discards_missing_
     let base_srv = make_complete_delta("net:[10]", 0, 0, 2, Some(0), Some(0));
     let base_cli = make_complete_delta("net:[20]", 0, 0, 1, Some(0), Some(0));
 
-    // Passing cross-check report
-    let mut nstat_b = BTreeMap::new();
-    let mut nstat_a = BTreeMap::new();
-    for (k, &v) in &srv_clean.deltas {
-        nstat_b.insert(k.clone(), 100);
-        nstat_a.insert(k.clone(), 100 + v);
-    }
-    let xc_ok = cross_check_with_nstat(
-        &srv_clean,
-        &nstat_b,
-        &nstat_a,
-        CrossCheckTolerance::default(),
-    );
-    assert!(xc_ok.is_ok());
+    let xc_srv_ok = passing_nstat_cross_check(&srv_clean);
+    let xc_cli_ok = passing_nstat_cross_check(&cli_clean);
 
-    // 1. Clean LAN passes
+    // 1. Local §8 mode (RequireBoth) passes when BOTH endpoint cross-checks pass
     let rep_ok = evaluate_network_health_guard(&NetworkHealthInput {
         scenario: "lan",
         is_lan: true,
+        cross_check_policy: CrossCheckPolicy::RequireBoth,
         candidate_server: Some(&srv_clean),
         candidate_client: Some(&cli_clean),
         baseline_server: Some(&base_srv),
         baseline_client: Some(&base_cli),
-        server_cross_check: Some(&xc_ok),
-        client_cross_check: None,
+        server_cross_check: Some(&xc_srv_ok),
+        client_cross_check: Some(&xc_cli_ok),
     });
     assert!(rep_ok.verdict.is_pass());
 
-    // 2. WAN allows TCP retransmit increase and does not require baseline deltas
+    // 1b. Local §8 mode (RequireBoth) MUST discard if either or both cross-checks are missing!
+    let rep_missing_both_xc = evaluate_network_health_guard(&NetworkHealthInput {
+        scenario: "lan",
+        is_lan: true,
+        cross_check_policy: CrossCheckPolicy::RequireBoth,
+        candidate_server: Some(&srv_clean),
+        candidate_client: Some(&cli_clean),
+        baseline_server: Some(&base_srv),
+        baseline_client: Some(&base_cli),
+        server_cross_check: None,
+        client_cross_check: None,
+    });
+    assert!(rep_missing_both_xc.verdict.is_discard());
+    assert_eq!(rep_missing_both_xc.discard_reasons.len(), 2);
+
+    let rep_missing_cli_xc = evaluate_network_health_guard(&NetworkHealthInput {
+        scenario: "lan",
+        is_lan: true,
+        cross_check_policy: CrossCheckPolicy::RequireBoth,
+        candidate_server: Some(&srv_clean),
+        candidate_client: Some(&cli_clean),
+        baseline_server: Some(&base_srv),
+        baseline_client: Some(&base_cli),
+        server_cross_check: Some(&xc_srv_ok),
+        client_cross_check: None,
+    });
+    assert!(rep_missing_cli_xc.verdict.is_discard());
+    assert_eq!(rep_missing_cli_xc.discard_reasons.len(), 1);
+
+    // 2. WAN with explicit ProbeOnly allows TCP retransmit increase and missing nstat/baseline
     let wan_retrans = make_complete_delta("net:[10]", 0, 0, 25, Some(0), Some(0));
     let rep_wan = evaluate_network_health_guard(&NetworkHealthInput {
         scenario: "cross_region",
         is_lan: false,
+        cross_check_policy: CrossCheckPolicy::ProbeOnly,
         candidate_server: Some(&wan_retrans),
         candidate_client: Some(&cli_clean),
         baseline_server: None,
@@ -1144,6 +1240,7 @@ fn network_health_guard_checks_udp_buffers_lan_retransmits_and_discards_missing_
     let rep_udp_fail = evaluate_network_health_guard(&NetworkHealthInput {
         scenario: "cross_region",
         is_lan: false,
+        cross_check_policy: CrossCheckPolicy::ProbeOnly,
         candidate_server: Some(&srv_udp_drop),
         candidate_client: Some(&cli_udp6_drop),
         baseline_server: None,
@@ -1156,15 +1253,17 @@ fn network_health_guard_checks_udp_buffers_lan_retransmits_and_discards_missing_
 
     // 4. Fail on LAN TcpRetransSegs increase
     let lan_retrans_bad = make_complete_delta("net:[10]", 0, 0, 3, Some(0), Some(0));
+    let xc_lan_bad = passing_nstat_cross_check(&lan_retrans_bad);
     let rep_lan_fail = evaluate_network_health_guard(&NetworkHealthInput {
         scenario: "lan",
         is_lan: true,
+        cross_check_policy: CrossCheckPolicy::RequireBoth,
         candidate_server: Some(&lan_retrans_bad),
         candidate_client: Some(&cli_clean),
         baseline_server: Some(&base_srv),
         baseline_client: Some(&base_cli),
-        server_cross_check: None,
-        client_cross_check: None,
+        server_cross_check: Some(&xc_lan_bad),
+        client_cross_check: Some(&xc_cli_ok),
     });
     assert!(matches!(rep_lan_fail.verdict, GuardVerdict::Fail { .. }));
     assert!(rep_lan_fail.violations[0].contains("TcpRetransSegs"));
@@ -1173,6 +1272,7 @@ fn network_health_guard_checks_udp_buffers_lan_retransmits_and_discards_missing_
     let rep_missing = evaluate_network_health_guard(&NetworkHealthInput {
         scenario: "lan",
         is_lan: true,
+        cross_check_policy: CrossCheckPolicy::ProbeOnly,
         candidate_server: None,
         candidate_client: Some(&cli_clean),
         baseline_server: Some(&base_srv),
@@ -1190,6 +1290,7 @@ fn network_health_guard_checks_udp_buffers_lan_retransmits_and_discards_missing_
     let rep_incomp = evaluate_network_health_guard(&NetworkHealthInput {
         scenario: "cross_region",
         is_lan: false,
+        cross_check_policy: CrossCheckPolicy::ProbeOnly,
         candidate_server: Some(&incomplete_delta),
         candidate_client: Some(&cli_clean),
         baseline_server: None,
@@ -1205,6 +1306,7 @@ fn network_health_guard_checks_udp_buffers_lan_retransmits_and_discards_missing_
     let rep_tampered = evaluate_network_health_guard(&NetworkHealthInput {
         scenario: "cross_region",
         is_lan: false,
+        cross_check_policy: CrossCheckPolicy::ProbeOnly,
         candidate_server: Some(&tampered),
         candidate_client: Some(&cli_clean),
         baseline_server: None,
@@ -1214,7 +1316,7 @@ fn network_health_guard_checks_udp_buffers_lan_retransmits_and_discards_missing_
     });
     assert!(rep_tampered.verdict.is_discard());
 
-    // 8. Discard when nstat cross-check fails
+    // 8. Discard when supplied nstat cross-check fails (even in ProbeOnly mode)
     let xc_bad = NstatCrossCheckReport {
         probe_complete: true,
         missing_in_probe: vec![],
@@ -1225,6 +1327,7 @@ fn network_health_guard_checks_udp_buffers_lan_retransmits_and_discards_missing_
     let rep_xc = evaluate_network_health_guard(&NetworkHealthInput {
         scenario: "cross_region",
         is_lan: false,
+        cross_check_policy: CrossCheckPolicy::ProbeOnly,
         candidate_server: Some(&srv_clean),
         candidate_client: Some(&cli_clean),
         baseline_server: None,
@@ -1353,7 +1456,8 @@ fn minimax_regret_prevents_wan_winner_from_regressing_lan_and_disqualifies_failu
         },
     ];
 
-    let ranking = rank_minimax_regret(&required, &candidates, 0.5).unwrap();
+    // Explicit peak-only objective (`knee_weight = 0.0`)
+    let ranking = rank_minimax_regret(&required, &candidates, 0.0).unwrap();
     assert_eq!(ranking.winner.as_deref(), Some("cand-balanced"));
     assert_eq!(ranking.ranked.len(), 2);
     assert_eq!(ranking.ineligible.len(), 2);
@@ -1361,6 +1465,49 @@ fn minimax_regret_prevents_wan_winner_from_regressing_lan_and_disqualifies_failu
     assert!((ranking.best_loss_by_scenario["cross_region"] - 0.60).abs() < 1e-12);
     assert!((ranking.ranked[0].max_regret - 0.15).abs() < 1e-12);
     assert!((ranking.ranked[1].max_regret - 0.20).abs() < 1e-12);
+
+    // Knee-weighted comparison (`knee_weight = 0.75`) MUST disqualify any candidate missing
+    // knee measurements rather than letting it compete on a peak-only score!
+    let mixed_knee_cands = vec![
+        CandidateEvaluation {
+            candidate_id: "no-knee-evidence".to_owned(),
+            scenarios: vec![CandidateScenarioScore {
+                scenario: "lan".to_owned(),
+                guards_passed: true,
+                failure_reasons: vec![],
+                peak_p99_ns: 5_000_000.0,
+                baseline_peak_p99_ns: 10_000_000.0,
+                knee_rps: None,
+                baseline_knee_rps: None,
+            }],
+        },
+        CandidateEvaluation {
+            candidate_id: "measured-2x-knee".to_owned(),
+            scenarios: vec![CandidateScenarioScore {
+                scenario: "lan".to_owned(),
+                guards_passed: true,
+                failure_reasons: vec![],
+                peak_p99_ns: 9_000_000.0,
+                baseline_peak_p99_ns: 10_000_000.0,
+                knee_rps: Some(20_000.0),
+                baseline_knee_rps: Some(10_000.0),
+            }],
+        },
+    ];
+    let knee_rank = rank_minimax_regret(&["lan".to_owned()], &mixed_knee_cands, 0.75).unwrap();
+    assert_eq!(knee_rank.winner.as_deref(), Some("measured-2x-knee"));
+    assert_eq!(knee_rank.ranked.len(), 1);
+    assert!((knee_rank.ranked[0].scenario_loss["lan"] - 0.6).abs() < 1e-12);
+    assert_eq!(knee_rank.ineligible.len(), 1);
+    assert_eq!(knee_rank.ineligible[0].candidate_id, "no-knee-evidence");
+    assert!(knee_rank.ineligible[0].reasons[0].contains("knee_weight > 0"));
+
+    // Explicit peak-only objective (`knee_weight = 0.0`) uses peak-only for BOTH candidates
+    let peak_only_rank = rank_minimax_regret(&["lan".to_owned()], &mixed_knee_cands, 0.0).unwrap();
+    assert_eq!(peak_only_rank.winner.as_deref(), Some("no-knee-evidence"));
+    assert_eq!(peak_only_rank.ranked.len(), 2);
+    assert!((peak_only_rank.ranked[0].scenario_loss["lan"] - 0.5).abs() < 1e-12);
+    assert!((peak_only_rank.ranked[1].scenario_loss["lan"] - 0.9).abs() < 1e-12);
 
     // 3-scenario test distinguishing MinimaxRegret vs MeanLoss
     let req3 = vec![
@@ -1440,19 +1587,19 @@ fn minimax_regret_prevents_wan_winner_from_regressing_lan_and_disqualifies_failu
     assert_eq!(ml.winner.as_deref(), Some("wan-specialist"));
 
     // Baseline anchor <= 1.0: single candidate regressing LAN gets positive regret 0.05
-    let single = rank_minimax_regret(&required, &candidates[..1], 0.5).unwrap();
+    let single = rank_minimax_regret(&required, &candidates[..1], 0.0).unwrap();
     assert!((single.best_loss_by_scenario["lan"] - 1.0).abs() < 1e-12);
     assert!((single.ranked[0].scenario_regret["lan"] - 0.05).abs() < 1e-12);
 
     // Invalid inputs
-    assert!(rank_minimax_regret(&[], &candidates, 0.5).is_err());
-    assert!(rank_minimax_regret(&["lan".into(), "lan".into()], &candidates, 0.5).is_err());
+    assert!(rank_minimax_regret(&[], &candidates, 0.0).is_err());
+    assert!(rank_minimax_regret(&["lan".into(), "lan".into()], &candidates, 0.0).is_err());
     assert!(rank_minimax_regret(&required, &candidates, 1.5).is_err());
     assert!(
         rank_minimax_regret(
             &required,
             &[candidates[0].clone(), candidates[0].clone()],
-            0.5
+            0.0
         )
         .is_err()
     );

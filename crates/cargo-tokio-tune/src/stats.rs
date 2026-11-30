@@ -698,9 +698,26 @@ pub struct PairedSummary {
     pub p_value_two_sided: f64,
 }
 
+fn validate_unique_pair_indices(samples: &[PairedSample]) -> Result<(), StatsError> {
+    let mut seen = BTreeSet::new();
+    for s in samples {
+        if !seen.insert(s.pair_index) {
+            return Err(invalid_input(
+                "samples",
+                format!(
+                    "duplicate pair_index {} in paired samples (replayed or retried replicates must be deduplicated before statistical evaluation)",
+                    s.pair_index
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl PairedSummary {
     /// Compute exact paired A/B summary statistics and two-sided `(1 - alpha)` CI.
     pub fn from_samples(samples: &[PairedSample], alpha: f64) -> Result<Self, StatsError> {
+        validate_unique_pair_indices(samples)?;
         if samples.len() < 2 {
             return Err(invalid_input(
                 "samples",
@@ -833,8 +850,9 @@ pub struct TostResult {
 /// level `alpha` with equivalence margin `max(rel * mean_baseline, abs)` (§6.2).
 ///
 /// Passes (`TostVerdict::Equivalent`) **only** when equivalence is affirmatively
-/// demonstrated (`max(p_lower, p_upper) < alpha`); noisy wide confidence
-/// intervals and insufficient samples fail closed.
+/// demonstrated (`max(p_lower, p_upper) < alpha`) across distinct paired
+/// replicates; duplicate `pair_index` values return [`StatsError::InvalidInput`],
+/// and noisy wide confidence intervals or insufficient samples fail closed.
 pub fn evaluate_tost(
     samples: &[PairedSample],
     margin_cfg: &EquivalenceMarginConfig,
@@ -850,6 +868,7 @@ pub fn evaluate_tost(
     margin_cfg
         .validate()
         .map_err(|e| invalid_input("margin", e.to_string()))?;
+    validate_unique_pair_indices(samples)?;
     let required = min_pairs.max(2);
     if samples.len() < required {
         return Ok(TostResult {
@@ -1120,6 +1139,21 @@ pub fn evaluate_idle_cpu_guard(
     })
 }
 
+/// Cross-check requirement for the §6.2 / §8 network health guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossCheckPolicy {
+    /// Require both `server` and `client` `nstat -az` cross-check reports to be
+    /// present and passing (`docs/design.md` §8 local netns mode). Missing
+    /// either report fails closed with [`GuardVerdict::Discard`].
+    RequireBoth,
+    /// Explicitly opt into probe-only evaluation without external `nstat`
+    /// cross-checks (for providers where `nstat` snapshots are not collected).
+    /// Any cross-check report that *is* supplied is still verified and fails
+    /// closed on mismatch.
+    ProbeOnly,
+}
+
 /// Inputs for the §6.2 / §8 network health guard across both `server` and
 /// `client` network namespaces.
 #[derive(Debug, Clone)]
@@ -1128,6 +1162,10 @@ pub struct NetworkHealthInput<'a> {
     pub scenario: &'a str,
     /// `true` when LAN zero-TCP-retransmit-increase guard applies.
     pub is_lan: bool,
+    /// Whether `nstat -az` cross-check reports are mandatory for both endpoints
+    /// ([`CrossCheckPolicy::RequireBoth`]) or explicitly probe-only
+    /// ([`CrossCheckPolicy::ProbeOnly`]).
+    pub cross_check_policy: CrossCheckPolicy,
     /// Candidate server-namespace counter deltas.
     pub candidate_server: Option<&'a TransportCountersDelta>,
     /// Candidate client-namespace counter deltas.
@@ -1136,9 +1174,11 @@ pub struct NetworkHealthInput<'a> {
     pub baseline_server: Option<&'a TransportCountersDelta>,
     /// Baseline client-namespace counter deltas (required when `is_lan == true`).
     pub baseline_client: Option<&'a TransportCountersDelta>,
-    /// Optional `nstat -az` cross-check report for the server namespace.
+    /// `nstat -az` cross-check report for the server namespace (required under
+    /// [`CrossCheckPolicy::RequireBoth`]).
     pub server_cross_check: Option<&'a NstatCrossCheckReport>,
-    /// Optional `nstat -az` cross-check report for the client namespace.
+    /// `nstat -az` cross-check report for the client namespace (required under
+    /// [`CrossCheckPolicy::RequireBoth`]).
     pub client_cross_check: Option<&'a NstatCrossCheckReport>,
 }
 
@@ -1158,7 +1198,9 @@ pub struct NetworkHealthGuardReport {
 /// - **Discard** (fail closed) if candidate server or client deltas are missing
 ///   or incomplete (including unverified netns, missing required UDP/TCP keys,
 ///   regressed counters, or parse errors), if LAN baseline deltas are missing or
-///   incomplete, or if an `nstat -az` cross-check failed.
+///   incomplete, if [`CrossCheckPolicy::RequireBoth`] is selected and either
+///   endpoint `nstat -az` cross-check report is missing, or if any supplied
+///   `nstat -az` cross-check report failed.
 /// - **Fail** if any UDP buffer error (`UdpRcvbufErrors`, `UdpSndbufErrors`,
 ///   and IPv6 `Udp6RcvbufErrors`/`Udp6SndbufErrors` when present) is non-zero
 ///   in either namespace, or if `is_lan` and candidate `TcpRetransSegs` exceeds
@@ -1218,29 +1260,28 @@ pub fn evaluate_network_health_guard(input: &NetworkHealthInput<'_>) -> NetworkH
         );
     }
 
-    if let Some(xc) = input.server_cross_check
-        && !xc.is_ok()
-    {
-        discard_reasons.push(format!(
-            "server nstat cross-check failed (probe_complete={}, missing_in_nstat={:?}, missing_in_probe={:?}, nstat_regressed={:?}, mismatches={})",
-            xc.probe_complete,
-            xc.missing_in_nstat,
-            xc.missing_in_probe,
-            xc.nstat_regressed,
-            xc.mismatches.len()
-        ));
-    }
-    if let Some(xc) = input.client_cross_check
-        && !xc.is_ok()
-    {
-        discard_reasons.push(format!(
-            "client nstat cross-check failed (probe_complete={}, missing_in_nstat={:?}, missing_in_probe={:?}, nstat_regressed={:?}, mismatches={})",
-            xc.probe_complete,
-            xc.missing_in_nstat,
-            xc.missing_in_probe,
-            xc.nstat_regressed,
-            xc.mismatches.len()
-        ));
+    for (ns_label, report) in [
+        ("server", input.server_cross_check),
+        ("client", input.client_cross_check),
+    ] {
+        match report {
+            None if input.cross_check_policy == CrossCheckPolicy::RequireBoth => {
+                discard_reasons.push(format!(
+                    "{ns_label} nstat cross-check missing (required by CrossCheckPolicy::RequireBoth)"
+                ));
+            }
+            Some(xc) if !xc.is_ok() => {
+                discard_reasons.push(format!(
+                    "{ns_label} nstat cross-check failed (probe_complete={}, missing_in_nstat={:?}, missing_in_probe={:?}, nstat_regressed={:?}, mismatches={})",
+                    xc.probe_complete,
+                    xc.missing_in_nstat,
+                    xc.missing_in_probe,
+                    xc.nstat_regressed,
+                    xc.mismatches.len()
+                ));
+            }
+            _ => {}
+        }
     }
 
     if !discard_reasons.is_empty() {
@@ -1446,10 +1487,20 @@ impl CandidateScenarioScore {
     /// Compute dimensionless normalized scenario loss (lower is better; `1.0`
     /// represents baseline parity).
     ///
-    /// When both `knee_rps` and `baseline_knee_rps` are supplied, combines
-    /// normalized peak p99 (`peak_p99 / baseline_peak_p99`) and inverse knee
-    /// improvement (`baseline_knee / candidate_knee`) using `knee_weight`.
+    /// - When `knee_weight == 0.0`, evaluates the common peak-p99-only objective
+    ///   (`peak_p99 / baseline_peak_p99`) identically for every candidate.
+    /// - When `knee_weight > 0.0`, **requires** both `knee_rps` and
+    ///   `baseline_knee_rps` to be present, finite, and `> 0`, blending
+    ///   `(1 - knee_weight) * (peak_p99 / baseline_peak_p99) + knee_weight * (baseline_knee / candidate_knee)`
+    ///   so a candidate missing knee data can never compete on a different
+    ///   objective against knee-measured candidates.
     pub fn normalized_loss(&self, knee_weight: f64) -> Result<f64, StatsError> {
+        if !knee_weight.is_finite() || !(0.0..=1.0).contains(&knee_weight) {
+            return Err(invalid_input(
+                "knee_weight",
+                format!("knee_weight must be finite and in [0.0, 1.0], got {knee_weight}"),
+            ));
+        }
         if !self.peak_p99_ns.is_finite()
             || self.peak_p99_ns <= 0.0
             || !self.baseline_peak_p99_ns.is_finite()
@@ -1461,6 +1512,9 @@ impl CandidateScenarioScore {
             ));
         }
         let p99_loss = self.peak_p99_ns / self.baseline_peak_p99_ns;
+        if knee_weight == 0.0 {
+            return Ok(p99_loss);
+        }
         match (self.knee_rps, self.baseline_knee_rps) {
             (Some(cand_k), Some(base_k)) => {
                 if !cand_k.is_finite() || cand_k <= 0.0 || !base_k.is_finite() || base_k <= 0.0 {
@@ -1472,10 +1526,11 @@ impl CandidateScenarioScore {
                 let knee_loss = base_k / cand_k;
                 Ok((1.0 - knee_weight) * p99_loss + knee_weight * knee_loss)
             }
-            (None, None) => Ok(p99_loss),
             _ => Err(invalid_input(
                 format!("scenario.{}.knee_rps", self.scenario),
-                "knee_rps and baseline_knee_rps must either both be provided or both omitted",
+                format!(
+                    "knee_rps and baseline_knee_rps are required when knee_weight > 0 (got knee_weight={knee_weight})"
+                ),
             )),
         }
     }
