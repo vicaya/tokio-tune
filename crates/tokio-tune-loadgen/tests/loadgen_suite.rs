@@ -1861,12 +1861,66 @@ async fn ref_server_grpc_trailers_and_driver_request_header_accounting() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http1_1xx_informational_flood_is_aborted_and_charged() {
+async fn http1_1xx_informational_allowance_and_flood_protection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // Case A: Streamed flood of 20 x 2 KiB `103 Early Hints` blocks followed by 200 OK.
-    // BoundedHttp1Io must abort right after the first `1xx` block, charge conservatively,
-    // and stay strictly within `max_request_bytes()`.
+    // Case A (Astra 4739567719): Valid RFC 8297 `103 Early Hints` (within the
+    // cumulative 8 KiB allowance) followed by `200 OK` + 2-byte body MUST
+    // succeed (`out.ok`), charge both the `103` head and final response, stay
+    // `<= max_request_bytes()`, and leave the keep-alive connection reusable.
+    let valid_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let valid_addr = valid_listener.local_addr().unwrap();
+    let valid_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = valid_listener.accept().await {
+            for _ in 0..2 {
+                let mut req_buf = [0u8; 1024];
+                if stream.read(&mut req_buf).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let hint = format!(
+                    "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload; pad={}\r\n\r\n",
+                    "p".repeat(1024)
+                );
+                let _ = stream.write_all(hint.as_bytes()).await;
+                let _ = stream.flush().await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                let _ = stream.flush().await;
+            }
+        }
+    });
+
+    let mut valid_cfg = Http1DriverConfig::new(valid_addr);
+    valid_cfg.connections = 1;
+    let valid_driver = Http1Driver::connect(valid_cfg)
+        .await
+        .expect("connect valid 103 srv");
+    let valid_bound = valid_driver.max_request_bytes().unwrap();
+    for seq in 1..=2 {
+        let ok_out = valid_driver.execute(seq).await;
+        assert!(
+            ok_out.ok,
+            "valid RFC 8297 103 Early Hints + 200 OK must succeed (req {seq}): {ok_out:?}"
+        );
+        assert!(
+            ok_out.bytes_rx >= 1024 + 32 + 2,
+            "valid 103 Early Hints must charge 1xx head + final head + body, got {}",
+            ok_out.bytes_rx
+        );
+        assert!(
+            ok_out.bytes_tx + ok_out.bytes_rx <= valid_bound,
+            "valid 103 bytes ({} + {}) must not exceed bound ({valid_bound})",
+            ok_out.bytes_tx,
+            ok_out.bytes_rx
+        );
+    }
+    drop(valid_driver);
+    let _ = valid_srv.await;
+
+    // Case B (Codex Security 4739357333): Streamed flood of 20 x 2 KiB `103`
+    // blocks exceeding the 8 KiB cumulative allowance MUST abort, charge
+    // conservatively, and stay strictly within `max_request_bytes()`.
     let flood_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let flood_addr = flood_listener.local_addr().unwrap();
     let flood_srv = tokio::spawn(async move {
@@ -1897,11 +1951,11 @@ async fn http1_1xx_informational_flood_is_aborted_and_charged() {
     let out = driver.execute(1).await;
     assert!(
         !out.ok,
-        "1xx informational flood must be rejected rather than accepted: {out:?}"
+        "1xx informational flood exceeding 8 KiB allowance must be rejected: {out:?}"
     );
     assert!(
-        out.bytes_rx >= 2048,
-        "1xx informational flood must charge received informational head bytes (>= 2048), got {}",
+        out.bytes_rx >= tokio_tune_loadgen::DEFAULT_MAX_RESPONSE_HEADER_BYTES as u64,
+        "1xx informational flood must charge >= 8 KiB, got {}",
         out.bytes_rx
     );
     assert!(
@@ -1912,8 +1966,8 @@ async fn http1_1xx_informational_flood_is_aborted_and_charged() {
     );
     let _ = flood_srv.await;
 
-    // Case B: 3 x 1 KiB `103 Early Hints` + `200 OK` coalesced in a single TCP write.
-    // All 3 informational blocks must be accounted, response rejected, and <= bound.
+    // Case C: Coalesced burst of 6 x 2 KiB `103` blocks (12 KiB > 8 KiB) + `200 OK`
+    // in a single TCP write MUST be rejected, charged, and stay `<= max_request_bytes()`.
     let burst_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let burst_addr = burst_listener.local_addr().unwrap();
     let burst_srv = tokio::spawn(async move {
@@ -1922,10 +1976,10 @@ async fn http1_1xx_informational_flood_is_aborted_and_charged() {
             let _ = stream.read(&mut req_buf).await;
             let one_hint = format!(
                 "HTTP/1.1 103 Early Hints\r\nLink: {}\r\n\r\n",
-                "b".repeat(1024)
+                "b".repeat(2048)
             );
             let mut payload = String::new();
-            for _ in 0..3 {
+            for _ in 0..6 {
                 payload.push_str(&one_hint);
             }
             payload.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
@@ -1944,11 +1998,11 @@ async fn http1_1xx_informational_flood_is_aborted_and_charged() {
     let burst_out = burst_driver.execute(1).await;
     assert!(
         !burst_out.ok,
-        "coalesced 1xx + 200 response must be rejected: {burst_out:?}"
+        "coalesced 12 KiB 1xx burst + 200 response must be rejected: {burst_out:?}"
     );
     assert!(
-        burst_out.bytes_rx >= 3 * 1024,
-        "coalesced 3 x 1 KiB 1xx heads must all be charged (>= 3072), got {}",
+        burst_out.bytes_rx >= tokio_tune_loadgen::DEFAULT_MAX_RESPONSE_HEADER_BYTES as u64,
+        "coalesced excessive 1xx burst must charge >= 8 KiB, got {}",
         burst_out.bytes_rx
     );
     assert!(
@@ -1958,4 +2012,47 @@ async fn http1_1xx_informational_flood_is_aborted_and_charged() {
         burst_out.bytes_rx
     );
     let _ = burst_srv.await;
+
+    // Case D (Codex Security 4739616255): HTTP/1.1 response with a 7 KiB
+    // status-line reason phrase and `Content-Length: 0` MUST charge the
+    // complete raw response head (>= 7000 bytes), not just reconstructed HeaderMap bytes.
+    let reason_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reason_addr = reason_listener.local_addr().unwrap();
+    let reason_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = reason_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 {}\r\nContent-Length: 0\r\n\r\n",
+                "R".repeat(7000)
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    let mut reason_cfg = Http1DriverConfig::new(reason_addr);
+    reason_cfg.connections = 1;
+    let reason_driver = Http1Driver::connect(reason_cfg)
+        .await
+        .expect("connect 7KiB reason srv");
+    let reason_bound = reason_driver.max_request_bytes().unwrap();
+    let reason_out = reason_driver.execute(1).await;
+    assert!(
+        reason_out.ok,
+        "7 KiB reason phrase within 8 KiB max_buf_size should succeed: {reason_out:?}"
+    );
+    assert!(
+        reason_out.bytes_rx >= 7000,
+        "complete raw HTTP/1.1 head (including 7 KiB reason phrase) must be charged, got {}",
+        reason_out.bytes_rx
+    );
+    assert!(
+        reason_out.bytes_tx + reason_out.bytes_rx <= reason_bound,
+        "7 KiB reason response bytes ({} + {}) must not exceed bound ({reason_bound})",
+        reason_out.bytes_tx,
+        reason_out.bytes_rx
+    );
+    let _ = reason_srv.await;
 }
