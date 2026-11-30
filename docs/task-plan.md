@@ -19,8 +19,8 @@
 
 | Phase | Goal | PRs | Status |
 |---|---|---:|---|
-| **Foundation** | Repo bootstrap, design doc, task plan | 2 / 3 | 🔄 In Progress (`F3`) |
-| **Phase 0 – Core** | Workspace, schema v2, host detect, Tokio builder, `#[tokio_tune::main]` | 0 / 5 | ⏭️ Ready (`P0.1`) |
+| **Foundation** | Repo bootstrap, design doc, task plan | 3 / 3 | ✅ Merged |
+| **Phase 0 – Core** | Workspace, schema v2, host detect, Tokio builder, `#[tokio_tune::main]` | 0 / 5 | 🔄 In Progress (`P0.1`) |
 | **Phase 1 – Adapters + sysctl** | quinn/tonic/hyper adapters, derived/baseline sysctl emitter, coherence checks | 0 / 3 | ⬜ Planned |
 | **Phase 2 – Local harness** | Probe, open-loop loadgen, stats/TOST, 3-netns `LocalNetns` runner | 0 / 4 | ⬜ Planned |
 | **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | ⬜ Planned |
@@ -99,7 +99,7 @@ Every implementation PR should satisfy the following before merge:
 |---|---|---|---|---|---|
 | **F1** | Bootstrap repo from `vicaya/rust-min-template` | `antigravity/bootstrap-from-template` | — | ✅ Merged | [#1](https://github.com/vicaya/tokio-tune/pull/1) (`683b5b2`) |
 | **F2** | Add initial design proposal (`docs/design.md`) | `antigravity/design-doc` | — | ✅ Merged | [#2](https://github.com/vicaya/tokio-tune/pull/2) (`664cdfd`) |
-| **F3** | Add task/PR breakdown and status (`docs/task-plan.md`) | `antigravity/add-task-plan` | F2 | 🔄 In Progress | — |
+| **F3** | Add task/PR breakdown and status (`docs/task-plan.md`) | `antigravity/add-task-plan` | F2 | ✅ Merged | [#3](https://github.com/vicaya/tokio-tune/pull/3) (`0fe4911`) |
 
 ---
 
@@ -107,7 +107,7 @@ Every implementation PR should satisfy the following before merge:
 
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
-| **P0.1** | Convert repository to multi-crate Cargo workspace and update CI | `*/setup-workspace` | F1, F2 | ⏭️ Ready | — |
+| **P0.1** | Convert repository to multi-crate Cargo workspace and update CI | `antigravity/setup-workspace` | F1, F2 | 🔄 In Progress | — |
 | **P0.2** | Profile v2 TOML schema, unit/BDP expression engine, and loader | `*/core-schema-expr` | P0.1 | ⬜ Planned | — |
 | **P0.3** | Linux host fingerprinting and `when` override resolver | `*/core-host-fingerprint` | P0.2 | ⬜ Planned | — |
 | **P0.4** | Tokio runtime builder, socket option applicator/verifier, and `explain` | `*/core-runtime-sockets` | P0.3 | ⬜ Planned | — |
