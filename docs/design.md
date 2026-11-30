@@ -519,7 +519,7 @@ Once the free GitHub pipeline is validated, an **opt-in** tier confirms candidat
 | Trials | Hundreds | Tens (top-K + baseline, paired) |
 | Network | Emulated | Real AWS inter-region paths (public IPs, AWS backbone) |
 | Cost | Free (public repo) | Hourly-billed instances + egress beyond bundle allowance |
-| Trigger | Every `tune`/`verify` | `lightsail: true` input or `tune:lightsail` PR label, **plus environment approval** |
+| Trigger | Every `tune`/`verify` | `lightsail: true` on a `workflow_dispatch`/scheduled run **of the default branch only**, **plus environment approval**. Never from pull-request code (§10.5) |
 
 It answers three questions:
 1. Do the free-tier winners still win on real paths? (sim-to-real agreement)
@@ -587,7 +587,7 @@ enabled        = false
 role_arn       = "arn:aws:iam::123456789012:role/tokio-tune-lightsail"
 budget_usd     = 25            # hard cap for the whole run: the plan job sums every topology's estimate
                                # and aborts if the total exceeds it; each job gets an allocation (§10.6)
-ttl            = "4h"          # janitor deletes anything older
+ttl            = "4h"          # janitor deletes anything older, by Lightsail's createdAt (not by tags)
 blueprint      = "ubuntu_24_04"
 ip_address_type = "dualstack"
 
@@ -631,6 +631,8 @@ clients = [
     { "Sid": "CreateOnlyTagged", "Effect": "Allow", "Resource": "*",
       "Action": ["lightsail:CreateInstances"],
       "Condition": { "StringEquals": { "aws:RequestTag/tokio-tune": "true" },
+                     "Null": { "aws:RequestTag/run_id": "false", "aws:RequestTag/topology": "false",
+                               "aws:RequestTag/expires_at": "false" },
                      "ForAllValues:StringEquals": { "aws:TagKeys": ["tokio-tune", "run_id", "topology", "expires_at"] } } },
     { "Sid": "TagOnlyOwned", "Effect": "Allow", "Resource": "*",
       "Action": ["lightsail:TagResource"],
@@ -646,6 +648,15 @@ clients = [
 
 - **The ownership tag can't be self-assigned.** Tags are only ever supplied in the `CreateInstances` request, never in a separate `TagResource` call afterwards. Lightsail authorizes tag-on-create through `lightsail:TagResource` as well, so `TagOnlyOwned` requires the **target resource to already carry** `tokio-tune=true` (`aws:ResourceTag`) in addition to the request tag. A newly created instance satisfies this from its creation-time tags. A pre-existing instance without the tag doesn't, so it can't be adopted and then deleted through `MutateOnlyTagged`. `UntagResource` isn't granted, and `aws:TagKeys` limits tags to the harness's four keys. Verify during rollout that Lightsail populates `aws:ResourceTag` for tag-on-create, as other services do. If it doesn't, `TagOnlyOwned` would deny creation. In that case, the tier **requires** a dedicated account (below), where a `RequestTag`-only grant is safe because there are no unrelated instances to adopt.
 - **Prefer a dedicated AWS account** (or Organizations member account) for the Lightsail tier. Tags are then defense in depth rather than the only boundary between the harness and unrelated resources.
+- **Only trusted code gets AWS credentials.** Once credentials are issued, IAM can't enforce the workflow's own checks: Lightsail offers no condition keys for bundle, instance count or spend (verify against the service authorization reference), and `expires_at` is whatever the caller writes. So the job holding them must not run code an attacker controls:
+  - The `aws-lightsail` environment's deployment-branch rule allows only the default branch.
+  - The OIDC trust policy's `sub` pins that environment, so pull-request runs can't assume the role, approved or not.
+  - Lightsail jobs build their binaries from the trusted ref in the same run, never from pull-request artifacts.
+  - Pull requests run only the free tier. A change gets real-path testing after it merges.
+- **Limits are enforced outside the job**, so a misbehaving run is still bounded:
+  - Account-level Lightsail instance quotas sized to the largest topology matrix, where Service Quotas allows lowering them. Otherwise the Budgets action below is the backstop.
+  - An AWS Budgets **action**, not just an alert, that attaches a deny policy for `lightsail:CreateInstances` to the role when the monthly `tokio-tune` budget is exceeded.
+  - A janitor that deletes by Lightsail's own `createdAt` and the configured `ttl`. In the dedicated account it deletes any instance older than `ttl`, so it never relies on tags the creator chose. The janitor runs from the default branch with a separate delete-only role.
 
 - **Tags on every node**: `tokio-tune=true`, `run_id`, `topology`, `expires_at`.
 - **SSH without stored secrets.** The job generates an ephemeral client keypair **and** an ephemeral host keypair, and injects both via `user-data`. The runner then connects with `StrictHostKeyChecking=yes` against the known host key. No Lightsail key pairs are used and nothing is persisted.
@@ -690,11 +701,11 @@ flowchart TD
     RP --> CAL["calibrate<br/>measured path stats → updated netem scenarios"]
     RP --> EMIT["emit + summary + PR"]
     CAL --> EMIT
-    JAN["janitor.yml (cron hourly)<br/>delete tokio-tune=true where expires_at < now"] -.-> RP
+    JAN["janitor.yml (cron hourly, default branch, delete-only role)<br/>delete instances where createdAt + ttl < now"] -.-> RP
 ```
 
 - **Spend is capped for the whole matrix, before anything is provisioned.** Parallel topology jobs can each fit under `budget_usd` while together exceeding it. So a `lightsail-plan` job sums the estimates of **all** topologies (instances × hours + egress beyond allowance, with a safety margin) and skips the tier if the total exceeds `budget_usd`. It writes the total and each job's allocation to the job summary, which is what the `aws-lightsail` approver sees. Each topology job re-estimates with live `get-bundles` prices and aborts before `create-instances` if it would exceed **its allocation**. Allocations sum to at most the approved total. `lightsail-plan` only needs read-only pricing (`GetBundles`, `GetRegions`), through a separate role that isn't bound to the protected environment and has no create or delete rights.
-- **Teardown runs three ways:** a teardown step in each job (`if: always()`, which also runs on cancel), the hourly **janitor** workflow, and an AWS Budgets alert on the `tokio-tune` cost-allocation tag.
+- **Teardown and limits run four ways:** a teardown step in each job (`if: always()`, which also runs on cancel), the hourly **janitor** (by `createdAt`, not tags), account instance quotas, and an AWS Budgets **action** that denies further `CreateInstances` once the `tokio-tune` budget is exceeded (§10.5).
 - **Decision rule in `emit`:** a candidate that regresses on **any** real path (by the same TOST/CPU/health guards) is downgraded, even if it won in the free tier. Real paths have veto power.
 - **Netem calibration:** `emit` proposes updated `[[scenario]]` values (delay, jitter, loss distribution, rate) from measured paths and adds them to the same PR. Future free-tier runs then get more realistic.
 
