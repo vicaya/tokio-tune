@@ -45,8 +45,15 @@ pub struct Http1DriverConfig {
     /// Request path template (supports `{rand}` and `{seq}`, default
     /// `"/items/{rand}"`, §11).
     pub path_template: String,
-    /// Request payload range (used for `POST`, or conservative sizing estimate).
+    /// Request payload range (used for `POST`, or default GET response sizing).
     pub payload: PayloadRange,
+    /// Explicit enforced upper bound on response body bytes (validated `<= MAX_FRAME_PAYLOAD`).
+    ///
+    /// When `None`, defaults to `payload.max_bytes` for `POST` and
+    /// `max(payload.max_bytes, query ?bytes= hint, 1024)` for `GET`.
+    /// Responses exceeding this limit are aborted immediately so `--max-bytes`
+    /// reservations strictly bound wire transfer.
+    pub max_response_bytes: Option<usize>,
     /// Number of persistent keep-alive HTTP/1.1 connections in the pool.
     pub connections: usize,
     /// `TCP_NODELAY` applied on client sockets when no `Profile` overrides it.
@@ -69,6 +76,7 @@ impl Http1DriverConfig {
             method: HttpMethod::Get,
             path_template: "/items/{rand}".to_owned(),
             payload: PayloadRange::fixed(1024),
+            max_response_bytes: None,
             connections: 16,
             tcp_nodelay: true,
             seed: 0x4854_5450_315F_4745,
@@ -87,6 +95,7 @@ pub struct Http1Driver {
     method: HttpMethod,
     path_template: String,
     payload: PayloadRange,
+    max_response_bytes: usize,
     seed: u64,
     connector: TcpConnector,
     builder: Http1ClientBuilder,
@@ -130,6 +139,33 @@ impl Http1Driver {
             });
         }
 
+        let query_hint = config
+            .path_template
+            .split_once('?')
+            .and_then(|(_, q)| {
+                q.split('&').find_map(|p| {
+                    p.strip_prefix("bytes=")
+                        .and_then(|v| v.parse::<usize>().ok())
+                })
+            })
+            .map(|n| n.min(MAX_FRAME_PAYLOAD))
+            .unwrap_or(0);
+        let max_response_bytes = match config.max_response_bytes {
+            Some(limit) if limit > MAX_FRAME_PAYLOAD => {
+                return Err(Error::InvalidConfig {
+                    field: "http1.max_response_bytes".to_owned(),
+                    reason: format!(
+                        "max_response_bytes {limit} exceeds protocol limit {MAX_FRAME_PAYLOAD}"
+                    ),
+                });
+            }
+            Some(limit) => limit,
+            None => match config.method {
+                HttpMethod::Post => config.payload.max_bytes,
+                HttpMethod::Get => config.payload.max_bytes.max(query_hint).max(1024),
+            },
+        };
+
         let host_str = config
             .host_header
             .unwrap_or_else(|| config.target.to_string());
@@ -163,6 +199,7 @@ impl Http1Driver {
             method: config.method,
             path_template: config.path_template,
             payload: config.payload,
+            max_response_bytes,
             seed: config.seed,
             connector,
             builder,
@@ -198,30 +235,14 @@ impl Workload for Http1Driver {
         &self.name
     }
 
-    fn estimated_request_bytes(&self) -> u64 {
-        let req_overhead = self.request_overhead_bytes();
-        let resp_header_margin = 512u64;
-        match self.method {
-            HttpMethod::Post => req_overhead
-                .saturating_add((self.payload.max_bytes as u64).saturating_mul(2))
-                .saturating_add(resp_header_margin),
-            HttpMethod::Get => {
-                let query_hint = self
-                    .path_template
-                    .split_once('?')
-                    .and_then(|(_, q)| {
-                        q.split('&').find_map(|p| {
-                            p.strip_prefix("bytes=").and_then(|v| v.parse::<u64>().ok())
-                        })
-                    })
-                    .map(|n| n.min(MAX_FRAME_PAYLOAD as u64))
-                    .unwrap_or(0);
-                let resp_body_allowance = (self.payload.max_bytes as u64).max(query_hint).max(1024);
-                req_overhead
-                    .saturating_add(resp_body_allowance)
-                    .saturating_add(resp_header_margin)
-            }
-        }
+    fn max_request_bytes(&self) -> Option<u64> {
+        let req_body_max = match self.method {
+            HttpMethod::Post => self.payload.max_bytes as u64,
+            HttpMethod::Get => 0,
+        };
+        let tx_max = self.request_overhead_bytes().saturating_add(req_body_max);
+        let rx_max = (self.max_response_bytes as u64).saturating_add(512);
+        Some(tx_max.saturating_add(rx_max))
     }
 
     fn execute(&self, seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
@@ -274,7 +295,9 @@ impl Workload for Http1Driver {
                 }
             };
             let status = resp.status();
-            let body = match Limited::new(resp.into_body(), MAX_FRAME_PAYLOAD)
+            // Enforce `max_response_bytes` directly while reading so a large response
+            // aborts immediately without exceeding the pre-dispatch `--max-bytes` reservation.
+            let body = match Limited::new(resp.into_body(), self.max_response_bytes)
                 .collect()
                 .await
             {
@@ -283,8 +306,11 @@ impl Workload for Http1Driver {
                     *guard = None;
                     return RequestOutcome::err(
                         tx_bytes,
-                        0,
-                        format!("HTTP/1.1 read response body failed: {e}"),
+                        self.max_response_bytes as u64,
+                        format!(
+                            "HTTP/1.1 response body exceeded max_response_bytes ({}) or read failed: {e}",
+                            self.max_response_bytes
+                        ),
                     );
                 }
             };

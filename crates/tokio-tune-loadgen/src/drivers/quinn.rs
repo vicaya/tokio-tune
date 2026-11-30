@@ -35,6 +35,13 @@ pub struct QuinnDriverConfig {
     pub alpn: Vec<u8>,
     /// Request payload size range (`1KiB..64KiB`, §11).
     pub payload: PayloadRange,
+    /// Explicit enforced upper bound on response payload bytes (excluding the
+    /// 4-byte length header; validated `<= MAX_FRAME_PAYLOAD`).
+    ///
+    /// Defaults to `payload.max_bytes`. Oversized responses are aborted via
+    /// QUIC `STOP_SENDING` before reading the payload so `--max-bytes`
+    /// reservations strictly bound wire transfer.
+    pub max_response_bytes: Option<usize>,
     /// Number of persistent QUIC connections in the client pool.
     pub connections: usize,
     /// Maximum concurrent bidirectional streams permitted per connection
@@ -58,6 +65,7 @@ impl QuinnDriverConfig {
             ca_cert_pem,
             alpn: REF_QUIC_ALPN.to_vec(),
             payload: PayloadRange::new(1024, 65_536).expect("valid default range"),
+            max_response_bytes: None,
             connections: 4,
             streams_per_conn: 8,
             seed: 0x5155_4943_5F52_5043,
@@ -78,6 +86,7 @@ pub struct QuinnDriver {
     target: SocketAddr,
     server_name: String,
     payload: PayloadRange,
+    max_response_bytes: usize,
     seed: u64,
     slots: Vec<Arc<QuinnSlot>>,
 }
@@ -113,6 +122,18 @@ impl QuinnDriver {
                 ),
             });
         }
+        let max_response_bytes = match config.max_response_bytes {
+            Some(limit) if limit > MAX_FRAME_PAYLOAD => {
+                return Err(Error::InvalidConfig {
+                    field: "quinn.max_response_bytes".to_owned(),
+                    reason: format!(
+                        "max_response_bytes {limit} exceeds protocol limit {MAX_FRAME_PAYLOAD}"
+                    ),
+                });
+            }
+            Some(limit) => limit,
+            None => config.payload.max_bytes,
+        };
         if config.server_name.trim().is_empty() {
             return Err(Error::InvalidConfig {
                 field: "quinn.server_name".to_owned(),
@@ -172,6 +193,7 @@ impl QuinnDriver {
             target: config.target,
             server_name: config.server_name,
             payload: config.payload,
+            max_response_bytes,
             seed: config.seed,
             slots,
         })
@@ -202,10 +224,10 @@ impl Workload for QuinnDriver {
         &self.name
     }
 
-    fn estimated_request_bytes(&self) -> u64 {
-        (self.payload.max_bytes as u64)
-            .saturating_mul(2)
-            .saturating_add(256)
+    fn max_request_bytes(&self) -> Option<u64> {
+        let tx_max = 4u64.saturating_add(self.payload.max_bytes as u64);
+        let rx_max = 4u64.saturating_add(self.max_response_bytes as u64);
+        Some(tx_max.saturating_add(rx_max).saturating_add(256))
     }
 
     fn execute(&self, seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
@@ -257,18 +279,22 @@ impl Workload for QuinnDriver {
                 );
             }
             let resp_len = u32::from_be_bytes(resp_hdr) as usize;
-            if resp_len > MAX_FRAME_PAYLOAD {
+            if resp_len > self.max_response_bytes {
+                let _ = recv.stop(0u32.into());
                 return RequestOutcome::err(
                     tx_bytes,
                     4,
-                    format!("response frame {resp_len} exceeds max {MAX_FRAME_PAYLOAD}"),
+                    format!(
+                        "response frame {resp_len} exceeds max_response_bytes {}",
+                        self.max_response_bytes
+                    ),
                 );
             }
             let mut resp_buf = vec![0u8; resp_len];
             if let Err(e) = recv.read_exact(&mut resp_buf).await {
                 return RequestOutcome::err(
                     tx_bytes,
-                    4,
+                    4 + resp_len as u64,
                     format!("read response payload failed: {e}"),
                 );
             }

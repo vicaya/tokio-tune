@@ -27,6 +27,13 @@ pub struct GrpcDriverConfig {
     pub method: String,
     /// Request message payload size range.
     pub payload: PayloadRange,
+    /// Explicit enforced upper bound on response message payload bytes
+    /// (excluding the 5-byte gRPC frame header; validated `<= MAX_FRAME_PAYLOAD`).
+    ///
+    /// Defaults to `payload.max_bytes`. Responses exceeding this limit are
+    /// aborted immediately so `--max-bytes` reservations strictly bound wire
+    /// transfer.
+    pub max_response_bytes: Option<usize>,
     /// Number of independent HTTP/2 channels in the client pool.
     pub connections: usize,
     /// Deterministic payload PRNG seed.
@@ -45,6 +52,7 @@ impl GrpcDriverConfig {
             target_uri: target_uri.into(),
             method: method.into(),
             payload: PayloadRange::new(256, 4096).expect("valid default range"),
+            max_response_bytes: None,
             connections: 4,
             seed: 0x4752_5043_5F55_4E41,
             profile: None,
@@ -58,6 +66,7 @@ pub struct GrpcDriver {
     name: String,
     method_uri: Uri,
     payload: PayloadRange,
+    max_response_bytes: usize,
     seed: u64,
     channels: Vec<Channel>,
 }
@@ -86,6 +95,16 @@ impl GrpcDriver {
                 ),
             });
         }
+        let max_response_bytes = match config.max_response_bytes {
+            Some(limit) if limit > MAX_FRAME_PAYLOAD => {
+                return Err(Error::InvalidConfig {
+                    field: "grpc.max_response_bytes".to_owned(),
+                    reason: format!("max_response_bytes {limit} exceeds limit {MAX_FRAME_PAYLOAD}"),
+                });
+            }
+            Some(limit) => limit,
+            None => config.payload.max_bytes,
+        };
 
         let normalized_method = normalize_grpc_method(&config.method)?;
         let method_uri: Uri = normalized_method
@@ -152,6 +171,7 @@ impl GrpcDriver {
             name: config.name,
             method_uri,
             payload: config.payload,
+            max_response_bytes,
             seed: config.seed,
             channels,
         })
@@ -163,10 +183,12 @@ impl Workload for GrpcDriver {
         &self.name
     }
 
-    fn estimated_request_bytes(&self) -> u64 {
-        (self.payload.max_bytes as u64)
-            .saturating_mul(2)
-            .saturating_add(512)
+    fn max_request_bytes(&self) -> Option<u64> {
+        let tx_max = 5u64
+            .saturating_add(self.payload.max_bytes as u64)
+            .saturating_add(self.method_uri.path().len() as u64);
+        let rx_max = 5u64.saturating_add(self.max_response_bytes as u64);
+        Some(tx_max.saturating_add(rx_max).saturating_add(256))
     }
 
     fn execute(&self, seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
@@ -216,7 +238,8 @@ impl Workload for GrpcDriver {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
 
-            let collected = match Limited::new(resp.into_body(), MAX_FRAME_PAYLOAD + 5)
+            let max_resp_frame = self.max_response_bytes.saturating_add(5);
+            let collected = match Limited::new(resp.into_body(), max_resp_frame)
                 .collect()
                 .await
             {
@@ -224,8 +247,11 @@ impl Workload for GrpcDriver {
                 Err(e) => {
                     return RequestOutcome::err(
                         tx_bytes,
-                        0,
-                        format!("read gRPC response body: {e}"),
+                        max_resp_frame as u64,
+                        format!(
+                            "gRPC response exceeded max_response_bytes ({}) or read failed: {e}",
+                            self.max_response_bytes
+                        ),
                     );
                 }
             };

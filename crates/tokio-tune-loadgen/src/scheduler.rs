@@ -73,11 +73,17 @@ pub trait Workload: Send + Sync {
     /// Unique workload identifier (e.g. `"quic-rpc"`, `"grpc-unary"`, `"rest-get"`).
     fn name(&self) -> &str;
 
-    /// Conservative upper-bound estimate of `bytes_tx + bytes_rx` for a single
-    /// request, used to reserve transfer budget before dispatch when
-    /// [`LoadConfig::max_bytes`] is set (§10.5).
-    fn estimated_request_bytes(&self) -> u64 {
-        0
+    /// Enforced per-request upper bound on `bytes_tx + bytes_rx`, used to
+    /// reserve transfer budget before dispatch when [`LoadConfig::max_bytes`]
+    /// is set (§10.5).
+    ///
+    /// Return `Some(bound)` only when the driver enforces that a single
+    /// [`Self::execute`] call cannot transfer more than `bound` bytes (e.g.
+    /// via bounded response readers). Return `None` when the transfer size is
+    /// unknown or unbounded; [`run_load`] explicitly rejects workloads with
+    /// `None` when [`LoadConfig::max_bytes`] is active.
+    fn max_request_bytes(&self) -> Option<u64> {
+        None
     }
 
     /// Execute one request identified by monotonic sequence number `seq`.
@@ -595,6 +601,19 @@ pub async fn run_load(
 ) -> Result<LoadReport, Error> {
     config.validate()?;
     let selector = WeightedSelector::new(&workloads)?;
+    if config.max_bytes.is_some() {
+        for w in &workloads {
+            if w.workload.max_request_bytes().is_none() {
+                return Err(Error::InvalidConfig {
+                    field: "max_bytes".to_owned(),
+                    reason: format!(
+                        "workload `{}` does not declare an enforced `max_request_bytes()` bound required for `--max-bytes` capped mode",
+                        w.workload.name()
+                    ),
+                });
+            }
+        }
+    }
     let names: Vec<String> = workloads
         .iter()
         .map(|w| w.workload.name().to_owned())
@@ -661,7 +680,7 @@ pub async fn run_load(
         let picked_idx = selector.select(config.seed, seq);
         let workload = Arc::clone(&workloads[picked_idx].workload);
         let workload_name = names[picked_idx].clone();
-        let est_bytes = workload.estimated_request_bytes();
+        let est_bytes = workload.max_request_bytes().unwrap_or(0);
 
         let reserved_ok = {
             let mut b = budget.lock().expect("byte budget mutex poisoned");

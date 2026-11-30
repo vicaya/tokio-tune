@@ -93,6 +93,10 @@ struct Cli {
     #[arg(long)]
     max_bytes: Option<String>,
 
+    /// Enforced per-request maximum response body bytes (e.g. `64KiB`).
+    #[arg(long)]
+    max_response_bytes: Option<String>,
+
     /// PEM CA certificate path for QUIC TLS verification.
     #[arg(long)]
     ca_cert: Option<PathBuf>,
@@ -175,6 +179,18 @@ where
         None => None,
     };
 
+    let max_response_bytes = match cli.max_response_bytes {
+        Some(ref raw) => {
+            let bs: ByteSize = raw
+                .parse()
+                .map_err(|e| format!("invalid --max-response-bytes `{raw}`: {e}"))?;
+            let n = usize::try_from(bs.as_bytes())
+                .map_err(|_| format!("--max-response-bytes `{raw}` exceeds platform usize"))?;
+            Some(n)
+        }
+        None => None,
+    };
+
     let profile = match cli.profile {
         Some(ref path) => Some(
             Profile::from_file(path)
@@ -209,6 +225,7 @@ where
                 .map_err(|e| format!("failed to read --ca-cert `{}`: {e}", ca_path.display()))?;
             let mut qcfg = QuinnDriverConfig::new(addr, cli.server_name, ca_pem);
             qcfg.payload = payload;
+            qcfg.max_response_bytes = max_response_bytes;
             qcfg.connections = cli.connections;
             qcfg.streams_per_conn = cli.streams_per_conn;
             qcfg.seed = cli.seed;
@@ -227,6 +244,7 @@ where
         CliDriver::Grpc => {
             let mut gcfg = GrpcDriverConfig::new(cli.target, cli.method);
             gcfg.payload = payload;
+            gcfg.max_response_bytes = max_response_bytes;
             gcfg.connections = cli.connections;
             gcfg.seed = cli.seed;
             if let Some(p) = profile {
@@ -246,6 +264,7 @@ where
             };
             hcfg.path_template = cli.path;
             hcfg.payload = payload;
+            hcfg.max_response_bytes = max_response_bytes;
             hcfg.connections = cli.connections;
             hcfg.seed = cli.seed;
             if let Some(p) = profile {

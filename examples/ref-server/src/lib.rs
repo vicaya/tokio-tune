@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
@@ -24,7 +25,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_tune::Profile;
 use tokio_tune_hyper::{TcpAcceptor, http1_server_from_resolved};
 use tokio_tune_probe::{Probe, ProbeServer, SocketKind};
@@ -388,17 +389,26 @@ impl RefServerHandle {
             let ep = ep.clone();
             let mut rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
+                let mut conn_tasks = JoinSet::new();
                 loop {
+                    while conn_tasks.try_join_next().is_some() {}
                     tokio::select! {
-                        _ = rx.changed() => break,
+                        biased;
+                        _ = wait_shutdown(&mut rx) => break,
                         incoming = ep.accept() => {
                             let Some(incoming) = incoming else {
                                 break;
                             };
-                            tokio::spawn(handle_quic_connection(incoming));
+                            conn_tasks.spawn(handle_quic_connection(incoming));
                         }
                     }
                 }
+                let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                    while conn_tasks.join_next().await.is_some() {}
+                })
+                .await;
+                conn_tasks.abort_all();
+                while conn_tasks.join_next().await.is_some() {}
             }));
         }
 
@@ -411,32 +421,56 @@ impl RefServerHandle {
                     .add_service(RefEchoService);
                 let _ = router
                     .serve_with_incoming_shutdown(grpc_incoming, async move {
-                        let _ = rx.changed().await;
+                        wait_shutdown(&mut rx).await;
                     })
                     .await;
             }));
         }
 
-        // Spawn Hyper HTTP/1.1 accept loop.
+        // Spawn Hyper HTTP/1.1 accept loop with tracked connection shutdown.
         {
             let mut rx = shutdown_rx.clone();
             let http1_builder = Arc::new(http1_builder);
             tasks.push(tokio::spawn(async move {
+                let mut conn_tasks = JoinSet::new();
                 loop {
+                    while conn_tasks.try_join_next().is_some() {}
                     tokio::select! {
-                        _ = rx.changed() => break,
+                        biased;
+                        _ = wait_shutdown(&mut rx) => break,
                         accepted = http_acceptor.accept() => {
                             let Ok((stream, _peer)) = accepted else {
                                 continue;
                             };
                             let builder = Arc::clone(&http1_builder);
-                            tokio::spawn(async move {
+                            let mut conn_rx = rx.clone();
+                            conn_tasks.spawn(async move {
                                 let io = TokioIo::new(stream);
-                                let _ = builder.serve_connection(io, service_fn(handle_http1)).await;
+                                let mut conn = std::pin::pin!(
+                                    builder.serve_connection(io, service_fn(handle_http1))
+                                );
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_shutdown(&mut conn_rx) => {
+                                        conn.as_mut().graceful_shutdown();
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(500),
+                                            conn,
+                                        )
+                                        .await;
+                                    }
+                                    _ = &mut conn => {}
+                                }
                             });
                         }
                     }
                 }
+                let _ = tokio::time::timeout(Duration::from_millis(750), async {
+                    while conn_tasks.join_next().await.is_some() {}
+                })
+                .await;
+                conn_tasks.abort_all();
+                while conn_tasks.join_next().await.is_some() {}
             }));
         }
 
@@ -506,6 +540,10 @@ impl RefServerHandle {
             let _ = handle.await;
         }
     }
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
 }
 
 async fn handle_quic_connection(incoming: quinn::Incoming) {

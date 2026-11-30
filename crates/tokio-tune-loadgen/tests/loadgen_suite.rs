@@ -32,8 +32,8 @@ impl Workload for MockWorkload {
         &self.name
     }
 
-    fn estimated_request_bytes(&self) -> u64 {
-        self.est_bytes
+    fn max_request_bytes(&self) -> Option<u64> {
+        Some(self.est_bytes)
     }
 
     fn execute(&self, _seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
@@ -65,8 +65,8 @@ impl Workload for StallingWorkload {
         "stalling"
     }
 
-    fn estimated_request_bytes(&self) -> u64 {
-        128
+    fn max_request_bytes(&self) -> Option<u64> {
+        Some(128)
     }
 
     fn execute(&self, _seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
@@ -1071,10 +1071,12 @@ async fn http1_long_path_byte_reservation_bounds_actual_transfer() {
     cfg.connections = 1;
     let driver = Arc::new(Http1Driver::connect(cfg).await.expect("connect http1"));
 
-    let est = driver.estimated_request_bytes();
+    let est = driver
+        .max_request_bytes()
+        .expect("Http1Driver declares enforced max_request_bytes");
     assert!(
         est > 3072,
-        "estimated_request_bytes ({est}) must include 2 KiB path + Host + 1 KiB response"
+        "max_request_bytes ({est}) must include 2 KiB path + Host + 1 KiB response"
     );
 
     // Cap of 2048 bytes MUST NOT admit a request whose transfer exceeds 2048 bytes!
@@ -1272,4 +1274,129 @@ async fn ref_server_honors_quinn_endpoint_sharding_and_rejects_conflicts() {
         driver.close().await;
         server.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ref_server_shutdown_terminates_established_http1_keepalive_connections() {
+    let server = RefServerHandle::start(RefServerConfig::ephemeral_loopback())
+        .await
+        .expect("start ref-server");
+    let http_addr = server.ready_info().http_addr;
+
+    let mut cfg = Http1DriverConfig::new(http_addr);
+    cfg.connections = 1;
+    let driver = Http1Driver::connect(cfg).await.expect("connect keep-alive");
+
+    // 1. Established keep-alive connection serves requests cleanly while running.
+    let before = driver.execute(1).await;
+    assert!(
+        before.ok,
+        "expected request before shutdown to succeed: {before:?}"
+    );
+
+    // 2. Shut down server while the keep-alive client remains connected.
+    server.shutdown().await;
+
+    // 3. Subsequent requests on the established connection MUST fail (server is gone).
+    let after = driver.execute(2).await;
+    assert!(
+        !after.ok,
+        "established keep-alive connection must not serve requests after shutdown: {after:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enforced_max_response_bytes_and_unbounded_workload_rejection_in_capped_mode() {
+    // 1. Custom Workload returning `max_request_bytes() -> None` works in uncapped mode,
+    //    but MUST be explicitly rejected when `max_bytes` is set.
+    struct UnboundedWorkload;
+    impl Workload for UnboundedWorkload {
+        fn name(&self) -> &str {
+            "unbounded"
+        }
+        fn execute(&self, _seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
+            Box::pin(async { RequestOutcome::ok(32, 32) })
+        }
+    }
+
+    let uncapped_cfg = LoadConfig::new(50.0, Duration::from_millis(60));
+    let uncapped_rep = run_load(
+        uncapped_cfg,
+        vec![WeightedWorkload::new(1.0, Arc::new(UnboundedWorkload))],
+    )
+    .await
+    .expect("uncapped run accepts unbounded workload");
+    assert!(uncapped_rep.aggregate.ok > 0);
+
+    let mut capped_cfg = LoadConfig::new(50.0, Duration::from_millis(60));
+    capped_cfg.max_bytes = Some(4096);
+    let capped_err = run_load(
+        capped_cfg,
+        vec![WeightedWorkload::new(1.0, Arc::new(UnboundedWorkload))],
+    )
+    .await;
+    assert!(
+        matches!(capped_err, Err(Error::InvalidConfig { ref field, .. }) if field == "max_bytes"),
+        "capped mode must reject workload with unknown max_request_bytes: {capped_err:?}"
+    );
+
+    // 2. Built-in drivers enforce `max_response_bytes` at runtime so an oversized server
+    //    response cannot exceed the pre-dispatch `--max-bytes` reservation.
+    let server = RefServerHandle::start(RefServerConfig::ephemeral_loopback())
+        .await
+        .expect("start ref-server");
+    let ready = server.ready_info().clone();
+
+    // 2a. Http1Driver: server returns 64 KiB, driver enforces max_response_bytes = 1 KiB.
+    let mut h_cfg = Http1DriverConfig::new(ready.http_addr);
+    h_cfg.path_template = "/items/doc?bytes=65536".to_owned();
+    h_cfg.max_response_bytes = Some(1024);
+    h_cfg.connections = 1;
+    let h_driver = Arc::new(Http1Driver::connect(h_cfg).await.expect("connect http1"));
+    let h_bound = h_driver.max_request_bytes().unwrap();
+    let h_out = h_driver.execute(1).await;
+    assert!(
+        !h_out.ok,
+        "Http1Driver must abort 64 KiB response exceeding max_response_bytes=1024: {h_out:?}"
+    );
+    assert!(
+        h_out.bytes_tx + h_out.bytes_rx <= h_bound,
+        "aborted HTTP bytes ({} + {}) must not exceed reserved bound ({h_bound})",
+        h_out.bytes_tx,
+        h_out.bytes_rx
+    );
+
+    // 2b. GrpcDriver: ref-server echoes 512B payload, driver enforces max_response_bytes = 128B.
+    let mut g_cfg = GrpcDriverConfig::new(format!("http://{}", ready.grpc_addr), "api.V1/Get");
+    g_cfg.payload = PayloadRange::fixed(512);
+    g_cfg.max_response_bytes = Some(128);
+    g_cfg.connections = 1;
+    let g_driver = GrpcDriver::connect(g_cfg).await.expect("connect grpc");
+    let g_bound = g_driver.max_request_bytes().unwrap();
+    let g_out = g_driver.execute(1).await;
+    assert!(
+        !g_out.ok,
+        "GrpcDriver must abort 512B response exceeding max_response_bytes=128: {g_out:?}"
+    );
+    assert!(g_out.bytes_tx + g_out.bytes_rx <= g_bound);
+
+    // 2c. QuinnDriver: ref-server echoes 512B payload, driver enforces max_response_bytes = 128B
+    //     and stops stream immediately upon reading the 4-byte length header!
+    let mut q_cfg =
+        QuinnDriverConfig::new(ready.quic_addr, "localhost", server.ca_cert_pem().to_vec());
+    q_cfg.payload = PayloadRange::fixed(512);
+    q_cfg.max_response_bytes = Some(128);
+    q_cfg.connections = 1;
+    let q_driver = QuinnDriver::connect(q_cfg).await.expect("connect quinn");
+    let q_bound = q_driver.max_request_bytes().unwrap();
+    let q_out = q_driver.execute(1).await;
+    assert!(
+        !q_out.ok,
+        "QuinnDriver must abort 512B response exceeding max_response_bytes=128: {q_out:?}"
+    );
+    assert_eq!(q_out.bytes_rx, 4, "must stop reading after 4-byte header");
+    assert!(q_out.bytes_tx + q_out.bytes_rx <= q_bound);
+
+    q_driver.close().await;
+    server.shutdown().await;
 }
