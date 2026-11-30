@@ -16,6 +16,33 @@ use crate::drivers::MAX_FRAME_PAYLOAD;
 use crate::payload::PayloadRange;
 use crate::scheduler::{RequestOutcome, Workload};
 
+/// Default enforced RFC 9113 `SETTINGS_MAX_HEADER_LIST_SIZE` upper bound (8 KiB)
+/// applied per HTTP/2 header block (initial response headers and trailing metadata).
+pub const DEFAULT_MAX_GRPC_HEADER_LIST_BYTES: u32 = 8192;
+
+/// Minimum allowed `max_response_header_bytes` for gRPC HTTP/2 responses (1 KiB).
+const MIN_GRPC_HEADER_LIST_BYTES: u32 = 1024;
+
+/// `h2` hard-abort (`GOAWAY`) abuse multiplier over `SETTINGS_MAX_HEADER_LIST_SIZE`
+/// (`h2::frame::headers::MAX_HEADER_LIST_ABUSE_MULTIPLIER = 4`).
+///
+/// `h2` rejects initial response headers immediately above `1x` and aborts
+/// the connection with `GOAWAY` above `4x` (including oversized trailing
+/// headers, which `h2` 0.4 silently truncates between `1x` and `4x`).
+const H2_HEADER_LIST_ABUSE_MULTIPLIER: u64 = 4;
+
+/// RFC 9113 `SETTINGS_MAX_HEADER_LIST_SIZE` size of a `:status: XXX` pseudo-header
+/// (`":status".len() + 3 + 32 = 42` octets).
+const HTTP2_STATUS_PSEUDO_HEADER_BYTES: u64 = 42;
+
+/// Compute the RFC 9113 uncompressed header-list size (`sum(name + value + 32)`).
+fn header_list_bytes(headers: &http::HeaderMap) -> u64 {
+    headers
+        .iter()
+        .map(|(k, v)| (k.as_str().len() + v.as_bytes().len() + 32) as u64)
+        .sum()
+}
+
 /// Configuration for [`GrpcDriver`].
 #[derive(Debug, Clone)]
 pub struct GrpcDriverConfig {
@@ -35,6 +62,16 @@ pub struct GrpcDriverConfig {
     /// strictly bound reported application transfer (excluding lower-layer
     /// HTTP/2/TCP/IP framing and retransmissions).
     pub max_response_bytes: Option<usize>,
+    /// Explicit enforced RFC 9113 `SETTINGS_MAX_HEADER_LIST_SIZE` upper bound
+    /// (in bytes) per HTTP/2 header block (initial response metadata and trailing
+    /// metadata independently), configured via Tonic's
+    /// `Endpoint::http2_max_header_list_size` (validated in `1024..=MAX_FRAME_PAYLOAD`).
+    ///
+    /// Defaults to [`DEFAULT_MAX_GRPC_HEADER_LIST_BYTES`] (8 KiB). Both header
+    /// blocks are reserved up to `h2`'s `4x` hard-abort (`GOAWAY`) ceiling in
+    /// `max_request_bytes()`, and observed initial + trailing metadata is
+    /// charged to `rx_bytes`.
+    pub max_response_header_bytes: Option<u32>,
     /// Number of independent HTTP/2 channels in the client pool.
     pub connections: usize,
     /// Deterministic payload PRNG seed.
@@ -54,6 +91,7 @@ impl GrpcDriverConfig {
             method: method.into(),
             payload: PayloadRange::new(256, 4096).expect("valid default range"),
             max_response_bytes: None,
+            max_response_header_bytes: None,
             connections: 4,
             seed: 0x4752_5043_5F55_4E41,
             profile: None,
@@ -66,8 +104,10 @@ impl GrpcDriverConfig {
 pub struct GrpcDriver {
     name: String,
     method_uri: Uri,
+    req_header_bytes: u64,
     payload: PayloadRange,
     max_response_bytes: usize,
+    max_response_header_bytes: u32,
     seed: u64,
     channels: Vec<Channel>,
 }
@@ -106,6 +146,20 @@ impl GrpcDriver {
             Some(limit) => limit,
             None => config.payload.max_bytes,
         };
+        let max_response_header_bytes = match config.max_response_header_bytes {
+            Some(limit)
+                if limit < MIN_GRPC_HEADER_LIST_BYTES || (limit as usize) > MAX_FRAME_PAYLOAD =>
+            {
+                return Err(Error::InvalidConfig {
+                    field: "grpc.max_response_header_bytes".to_owned(),
+                    reason: format!(
+                        "max_response_header_bytes {limit} must be in {MIN_GRPC_HEADER_LIST_BYTES}..={MAX_FRAME_PAYLOAD}"
+                    ),
+                });
+            }
+            Some(limit) => limit,
+            None => DEFAULT_MAX_GRPC_HEADER_LIST_BYTES,
+        };
 
         let normalized_method = normalize_grpc_method(&config.method)?;
         let method_uri: Uri = normalized_method
@@ -119,10 +173,11 @@ impl GrpcDriver {
             driver: "grpc",
             reason: format!("invalid target URI `{}`: {e}", config.target_uri),
         })?;
-        match parsed_uri.scheme_str() {
-            Some(scheme)
-                if scheme.eq_ignore_ascii_case("http") && parsed_uri.authority().is_some() => {}
-            Some(scheme) => {
+        let authority_len = match (parsed_uri.scheme_str(), parsed_uri.authority()) {
+            (Some(scheme), Some(authority)) if scheme.eq_ignore_ascii_case("http") => {
+                authority.as_str().len()
+            }
+            (Some(scheme), _) => {
                 return Err(Error::InvalidConfig {
                     field: "grpc.target_uri".to_owned(),
                     reason: format!(
@@ -131,7 +186,7 @@ impl GrpcDriver {
                     ),
                 });
             }
-            None => {
+            (None, _) => {
                 return Err(Error::InvalidConfig {
                     field: "grpc.target_uri".to_owned(),
                     reason: format!(
@@ -140,7 +195,14 @@ impl GrpcDriver {
                     ),
                 });
             }
-        }
+        };
+
+        // RFC 9113 header-list size for outgoing unary gRPC request headers:
+        // `:method: POST` (43), `:scheme: http` (43), `:authority: <auth>` (42 + auth),
+        // `:path: <path>` (37 + path), `content-type: application/grpc` (60), `te: trailers` (42).
+        let req_header_bytes = 267u64
+            .saturating_add(authority_len as u64)
+            .saturating_add(method_uri.path().len() as u64);
 
         let base_ep = if let Some((ref profile, ref section)) = config.profile {
             let resolved = profile.resolve_for_current_host()?;
@@ -157,7 +219,8 @@ impl GrpcDriver {
                     reason: format!("invalid target URI `{}`: {e}", config.target_uri),
                 })?
                 .tcp_nodelay(true)
-        };
+        }
+        .http2_max_header_list_size(max_response_header_bytes);
 
         let mut channels = Vec::with_capacity(config.connections);
         for _ in 0..config.connections {
@@ -171,11 +234,17 @@ impl GrpcDriver {
         Ok(Self {
             name: config.name,
             method_uri,
+            req_header_bytes,
             payload: config.payload,
             max_response_bytes,
+            max_response_header_bytes,
             seed: config.seed,
             channels,
         })
+    }
+
+    fn max_header_block_abuse_bytes(&self) -> u64 {
+        u64::from(self.max_response_header_bytes).saturating_mul(H2_HEADER_LIST_ABUSE_MULTIPLIER)
     }
 }
 
@@ -185,11 +254,18 @@ impl Workload for GrpcDriver {
     }
 
     fn max_request_bytes(&self) -> Option<u64> {
-        let tx_max = 5u64
-            .saturating_add(self.payload.max_bytes as u64)
-            .saturating_add(self.method_uri.path().len() as u64);
-        let rx_max = 5u64.saturating_add(self.max_response_bytes as u64);
-        Some(tx_max.saturating_add(rx_max).saturating_add(256))
+        let tx_max = self
+            .req_header_bytes
+            .saturating_add(5)
+            .saturating_add(self.payload.max_bytes as u64);
+        // `Endpoint::http2_max_header_list_size` configures RFC 9113
+        // `SETTINGS_MAX_HEADER_LIST_SIZE`, and `h2` hard-aborts (`GOAWAY`) any
+        // initial or trailing header block exceeding `4x` that ceiling.
+        let rx_meta_max = self.max_header_block_abuse_bytes().saturating_mul(2);
+        let rx_max = rx_meta_max
+            .saturating_add(5)
+            .saturating_add(self.max_response_bytes as u64);
+        Some(tx_max.saturating_add(rx_max))
     }
 
     fn execute(&self, seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
@@ -206,7 +282,9 @@ impl Workload for GrpcDriver {
             framed.put_u32(msg_len);
             framed.put_slice(&payload);
             let framed_bytes = framed.freeze();
-            let tx_bytes = framed_bytes.len() as u64;
+            let tx_bytes = self
+                .req_header_bytes
+                .saturating_add(framed_bytes.len() as u64);
 
             let req = match Request::builder()
                 .method(Method::POST)
@@ -228,11 +306,19 @@ impl Workload for GrpcDriver {
             let resp = match channel.call(req).await {
                 Ok(r) => r,
                 Err(e) => {
-                    return RequestOutcome::err(tx_bytes, 0, format!("gRPC call failed: {e}"));
+                    // Conservatively charge up to `h2`'s `4x` hard-abort ceiling because
+                    // `h2` may abort after decoding an oversized initial HEADERS block.
+                    return RequestOutcome::err(
+                        tx_bytes,
+                        self.max_header_block_abuse_bytes(),
+                        format!("gRPC call failed: {e}"),
+                    );
                 }
             };
 
             let http_status = resp.status();
+            let init_header_bytes =
+                HTTP2_STATUS_PSEUDO_HEADER_BYTES.saturating_add(header_list_bytes(resp.headers()));
             let header_grpc_status = resp
                 .headers()
                 .get("grpc-status")
@@ -246,16 +332,22 @@ impl Workload for GrpcDriver {
             {
                 Ok(c) => c,
                 Err(e) => {
+                    // Conservatively charge observed initial headers + worst-case
+                    // `4x` trailing header block + body cap, covering both oversized
+                    // DATA payloads and oversized trailing HEADERS rejected by `h2`.
                     return RequestOutcome::err(
                         tx_bytes,
-                        max_resp_frame as u64,
+                        init_header_bytes
+                            .saturating_add(self.max_header_block_abuse_bytes())
+                            .saturating_add(max_resp_frame as u64),
                         format!(
-                            "gRPC response exceeded max_response_bytes ({}) or read failed: {e}",
+                            "gRPC response exceeded max_response_bytes ({}) or header/read failed: {e}",
                             self.max_response_bytes
                         ),
                     );
                 }
             };
+            let trailer_bytes = collected.trailers().map_or(0, header_list_bytes);
             let trailer_grpc_status = collected
                 .trailers()
                 .and_then(|t| t.get("grpc-status"))
@@ -263,7 +355,9 @@ impl Workload for GrpcDriver {
                 .map(str::to_owned);
 
             let body = collected.to_bytes();
-            let rx_bytes = body.len() as u64;
+            let rx_bytes = init_header_bytes
+                .saturating_add(trailer_bytes)
+                .saturating_add(body.len() as u64);
 
             if http_status != StatusCode::OK {
                 return RequestOutcome::err(

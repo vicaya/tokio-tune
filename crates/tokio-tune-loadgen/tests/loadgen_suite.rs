@@ -1579,3 +1579,140 @@ async fn quinn_partial_write_charges_transmitted_bytes_and_http_204_counts_heade
     srv_ep.close(0u32.into(), b"done");
     let _ = q_srv.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_metadata_bound_and_accounting_enforced() {
+    use http_body_util::BodyExt;
+
+    async fn spawn_grpc_meta_server(
+        init_meta_len: usize,
+        trailer_meta_len: usize,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let io = hyper_util::rt::TokioIo::new(stream);
+                let svc = hyper::service::service_fn(
+                    move |_req: http::Request<hyper::body::Incoming>| async move {
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        if trailer_meta_len > 0 {
+                            trailers.insert(
+                                "x-trail-meta",
+                                http::HeaderValue::from_str(&"t".repeat(trailer_meta_len)).unwrap(),
+                            );
+                        }
+                        let body =
+                            http_body_util::Full::new(bytes::Bytes::from_static(&[0, 0, 0, 0, 0]))
+                                .map_err(|never| -> std::io::Error { match never {} })
+                                .with_trailers(std::future::ready(Some(Ok(trailers))));
+                        let mut resp = http::Response::new(body);
+                        resp.headers_mut().insert(
+                            http::header::CONTENT_TYPE,
+                            http::HeaderValue::from_static("application/grpc"),
+                        );
+                        if init_meta_len > 0 {
+                            resp.headers_mut().insert(
+                                "x-init-meta",
+                                http::HeaderValue::from_str(&"m".repeat(init_meta_len)).unwrap(),
+                            );
+                        }
+                        Ok::<_, std::convert::Infallible>(resp)
+                    },
+                );
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+            }
+        });
+        (addr, handle)
+    }
+
+    // 1. 2 KiB initial metadata + 2 KiB trailing metadata within 8 KiB per-block
+    //    default limit MUST succeed, account for both blocks in `rx_bytes`, and
+    //    stay within an exact single-request `max_bytes = Some(g_bound)` cap.
+    let (ok_addr, ok_srv) = spawn_grpc_meta_server(2048, 2048).await;
+    let mut g_cfg = GrpcDriverConfig::new(format!("http://{ok_addr}"), "api.V1/Get");
+    g_cfg.payload = PayloadRange::fixed(16);
+    g_cfg.connections = 1;
+    let g_driver = Arc::new(GrpcDriver::connect(g_cfg).await.expect("connect ok grpc"));
+    let g_bound = g_driver.max_request_bytes().unwrap();
+    let mut cfg_exact = LoadConfig::new(20.0, Duration::from_millis(120));
+    cfg_exact.max_bytes = Some(g_bound);
+    let rep = run_load(cfg_exact, vec![WeightedWorkload::new(1.0, g_driver)])
+        .await
+        .expect("run exact-cap grpc");
+    assert_eq!(
+        rep.aggregate.ok, 1,
+        "expected 1 ok gRPC call: {:?}",
+        rep.aggregate
+    );
+    assert!(
+        rep.total_bytes_rx >= 4096 + 5,
+        "gRPC rx_bytes must include both 2 KiB initial and 2 KiB trailing metadata, got {}",
+        rep.total_bytes_rx
+    );
+    assert!(
+        rep.total_bytes_tx + rep.total_bytes_rx <= g_bound,
+        "reported bytes ({} + {}) must not exceed reserved bound ({g_bound})",
+        rep.total_bytes_tx,
+        rep.total_bytes_rx
+    );
+    ok_srv.abort();
+
+    // 2. 16 KiB initial metadata exceeding default 8 KiB SETTINGS_MAX_HEADER_LIST_SIZE
+    //    MUST be rejected by HTTP/2, charge conservatively, and stay <= bound.
+    let (big_init_addr, big_init_srv) = spawn_grpc_meta_server(16 * 1024, 0).await;
+    let mut init_cfg = GrpcDriverConfig::new(format!("http://{big_init_addr}"), "api.V1/Get");
+    init_cfg.payload = PayloadRange::fixed(16);
+    init_cfg.connections = 1;
+    let init_driver = GrpcDriver::connect(init_cfg)
+        .await
+        .expect("connect big-init grpc");
+    let init_bound = init_driver.max_request_bytes().unwrap();
+    let init_out = init_driver.execute(1).await;
+    assert!(
+        !init_out.ok,
+        "16 KiB initial metadata must be rejected by default 8 KiB header list limit: {init_out:?}"
+    );
+    assert!(
+        init_out.bytes_rx >= u64::from(tokio_tune_loadgen::DEFAULT_MAX_GRPC_HEADER_LIST_BYTES),
+        "rejected oversized initial metadata must charge conservatively, got {}",
+        init_out.bytes_rx
+    );
+    assert!(init_out.bytes_tx + init_out.bytes_rx <= init_bound);
+    big_init_srv.abort();
+
+    // 3. 40 KiB trailing metadata exceeding `h2`'s 4x (`32 KiB`) hard-abort
+    //    `GOAWAY` ceiling MUST fail (`!out.ok`), charge conservatively, and stay <= bound.
+    let (big_trail_addr, big_trail_srv) = spawn_grpc_meta_server(0, 40 * 1024).await;
+    let mut trail_cfg = GrpcDriverConfig::new(format!("http://{big_trail_addr}"), "api.V1/Get");
+    trail_cfg.payload = PayloadRange::fixed(16);
+    trail_cfg.connections = 1;
+    let trail_driver = GrpcDriver::connect(trail_cfg)
+        .await
+        .expect("connect big-trail grpc");
+    let trail_bound = trail_driver.max_request_bytes().unwrap();
+    let trail_out = trail_driver.execute(1).await;
+    assert!(
+        !trail_out.ok,
+        "40 KiB trailing metadata must be rejected by h2 4x header-list GOAWAY ceiling: {trail_out:?}"
+    );
+    assert!(
+        trail_out.bytes_rx >= u64::from(tokio_tune_loadgen::DEFAULT_MAX_GRPC_HEADER_LIST_BYTES) * 4,
+        "rejected oversized trailing metadata must charge conservatively up to 4x ceiling, got {}",
+        trail_out.bytes_rx
+    );
+    assert!(trail_out.bytes_tx + trail_out.bytes_rx <= trail_bound);
+    big_trail_srv.abort();
+
+    // 4. Reject invalid `max_response_header_bytes` below 1 KiB minimum.
+    let mut bad_cfg = GrpcDriverConfig::new(format!("http://{ok_addr}"), "api.V1/Get");
+    bad_cfg.max_response_header_bytes = Some(512);
+    assert!(matches!(
+        GrpcDriver::connect(bad_cfg).await,
+        Err(Error::InvalidConfig { ref field, .. }) if field == "grpc.max_response_header_bytes"
+    ));
+}

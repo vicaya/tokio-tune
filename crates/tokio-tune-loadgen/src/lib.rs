@@ -32,8 +32,9 @@ pub mod payload;
 pub mod scheduler;
 
 pub use drivers::{
-    DEFAULT_MAX_RESPONSE_HEADER_BYTES, GrpcDriver, GrpcDriverConfig, Http1Driver,
-    Http1DriverConfig, HttpMethod, QuinnDriver, QuinnDriverConfig, REF_QUIC_ALPN,
+    DEFAULT_MAX_GRPC_HEADER_LIST_BYTES, DEFAULT_MAX_RESPONSE_HEADER_BYTES, GrpcDriver,
+    GrpcDriverConfig, Http1Driver, Http1DriverConfig, HttpMethod, QuinnDriver, QuinnDriverConfig,
+    REF_QUIC_ALPN,
 };
 pub use external::{
     ExternalCommand, ExternalRunSpec, ExternalSummary, ExternalTool, build_command, parse_ghz_json,
