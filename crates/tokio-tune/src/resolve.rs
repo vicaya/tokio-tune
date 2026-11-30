@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use regex::RegexBuilder;
 use semver::VersionReq;
+use serde::Serialize;
 
 use crate::{
     AckFrequencyConfig, AckFrequencySetting, AutoOr, Bounds, ByteExpr, ByteSize, CongestionControl,
@@ -78,7 +79,7 @@ impl HostMatch {
 }
 
 /// Records a `[[<section>.when]]` rule that matched the target host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MatchedRule {
     /// Zero-based index into the section's `when` array.
     pub index: usize,
@@ -88,7 +89,7 @@ pub struct MatchedRule {
 
 /// An evaluated profile expression with its source expression text preserved
 /// for `explain()` provenance.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedExpr {
     /// Original expression string (e.g. `"cgroup"`, `"bdp * 2"`).
     pub expr: String,
@@ -97,7 +98,7 @@ pub struct ResolvedExpr {
 }
 
 /// Resolved Tokio runtime settings for one `[runtime.<name>]` section.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedRuntime {
     /// Effective scheduler flavor (defaults to [`RuntimeFlavor::MultiThread`]).
     pub flavor: RuntimeFlavor,
@@ -118,7 +119,7 @@ pub struct ResolvedRuntime {
 }
 
 /// Resolved socket settings for one `[socket.<name>]` section.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedSocket {
     /// Evaluated `SO_RCVBUF` size, if configured.
     pub recv_buffer: Option<ResolvedExpr>,
@@ -133,7 +134,7 @@ pub struct ResolvedSocket {
 }
 
 /// Resolved Quinn QUIC settings for one `[quinn.<name>]` section.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedQuinn {
     /// Referenced `[socket.<name>]` section name, if configured.
     pub socket: Option<String>,
@@ -166,7 +167,7 @@ pub struct ResolvedQuinn {
 }
 
 /// Resolved HTTP/2 / gRPC settings for one `[h2.<name>]` section.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedH2 {
     /// `TCP_NODELAY` toggle, if configured.
     pub tcp_nodelay: Option<bool>,
@@ -187,7 +188,7 @@ pub struct ResolvedH2 {
 }
 
 /// Resolved HTTP/1 settings for one `[http1.<name>]` section.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedHttp1 {
     /// `TCP_NODELAY` toggle, if configured.
     pub tcp_nodelay: Option<bool>,
@@ -200,7 +201,7 @@ pub struct ResolvedHttp1 {
 /// A [`Profile`] fully resolved for a specific [`HostFingerprint`], with all
 /// matching `[[...when]]` overrides merged in declaration order and all
 /// expressions evaluated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedProfile {
     /// Target host fingerprint used for matching and expression evaluation.
     pub host: HostFingerprint,

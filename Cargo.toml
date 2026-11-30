@@ -11,10 +11,13 @@ rust-version = "1.100.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
 
 [workspace.dependencies]
 regex = "1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"] }
 toml = "1"

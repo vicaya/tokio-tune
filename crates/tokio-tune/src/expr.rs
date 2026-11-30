@@ -69,7 +69,7 @@ impl Bounds {
 }
 
 /// Result of evaluating an expression with bounds applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EvaluatedValue {
     /// Value produced by the expression prior to clamping.
     pub raw: u64,
@@ -80,7 +80,7 @@ pub struct EvaluatedValue {
 }
 
 /// Host and network variables available during expression evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EvalContext {
     /// Available logical CPUs (respecting affinity and cgroup quotas).
     pub cgroup: usize,
