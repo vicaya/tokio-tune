@@ -407,6 +407,8 @@ permissions: { contents: write, pull-requests: write }
 
 jobs:
   build:
+    # Ephemeral GitHub-hosted runners only; never add self-hosted labels to a
+    # pull_request-triggered workflow (§9.5).
     strategy: { matrix: { runner: [ubuntu-24.04, ubuntu-24.04-arm] } }
     runs-on: ${{ matrix.runner }}
     steps:
@@ -473,7 +475,7 @@ jobs:
 | Kernel/network knobs, buffer coherence, CC choice, WAN scenarios | ✅ mostly |
 | Micro scheduler knobs (`event_interval`, LIFO, `max_io_events_per_tick`) | 🟡 direction usually holds; magnitude varies |
 | CPU-vendor deltas (Intel vs AMD vs ARM) | 🟡 same micro-arch family only |
-| Topology (`worker_threads`, `endpoints`, separate runtimes) at 2 server cores | ❌ re-confirm on prod-shaped self-hosted or larger runners (same workflow, add a label to `runner`) |
+| Topology (`worker_threads`, `endpoints`, separate runtimes) at 2 server cores | ❌ re-confirm on prod-shaped larger GitHub-hosted runners, or on self-hosted runners in a **separate default-branch-only workflow** (`workflow_dispatch`/`schedule` + protected environment; **never** add self-hosted labels to the `pull_request`-triggered workflow, since fork PRs touching `tuning/**` run `cargo build` / `build.rs` and would gain code execution on a persistent host) |
 
 ### 9.6 Workflow summary (rendered by `cargo tokio-tune summary`)
 
@@ -588,7 +590,7 @@ role_arn       = "arn:aws:iam::123456789012:role/tokio-tune-lightsail"
 budget_usd     = 25            # preflight cap on *estimated* spend for the whole run (summed across
                                # topologies); not a real-time billing cutoff (§10.5, §10.7)
 ttl            = "4h"          # age (by Lightsail's createdAt) at which an orphaned instance becomes
-                               # eligible for janitor cleanup; hourly sweeps add ≥1h + cron delay (§10.5)
+                               # eligible for janitor cleanup; budget ≥1h + cron delay (§10.5)
 max_egress_gb  = 200           # hard traffic cap for the run, split per job by lightsail-plan (§10.5)
 # dedicated_account_id = "123456789012"  # opt-in: enables age-only janitor sweep after STS check (§10.5)
 blueprint      = "ubuntu_24_04"
