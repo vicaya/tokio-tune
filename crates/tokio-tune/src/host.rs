@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::{ByteSize, HostMatch};
+use crate::{ByteSize, Error, HostMatch};
 
 /// Detected (or fixture-constructed) host hardware and OS fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,10 +74,20 @@ impl HostFingerprint {
     #[must_use]
     pub fn detect_from_sysroot(root: &Path, arch: impl Into<String>, affinity_cpus: usize) -> Self {
         let arch = arch.into();
-        let cpuinfo = fs::read_to_string(root.join("proc/cpuinfo")).ok();
-        let parsed_cpu = cpuinfo.as_deref().map(parse_cpuinfo).unwrap_or_default();
+        let cgroup_info = detect_cgroup_cpu_info(root);
+        let eligible_cpus = detect_eligible_cpus(root, cgroup_info.cpuset_cpus.as_ref());
 
-        let l3_cache = read_sysfs_l3_cache(root).or(parsed_cpu.cache_size_fallback);
+        let cpuinfo = fs::read_to_string(root.join("proc/cpuinfo")).ok();
+        let parsed_cpu = cpuinfo
+            .as_deref()
+            .map(|raw| parse_cpuinfo(raw, eligible_cpus.as_ref()))
+            .unwrap_or_default();
+
+        let l3_cache = match read_sysfs_l3_cache(root, eligible_cpus.as_ref()) {
+            SysfsL3Result::Found(sz) => Some(sz),
+            SysfsL3Result::EnumeratedNoL3 => None,
+            SysfsL3Result::Unavailable => parsed_cpu.cache_size_fallback,
+        };
 
         let kernel_release = fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
             .ok()
@@ -89,12 +99,15 @@ impl HostFingerprint {
             .ok()
             .and_then(|s| parse_linux_range_count(&s));
 
-        let cgroup_limit = detect_cgroup_cpu_limit(root);
-        let base_cpus = affinity_cpus.max(1);
-        let cpus = match cgroup_limit {
-            Some(limit) => base_cpus.min(limit).max(1),
-            None => base_cpus,
-        };
+        let mut cpus = affinity_cpus.max(1);
+        if let Some(ref allowed) = eligible_cpus
+            && !allowed.is_empty()
+        {
+            cpus = cpus.min(allowed.len()).max(1);
+        }
+        if let Some(limit) = cgroup_info.cpu_limit {
+            cpus = cpus.min(limit).max(1);
+        }
 
         Self {
             cpu_vendor: parsed_cpu.vendor,
@@ -137,21 +150,91 @@ impl HostFingerprint {
     /// Build a full-class [`HostMatch`] pinning `{cpu_vendor, cpu_model, arch, cpus}`
     /// (with `cpu_model` escaped as an anchored exact-match regex) for emitting
     /// confirmed per-class `[[...when]]` rules (`docs/design.md` §4.1, §9.2).
-    #[must_use]
-    pub fn to_exact_match(&self) -> HostMatch {
-        HostMatch {
-            cpu_vendor: self.cpu_vendor.clone(),
-            cpu_model: self
-                .cpu_model
-                .as_deref()
-                .map(|m| format!("^{}$", regex::escape(m))),
-            arch: Some(self.arch.clone()),
+    ///
+    /// Returns [`Error::Validation`] if any full-class identity field
+    /// (`cpu_vendor`, `cpu_model`, `arch`, or `cpus >= 1`) is missing/empty, so
+    /// an incomplete fingerprint can never silently widen a `when` rule via
+    /// wildcard `None` fields.
+    pub fn to_exact_match(&self) -> Result<HostMatch, Error> {
+        let vendor = self
+            .cpu_vendor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Validation {
+                field: "host.cpu_vendor".to_owned(),
+                reason: "cannot build exact host class match without cpu_vendor".to_owned(),
+            })?;
+        let model = self
+            .cpu_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Validation {
+                field: "host.cpu_model".to_owned(),
+                reason: "cannot build exact host class match without cpu_model".to_owned(),
+            })?;
+        let arch = self.arch.trim();
+        if arch.is_empty() {
+            return Err(Error::Validation {
+                field: "host.arch".to_owned(),
+                reason: "cannot build exact host class match without arch".to_owned(),
+            });
+        }
+        if self.cpus == 0 {
+            return Err(Error::Validation {
+                field: "host.cpus".to_owned(),
+                reason: "cannot build exact host class match with cpus == 0".to_owned(),
+            });
+        }
+        Ok(HostMatch {
+            cpu_vendor: Some(vendor.to_owned()),
+            cpu_model: Some(format!("^{}$", regex::escape(model))),
+            arch: Some(arch.to_owned()),
             cpus: Some(self.cpus),
             l3_cache: None,
             kernel: None,
             numa_nodes: None,
+        })
+    }
+}
+
+/// Determine the set of logical CPU IDs the process is allowed to run on,
+/// intersecting `/proc/self/status` `Cpus_allowed_list`, cgroup cpusets, and
+/// `/sys/devices/system/cpu/online` when available.
+fn detect_eligible_cpus(
+    root: &Path,
+    cgroup_cpuset: Option<&BTreeSet<u32>>,
+) -> Option<BTreeSet<u32>> {
+    let status_allowed = read_proc_status_allowed_cpus(root);
+    let online_cpus = fs::read_to_string(root.join("sys/devices/system/cpu/online"))
+        .ok()
+        .and_then(|raw| parse_linux_range_set(&raw));
+
+    let mut eligible: Option<BTreeSet<u32>> = None;
+    for source in [status_allowed.as_ref(), cgroup_cpuset, online_cpus.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        eligible = Some(match eligible.take() {
+            Some(existing) => existing.intersection(source).copied().collect(),
+            None => source.clone(),
+        });
+    }
+    eligible
+}
+
+fn read_proc_status_allowed_cpus(root: &Path) -> Option<BTreeSet<u32>> {
+    let status = fs::read_to_string(root.join("proc/self/status")).ok()?;
+    for line in status.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() == "Cpus_allowed_list" {
+            return parse_linux_range_set(val);
         }
     }
+    None
 }
 
 #[derive(Debug, Default)]
@@ -161,14 +244,52 @@ struct CpuInfoParsed {
     cache_size_fallback: Option<ByteSize>,
 }
 
-fn parse_cpuinfo(contents: &str) -> CpuInfoParsed {
-    let mut vendor: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut cache_size: Option<ByteSize> = None;
-    let mut arm_implementer: Option<u64> = None;
-    let mut arm_part: Option<u64> = None;
+#[derive(Debug, Default)]
+struct CpuRecord {
+    processor: Option<u32>,
+    vendor: Option<String>,
+    model: Option<String>,
+    cache_size: Option<ByteSize>,
+    arm_implementer: Option<u64>,
+    arm_part: Option<u64>,
+}
+
+impl CpuRecord {
+    fn is_empty(&self) -> bool {
+        self.processor.is_none()
+            && self.vendor.is_none()
+            && self.model.is_none()
+            && self.cache_size.is_none()
+            && self.arm_implementer.is_none()
+            && self.arm_part.is_none()
+    }
+
+    fn resolved_vendor(&self) -> Option<String> {
+        self.vendor
+            .clone()
+            .or_else(|| self.arm_implementer.map(arm_implementer_name))
+    }
+
+    fn resolved_model(&self) -> Option<String> {
+        self.model.clone().or_else(|| {
+            self.arm_implementer
+                .zip(self.arm_part)
+                .map(|(imp, part)| arm_part_name(imp, part))
+        })
+    }
+}
+
+fn parse_cpuinfo(contents: &str, eligible_cpus: Option<&BTreeSet<u32>>) -> CpuInfoParsed {
+    let mut records: Vec<CpuRecord> = Vec::new();
+    let mut current = CpuRecord::default();
 
     for line in contents.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                records.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
         let Some((raw_key, raw_val)) = line.split_once(':') else {
             continue;
         };
@@ -177,37 +298,60 @@ fn parse_cpuinfo(contents: &str) -> CpuInfoParsed {
         if val.is_empty() {
             continue;
         }
+        if key == "processor" {
+            if !current.is_empty() {
+                records.push(std::mem::take(&mut current));
+            }
+            current.processor = val.parse::<u32>().ok();
+            continue;
+        }
         match key.as_str() {
-            "vendor_id" if vendor.is_none() => vendor = Some(val.to_owned()),
-            "model name" if model.is_none() => model = Some(val.to_owned()),
-            "cache size" if cache_size.is_none() => {
-                cache_size = parse_cpuinfo_cache_size(val);
+            "vendor_id" if current.vendor.is_none() => current.vendor = Some(val.to_owned()),
+            "model name" if current.model.is_none() => current.model = Some(val.to_owned()),
+            "cache size" if current.cache_size.is_none() => {
+                current.cache_size = parse_cpuinfo_cache_size(val);
             }
-            "cpu implementer" if arm_implementer.is_none() => {
-                arm_implementer = parse_hex_u64(val);
+            "cpu implementer" if current.arm_implementer.is_none() => {
+                current.arm_implementer = parse_hex_u64(val);
             }
-            "cpu part" if arm_part.is_none() => {
-                arm_part = parse_hex_u64(val);
+            "cpu part" if current.arm_part.is_none() => {
+                current.arm_part = parse_hex_u64(val);
             }
             _ => {}
         }
     }
-
-    if vendor.is_none()
-        && let Some(imp) = arm_implementer
-    {
-        vendor = Some(arm_implementer_name(imp));
+    if !current.is_empty() {
+        records.push(current);
     }
-    if model.is_none()
-        && let (Some(imp), Some(part)) = (arm_implementer, arm_part)
-    {
-        model = Some(arm_part_name(imp, part));
+
+    let eligible: Vec<&CpuRecord> = match eligible_cpus {
+        Some(allowed) => records
+            .iter()
+            .filter(|rec| rec.processor.is_some_and(|id| allowed.contains(&id)))
+            .collect(),
+        None => records.iter().collect(),
+    };
+
+    if eligible.is_empty() {
+        return CpuInfoParsed::default();
     }
 
     CpuInfoParsed {
-        vendor,
-        model,
-        cache_size_fallback: cache_size,
+        vendor: consensus(eligible.iter().map(|r| r.resolved_vendor())),
+        model: consensus(eligible.iter().map(|r| r.resolved_model())),
+        cache_size_fallback: consensus(eligible.iter().map(|r| r.cache_size)),
+    }
+}
+
+/// Return `Some(v)` iff every eligible record reported `Some(v)` with the exact
+/// same value; returns `None` if any record is missing the field or if eligible
+/// cores disagree (e.g., an unpinned process spanning heterogeneous ARM cores).
+fn consensus<T: Eq>(mut iter: impl Iterator<Item = Option<T>>) -> Option<T> {
+    let first = iter.next()??;
+    if iter.all(|item| item.as_ref() == Some(&first)) {
+        Some(first)
+    } else {
+        None
     }
 }
 
@@ -235,14 +379,20 @@ fn arm_implementer_name(imp: u64) -> String {
 
 fn arm_part_name(imp: u64, part: u64) -> String {
     match (imp, part) {
-        (0x41, 0xd0c) => "Neoverse-N1".to_owned(),
-        (0x41, 0xd40) => "Neoverse-V1".to_owned(),
-        (0x41, 0xd49) => "Neoverse-N2".to_owned(),
-        (0x41, 0xd4f) => "Neoverse-V2".to_owned(),
-        (0x41, 0xd4a) => "Neoverse-E1".to_owned(),
+        (0x41, 0xd03) => "Cortex-A53".to_owned(),
+        (0x41, 0xd05) => "Cortex-A55".to_owned(),
         (0x41, 0xd0b) => "Cortex-A76".to_owned(),
+        (0x41, 0xd0c) => "Neoverse-N1".to_owned(),
         (0x41, 0xd0d) => "Cortex-A77".to_owned(),
+        (0x41, 0xd40) => "Neoverse-V1".to_owned(),
         (0x41, 0xd41) => "Cortex-A78".to_owned(),
+        (0x41, 0xd44) => "Cortex-X1".to_owned(),
+        (0x41, 0xd46) => "Cortex-A510".to_owned(),
+        (0x41, 0xd47) => "Cortex-A710".to_owned(),
+        (0x41, 0xd48) => "Cortex-X2".to_owned(),
+        (0x41, 0xd49) => "Neoverse-N2".to_owned(),
+        (0x41, 0xd4a) => "Neoverse-E1".to_owned(),
+        (0x41, 0xd4f) => "Neoverse-V2".to_owned(),
         (0xc0, 0xac3) => "AmpereOne".to_owned(),
         (0xc0, 0xac4) => "AmpereOne-M".to_owned(),
         _ => format!("part-0x{part:03x}"),
@@ -265,23 +415,43 @@ fn parse_cpuinfo_cache_size(val: &str) -> Option<ByteSize> {
     num.checked_mul(mult).map(ByteSize::from_bytes)
 }
 
-/// Read L3 cache size from `/sys/devices/system/cpu/cpu*/cache/index*`.
-fn read_sysfs_l3_cache(root: &Path) -> Option<ByteSize> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SysfsL3Result {
+    /// Sysfs cache topology was enumerated for eligible CPUs and all agreed on
+    /// this level-3 cache size.
+    Found(ByteSize),
+    /// Sysfs cache topology was enumerated for eligible CPUs, and either no
+    /// level-3 cache exists (only L1/L2) or eligible CPUs disagreed on L3
+    /// presence/size. Do not fall back to `/proc/cpuinfo` `cache size`.
+    EnumeratedNoL3,
+    /// Sysfs cache topology could not be enumerated for the eligible CPUs, so
+    /// falling back to `/proc/cpuinfo` `cache size` is allowed.
+    Unavailable,
+}
+
+/// Read L3 cache size from `/sys/devices/system/cpu/cpu*/cache/index*` across
+/// the eligible CPUs.
+fn read_sysfs_l3_cache(root: &Path, eligible_cpus: Option<&BTreeSet<u32>>) -> SysfsL3Result {
     let cpu_root = root.join("sys/devices/system/cpu");
+    let Ok(entries) = fs::read_dir(&cpu_root) else {
+        return SysfsL3Result::Unavailable;
+    };
     let mut cpu_dirs: Vec<(u32, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(&cpu_root).ok()? {
-        let entry = entry.ok()?;
+    for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
         if let Some(rest) = name_str.strip_prefix("cpu")
             && let Ok(idx) = rest.parse::<u32>()
+            && eligible_cpus.is_none_or(|allowed| allowed.contains(&idx))
         {
             cpu_dirs.push((idx, entry.path()));
         }
     }
     cpu_dirs.sort_by_key(|(idx, _)| *idx);
+
+    let mut enumerated_l3s: Vec<Option<ByteSize>> = Vec::new();
 
     for (_, cpu_dir) in cpu_dirs {
         let cache_dir = cpu_dir.join("cache");
@@ -299,19 +469,52 @@ fn read_sysfs_l3_cache(root: &Path) -> Option<ByteSize> {
             .collect();
         index_paths.sort();
 
+        let mut saw_any_level = false;
+        let mut saw_unreadable_l3 = false;
+        let mut cpu_l3: Option<ByteSize> = None;
+
         for idx_dir in index_paths {
-            let level = fs::read_to_string(idx_dir.join("level"))
+            let Some(level) = fs::read_to_string(idx_dir.join("level"))
                 .ok()
-                .and_then(|s| s.trim().parse::<u8>().ok());
-            if level == Some(3)
-                && let Ok(size_str) = fs::read_to_string(idx_dir.join("size"))
-                && let Some(sz) = parse_sysfs_cache_size(&size_str)
-            {
-                return Some(sz);
+                .and_then(|s| s.trim().parse::<u8>().ok())
+            else {
+                continue;
+            };
+            saw_any_level = true;
+            if level == 3 {
+                match fs::read_to_string(idx_dir.join("size"))
+                    .ok()
+                    .and_then(|s| parse_sysfs_cache_size(&s))
+                {
+                    Some(sz) => {
+                        if let Some(prev) = cpu_l3
+                            && prev != sz
+                        {
+                            saw_unreadable_l3 = true;
+                        } else {
+                            cpu_l3 = Some(sz);
+                        }
+                    }
+                    None => {
+                        saw_unreadable_l3 = true;
+                    }
+                }
             }
         }
+
+        if saw_any_level && !saw_unreadable_l3 {
+            enumerated_l3s.push(cpu_l3);
+        }
     }
-    None
+
+    if enumerated_l3s.is_empty() {
+        return SysfsL3Result::Unavailable;
+    }
+
+    match consensus(enumerated_l3s.into_iter()) {
+        Some(sz) => SysfsL3Result::Found(sz),
+        None => SysfsL3Result::EnumeratedNoL3,
+    }
 }
 
 /// Parse Linux sysfs cache size strings such as `"46080K"`, `"32M"`, `"1G"`.
@@ -355,8 +558,8 @@ pub(crate) fn parse_kernel_version(release: &str) -> Option<Version> {
 }
 
 /// Parse a Linux CPU/NUMA range-list string (e.g. `"0"`, `"0-3"`, `"0,2-3"`)
-/// and return the count of distinct indices, or `None` if malformed/empty.
-pub(crate) fn parse_linux_range_count(raw: &str) -> Option<usize> {
+/// into the set of distinct indices, or `None` if malformed/empty.
+pub(crate) fn parse_linux_range_set(raw: &str) -> Option<BTreeSet<u32>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -368,8 +571,8 @@ pub(crate) fn parse_linux_range_count(raw: &str) -> Option<usize> {
             return None;
         }
         if let Some((a, b)) = part.split_once('-') {
-            let start: usize = a.trim().parse().ok()?;
-            let end: usize = b.trim().parse().ok()?;
+            let start: u32 = a.trim().parse().ok()?;
+            let end: u32 = b.trim().parse().ok()?;
             if end < start || end - start > 65_536 {
                 return None;
             }
@@ -377,26 +580,51 @@ pub(crate) fn parse_linux_range_count(raw: &str) -> Option<usize> {
                 ids.insert(id);
             }
         } else {
-            let id: usize = part.parse().ok()?;
+            let id: u32 = part.parse().ok()?;
             ids.insert(id);
         }
     }
-    (!ids.is_empty()).then_some(ids.len())
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Parse a Linux CPU/NUMA range-list string (e.g. `"0"`, `"0-3"`, `"0,2-3"`)
+/// and return the count of distinct indices, or `None` if malformed/empty.
+pub(crate) fn parse_linux_range_count(raw: &str) -> Option<usize> {
+    parse_linux_range_set(raw).map(|ids| ids.len())
+}
+
+#[derive(Debug, Default)]
+struct CgroupCpuInfo {
+    cpu_limit: Option<usize>,
+    cpuset_cpus: Option<BTreeSet<u32>>,
+}
+
+impl CgroupCpuInfo {
+    fn record_limit(&mut self, candidate: usize) {
+        let c = candidate.max(1);
+        self.cpu_limit = Some(self.cpu_limit.map_or(c, |cur| cur.min(c)));
+    }
+
+    fn record_cpuset(&mut self, set: BTreeSet<u32>) {
+        self.record_limit(set.len());
+        self.cpuset_cpus = Some(match self.cpuset_cpus.take() {
+            Some(existing) => existing.intersection(&set).copied().collect(),
+            None => set,
+        });
+    }
 }
 
 /// Inspect Linux cgroup v2 (`cpu.max`, `cpuset.cpus.effective`) and cgroup v1
 /// (`cpu.cfs_quota_us`/`cpu.cfs_period_us`, `cpuset.cpus`) hierarchies under
 /// `root`, walking all ancestor cgroups up to the mount root and returning the
-/// tightest positive CPU limit found.
-fn detect_cgroup_cpu_limit(root: &Path) -> Option<usize> {
-    let cgroup_file = fs::read_to_string(root.join("proc/self/cgroup")).ok()?;
+/// tightest positive CPU limit and effective cpuset found.
+fn detect_cgroup_cpu_info(root: &Path) -> CgroupCpuInfo {
+    let Ok(cgroup_file) = fs::read_to_string(root.join("proc/self/cgroup")) else {
+        return CgroupCpuInfo::default();
+    };
     let mountinfo = fs::read_to_string(root.join("proc/self/mountinfo")).ok();
 
-    let mut limit: Option<usize> = None;
-    let mut record = |candidate: usize| {
-        let c = candidate.max(1);
-        limit = Some(limit.map_or(c, |cur| cur.min(c)));
-    };
+    let mut info = CgroupCpuInfo::default();
 
     for line in cgroup_file.lines() {
         let mut fields = line.splitn(3, ':');
@@ -420,12 +648,12 @@ fn detect_cgroup_cpu_limit(root: &Path) -> Option<usize> {
                     if let Ok(raw) = fs::read_to_string(dir.join("cpu.max"))
                         && let Some(cpus) = parse_cgroup_v2_cpu_max(&raw)
                     {
-                        record(cpus);
+                        info.record_limit(cpus);
                     }
                     if let Ok(raw) = fs::read_to_string(dir.join("cpuset.cpus.effective"))
-                        && let Some(cpus) = parse_linux_range_count(&raw)
+                        && let Some(set) = parse_linux_range_set(&raw)
                     {
-                        record(cpus);
+                        info.record_cpuset(set);
                     }
                 }
             }
@@ -443,7 +671,7 @@ fn detect_cgroup_cpu_limit(root: &Path) -> Option<usize> {
                         fs::read_to_string(dir.join("cpu.cfs_period_us")),
                     ) && let Some(cpus) = parse_cgroup_v1_quota(&q_raw, &p_raw)
                     {
-                        record(cpus);
+                        info.record_limit(cpus);
                     }
                 }
             }
@@ -454,16 +682,16 @@ fn detect_cgroup_cpu_limit(root: &Path) -> Option<usize> {
                 let rel = strip_mount_root(cg_path, &mount_root);
                 for dir in walk_cgroup_ancestors(&mount_point, rel) {
                     if let Ok(raw) = fs::read_to_string(dir.join("cpuset.cpus"))
-                        && let Some(cpus) = parse_linux_range_count(&raw)
+                        && let Some(set) = parse_linux_range_set(&raw)
                     {
-                        record(cpus);
+                        info.record_cpuset(set);
                     }
                 }
             }
         }
     }
 
-    limit
+    info
 }
 
 fn find_cgroup2_mount(
@@ -478,7 +706,9 @@ fn find_cgroup2_mount(
                 && mount_root_contains(&mnt_root, cg_path)
             {
                 let full = join_under_root(root, &mnt_point);
-                return Some((full, mnt_root));
+                if full.exists() {
+                    return Some((full, mnt_root));
+                }
             }
         }
     }
@@ -500,7 +730,9 @@ fn find_cgroup1_mount(
                 && mount_root_contains(&mnt_root, cg_path)
             {
                 let full = join_under_root(root, &mnt_point);
-                return Some((full, mnt_root));
+                if full.exists() {
+                    return Some((full, mnt_root));
+                }
             }
         }
     }
@@ -509,13 +741,12 @@ fn find_cgroup1_mount(
 }
 
 fn mount_root_contains(mount_root: &str, cg_path: &str) -> bool {
-    let mr = mount_root.trim().trim_end_matches('/');
+    let mr = mount_root.trim_end_matches('/');
     if mr.is_empty() {
         return true;
     }
-    let cg = cg_path.trim();
-    cg == mr
-        || cg
+    cg_path == mr
+        || cg_path
             .strip_prefix(mr)
             .is_some_and(|rest| rest.starts_with('/'))
 }
@@ -531,11 +762,47 @@ fn parse_mountinfo_line(line: &str) -> Option<(String, String, String, String)> 
         return None;
     }
     Some((
-        pre[3].to_owned(),
-        pre[4].to_owned(),
+        unescape_mountinfo_field(pre[3]),
+        unescape_mountinfo_field(pre[4]),
         post[0].to_owned(),
         post[2].to_owned(),
     ))
+}
+
+/// Decode Linux `proc_pid_mountinfo(5)` octal escapes (`\040`, `\011`, `\012`,
+/// `\134`, etc.) emitted by kernel `mangle_path` on the root and mount-point
+/// fields without double-unescaping escaped backslashes (e.g. `\134040` -> `\040`).
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && is_octal_digit(bytes[i + 1])
+            && is_octal_digit(bytes[i + 2])
+            && is_octal_digit(bytes[i + 3])
+        {
+            let val = u16::from(bytes[i + 1] - b'0') * 64
+                + u16::from(bytes[i + 2] - b'0') * 8
+                + u16::from(bytes[i + 3] - b'0');
+            if let Ok(byte) = u8::try_from(val) {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+fn is_octal_digit(b: u8) -> bool {
+    matches!(b, b'0'..=b'7')
 }
 
 fn join_under_root(root: &Path, abs_mount_point: &str) -> PathBuf {
@@ -548,19 +815,18 @@ fn join_under_root(root: &Path, abs_mount_point: &str) -> PathBuf {
 }
 
 fn strip_mount_root<'a>(cg_path: &'a str, mount_root: &str) -> &'a str {
-    let cg = cg_path.trim();
     let mr = mount_root.trim_end_matches('/');
     if !mr.is_empty() {
-        if cg == mr {
+        if cg_path == mr {
             return "";
         }
-        if let Some(rest) = cg.strip_prefix(mr)
+        if let Some(rest) = cg_path.strip_prefix(mr)
             && rest.starts_with('/')
         {
             return rest.trim_start_matches('/');
         }
     }
-    cg.trim_start_matches('/')
+    cg_path.trim_start_matches('/')
 }
 
 fn walk_cgroup_ancestors(mount_point: &Path, rel_path: &str) -> Vec<PathBuf> {

@@ -83,11 +83,37 @@ cache size\t: 16384 KB
     );
 
     // Exact match escapes regex metacharacters like `(R)` and `.`.
-    let exact = host.to_exact_match();
+    let exact = host.to_exact_match().expect("complete fingerprint");
     assert!(exact.matches(&host).unwrap());
     let mut other = host.clone();
     other.cpu_model = Some("Intel(R) Xeon(R) Platinum 8370C CPU @ 2X80GHz".to_owned());
     assert!(!exact.matches(&other).unwrap());
+
+    // Incomplete fingerprints must be rejected rather than turning missing fields into wildcards.
+    let mut missing_vendor = host.clone();
+    missing_vendor.cpu_vendor = None;
+    assert!(matches!(
+        missing_vendor.to_exact_match(),
+        Err(Error::Validation { .. })
+    ));
+    let mut missing_model = host.clone();
+    missing_model.cpu_model = Some("   ".to_owned());
+    assert!(matches!(
+        missing_model.to_exact_match(),
+        Err(Error::Validation { .. })
+    ));
+    let mut missing_arch = host.clone();
+    missing_arch.arch.clear();
+    assert!(matches!(
+        missing_arch.to_exact_match(),
+        Err(Error::Validation { .. })
+    ));
+    let mut zero_cpus = host.clone();
+    zero_cpus.cpus = 0;
+    assert!(matches!(
+        zero_cpus.to_exact_match(),
+        Err(Error::Validation { .. })
+    ));
 }
 
 #[test]
@@ -238,6 +264,232 @@ fn detects_cgroup_v1_quota_cpuset_and_affinity_subset() {
     assert_eq!(fallback.kernel, None);
     assert_eq!(fallback.numa_nodes, None);
     assert_eq!(fallback.class_id(), "unknown-unknown-x86-64-1vcpu");
+}
+
+#[test]
+fn fingerprints_only_eligible_cpus_on_heterogeneous_arm_host() {
+    let make_big_little = |tag: &str| {
+        let root = TempSysroot::new(tag);
+        root.write(
+            "proc/cpuinfo",
+            "\
+processor\t: 0
+CPU implementer\t: 0x41
+CPU part\t: 0xd05
+
+processor\t: 1
+CPU implementer\t: 0x41
+CPU part\t: 0xd05
+
+processor\t: 2
+CPU implementer\t: 0x41
+CPU part\t: 0xd0b
+
+processor\t: 3
+CPU implementer\t: 0x41
+CPU part\t: 0xd0b
+",
+        );
+        // Efficiency cores (0-1): L1 + L2 only, no L3.
+        for cpu in 0..=1 {
+            root.write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cache/index0/level"),
+                "1\n",
+            );
+            root.write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cache/index0/size"),
+                "32K\n",
+            );
+            root.write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cache/index1/level"),
+                "2\n",
+            );
+            root.write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cache/index1/size"),
+                "128K\n",
+            );
+        }
+        // Performance cores (2-3): L1 + L2 + 4 MiB L3.
+        for cpu in 2..=3 {
+            root.write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cache/index0/level"),
+                "1\n",
+            );
+            root.write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cache/index0/size"),
+                "64K\n",
+            );
+            root.write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cache/index1/level"),
+                "2\n",
+            );
+            root.write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cache/index1/size"),
+                "512K\n",
+            );
+            root.write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cache/index2/level"),
+                "3\n",
+            );
+            root.write(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cache/index2/size"),
+                "4M\n",
+            );
+        }
+        root
+    };
+
+    // 1. Pinned to performance cluster (CPUs 2-3): must select Cortex-A76 + 4 MiB L3.
+    let perf = make_big_little("arm-perf");
+    perf.write("proc/self/status", "Name:\tsvc\nCpus_allowed_list:\t2-3\n");
+    let perf_host = HostFingerprint::detect_from_sysroot(perf.path(), "aarch64", 4);
+    assert_eq!(perf_host.cpu_vendor.as_deref(), Some("ARM"));
+    assert_eq!(perf_host.cpu_model.as_deref(), Some("Cortex-A76"));
+    assert_eq!(perf_host.cpus, 2);
+    assert_eq!(
+        perf_host.l3_cache,
+        Some(ByteSize::from_bytes(4 * 1024 * 1024))
+    );
+    assert!(perf_host.to_exact_match().is_ok());
+
+    // 2. Pinned to efficiency cluster (CPUs 0-1): selects Cortex-A55 and no L3.
+    let eff = make_big_little("arm-eff");
+    eff.write("proc/self/status", "Name:\tsvc\nCpus_allowed_list:\t0-1\n");
+    let eff_host = HostFingerprint::detect_from_sysroot(eff.path(), "aarch64", 4);
+    assert_eq!(eff_host.cpu_vendor.as_deref(), Some("ARM"));
+    assert_eq!(eff_host.cpu_model.as_deref(), Some("Cortex-A55"));
+    assert_eq!(eff_host.cpus, 2);
+    assert_eq!(eff_host.l3_cache, None);
+
+    // 3. Unpinned across both clusters (CPUs 0-3): model and L3 disagree -> unknown.
+    let mixed = make_big_little("arm-mixed");
+    mixed.write("proc/self/status", "Name:\tsvc\nCpus_allowed_list:\t0-3\n");
+    let mixed_host = HostFingerprint::detect_from_sysroot(mixed.path(), "aarch64", 4);
+    assert_eq!(mixed_host.cpu_vendor.as_deref(), Some("ARM"));
+    assert_eq!(mixed_host.cpu_model, None);
+    assert_eq!(mixed_host.l3_cache, None);
+    assert_eq!(mixed_host.cpus, 4);
+    assert_eq!(mixed_host.class_id(), "arm-unknown-aarch64-4vcpu");
+    assert!(matches!(
+        mixed_host.to_exact_match(),
+        Err(Error::Validation { .. })
+    ));
+
+    // Verify tuning rule resolution selects the performance cluster override only
+    // when pinned to performance cores and does not mis-select on mixed cores.
+    let profile = Profile::from_toml_str(
+        r#"
+        schema_version = 2
+        [runtime.main]
+        event_interval = 61
+        [[runtime.main.when]]
+        match = { cpu_model = "^Cortex-A55$" }
+        event_interval = 31
+        [[runtime.main.when]]
+        match = { cpu_model = "^Cortex-A76$" }
+        event_interval = 127
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        profile.resolve(&perf_host).unwrap().runtime["main"].event_interval,
+        Some(127)
+    );
+    assert_eq!(
+        profile.resolve(&eff_host).unwrap().runtime["main"].event_interval,
+        Some(31)
+    );
+    assert_eq!(
+        profile.resolve(&mixed_host).unwrap().runtime["main"].event_interval,
+        Some(61)
+    );
+
+    // 4. Cgroup cpuset narrows an unpinned status mask to the performance cluster.
+    let cg_perf = make_big_little("arm-cg-perf");
+    cg_perf.write("proc/self/status", "Cpus_allowed_list:\t0-3\n");
+    cg_perf.write("proc/self/cgroup", "0::/app\n");
+    cg_perf.write(
+        "proc/self/mountinfo",
+        "34 21 0:28 / /sys/fs/cgroup rw - cgroup2 none rw\n",
+    );
+    cg_perf.write("sys/fs/cgroup/app/cpuset.cpus.effective", "2-3\n");
+    let cg_host = HostFingerprint::detect_from_sysroot(cg_perf.path(), "aarch64", 4);
+    assert_eq!(cg_host.cpu_model.as_deref(), Some("Cortex-A76"));
+    assert_eq!(
+        cg_host.l3_cache,
+        Some(ByteSize::from_bytes(4 * 1024 * 1024))
+    );
+    assert_eq!(cg_host.cpus, 2);
+}
+
+#[test]
+fn does_not_treat_x86_l2_cache_as_l3_when_sysfs_enumerates_only_l1_and_l2() {
+    let root = TempSysroot::new("x86-no-l3");
+    root.write(
+        "proc/cpuinfo",
+        "\
+processor\t: 0
+vendor_id\t: GenuineIntel
+model name\t: Intel(R) Atom(TM) CPU C3558 @ 2.20GHz
+cache size\t: 2048 KB
+",
+    );
+    root.write("sys/devices/system/cpu/cpu0/cache/index0/level", "1\n");
+    root.write("sys/devices/system/cpu/cpu0/cache/index0/size", "24K\n");
+    root.write("sys/devices/system/cpu/cpu0/cache/index1/level", "1\n");
+    root.write("sys/devices/system/cpu/cpu0/cache/index1/size", "32K\n");
+    root.write("sys/devices/system/cpu/cpu0/cache/index2/level", "2\n");
+    root.write("sys/devices/system/cpu/cpu0/cache/index2/size", "2048K\n");
+
+    // Sysfs enumerated L1 and L2 with no level-3 entry -> must NOT fall back to
+    // /proc/cpuinfo's `cache size` (which is L2 on an L3-less processor).
+    let host = HostFingerprint::detect_from_sysroot(root.path(), "x86_64", 4);
+    assert_eq!(host.l3_cache, None);
+
+    // Contrast: when sysfs cache hierarchy is completely unavailable, /proc/cpuinfo
+    // `cache size` fallback is still used.
+    let no_sysfs = TempSysroot::new("x86-no-sysfs");
+    no_sysfs.write(
+        "proc/cpuinfo",
+        "\
+processor\t: 0
+vendor_id\t: GenuineIntel
+model name\t: Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz
+cache size\t: 49152 KB
+",
+    );
+    let fallback = HostFingerprint::detect_from_sysroot(no_sysfs.path(), "x86_64", 4);
+    assert_eq!(fallback.l3_cache, Some(ByteSize::from_bytes(49_152 * 1024)));
+}
+
+#[test]
+fn decodes_octal_escapes_in_mountinfo_root_and_mount_point() {
+    // Nonstandard cgroup2 mount point containing spaces and a literal backslash
+    // (including `\134040` which must decode to `\040` without double-unescaping),
+    // plus an escaped mount root matching `/proc/self/cgroup`.
+    let root = TempSysroot::new("mountinfo-escapes");
+    root.write("proc/self/cgroup", "0::/my pods/team\\040a/svc\n");
+    root.write(
+        "proc/self/mountinfo",
+        "44 22 0:31 /my\\040pods/team\\134040a /mnt/my\\040cgroup/v2\\134root rw,nosuid - cgroup2 none rw\n",
+    );
+    root.write("mnt/my cgroup/v2\\root/svc/cpu.max", "200000 100000\n");
+
+    let host = HostFingerprint::detect_from_sysroot(root.path(), "x86_64", 8);
+    assert_eq!(host.cpus, 2);
+
+    // Also verify cgroup v1 mount point with escaped space and tab.
+    let root_v1 = TempSysroot::new("mountinfo-escapes-v1");
+    root_v1.write("proc/self/cgroup", "5:cpu:/app group/worker\n");
+    root_v1.write(
+        "proc/self/mountinfo",
+        "30 20 0:25 /app\\040group /opt/cg\\040cpu\\011v1 rw - cgroup cgroup rw,cpu\n",
+    );
+    root_v1.write("opt/cg cpu\tv1/worker/cpu.cfs_quota_us", "300000\n");
+    root_v1.write("opt/cg cpu\tv1/worker/cpu.cfs_period_us", "100000\n");
+
+    let host_v1 = HostFingerprint::detect_from_sysroot(root_v1.path(), "x86_64", 8);
+    assert_eq!(host_v1.cpus, 3);
 }
 
 #[test]
