@@ -1,0 +1,10 @@
+[package]
+name = "tokio-tune"
+version = "0.1.0"
+edition = "2024"
+description = "A tokio server tuning helper."
+readme = "README.md"
+license-file = "LICENSE"
+rust-version = "1.100.1"
+
+[dependencies]
