@@ -61,6 +61,15 @@ async fn entry_impl_termination() -> impl std::process::Termination {
     std::process::ExitCode::SUCCESS
 }
 
+#[tokio_tune::main(runtime = "control", embed = "tests/fixtures/macro_profile.toml")]
+async fn entry_boxed_error_coercion() -> Result<u32, Box<dyn std::error::Error>> {
+    if false {
+        return Err(Box::new(std::io::Error::other("skipped")));
+    }
+    let n = "42".parse::<u32>()?;
+    Ok(n)
+}
+
 #[test]
 fn main_macro_executes_embedded_profile_variants() {
     if std::env::var_os("TOKIO_TUNE_PROFILE").is_none() {
@@ -70,6 +79,7 @@ fn main_macro_executes_embedded_profile_variants() {
         assert_eq!(DemoServer::start(), DemoServer(Some(61)));
         assert_eq!(entry_cfg_stripped_param(), "cfg-ok");
         let _ = entry_impl_termination();
+        assert_eq!(entry_boxed_error_coercion().unwrap(), 42);
     }
 }
 

@@ -132,20 +132,26 @@ pub(crate) fn expand_main(
     let output = &func.sig.output;
     let block = &func.block;
 
-    let body_closure = match func.sig.inputs.first() {
-        None => quote! {
-            async move || #block
+    let ret_anchor = match return_anchor_type(output) {
+        Some(anchor_ty) => quote! {
+            #[allow(unreachable_code)]
+            if false {
+                let __tokio_tune_ret: #anchor_ty = loop {};
+                return __tokio_tune_ret;
+            }
         },
+        None => quote!(),
+    };
+
+    let profile_binding = match func.sig.inputs.first() {
+        None => quote!(),
         Some(FnArg::Typed(pat_type)) => {
             let param_attrs = &pat_type.attrs;
             let pat = &pat_type.pat;
             let ty = &pat_type.ty;
             quote! {
-                async move || {
-                    #(#param_attrs)*
-                    let #pat: #ty = __tokio_tune_profile;
-                    #block
-                }
+                #(#param_attrs)*
+                let #pat: #ty = __tokio_tune_profile;
             }
         }
         Some(FnArg::Receiver(_)) => unreachable!("validated no `self` receiver"),
@@ -166,10 +172,100 @@ pub(crate) fn expand_main(
                         #runtime_lit
                     )
                 });
-            let __tokio_tune_body = #body_closure;
-            __tokio_tune_rt.block_on(__tokio_tune_body())
+            __tokio_tune_rt.block_on(async move {
+                #ret_anchor
+                #profile_binding
+                #block
+            })
         }
     })
+}
+
+/// Build the type used to anchor the generated `async move` block's return type
+/// (so early `return Err(...)` and `?` conversions coerce against the declared
+/// return type, including `Box<dyn Error>`). Any nested `impl Trait` positions
+/// are replaced with `_`; if the entire return type is top-level `impl Trait`,
+/// returns `None` so inference comes directly from the outer function.
+fn return_anchor_type(output: &syn::ReturnType) -> Option<syn::Type> {
+    match output {
+        syn::ReturnType::Default => Some(syn::parse_quote!(())),
+        syn::ReturnType::Type(_, ty) => {
+            let mut cloned = (**ty).clone();
+            erase_impl_trait(&mut cloned);
+            if matches!(cloned, syn::Type::Infer(_)) {
+                None
+            } else {
+                Some(cloned)
+            }
+        }
+    }
+}
+
+fn erase_impl_trait(ty: &mut syn::Type) {
+    match ty {
+        syn::Type::ImplTrait(it) => {
+            let span = it.impl_token.span;
+            *ty = syn::parse_quote_spanned!(span => _);
+        }
+        syn::Type::Path(tp) => {
+            if let Some(qself) = &mut tp.qself {
+                erase_impl_trait(&mut qself.ty);
+            }
+            erase_impl_trait_in_path(&mut tp.path);
+        }
+        syn::Type::Reference(tr) => erase_impl_trait(&mut tr.elem),
+        syn::Type::Tuple(tt) => {
+            for elem in &mut tt.elems {
+                erase_impl_trait(elem);
+            }
+        }
+        syn::Type::Slice(ts) => erase_impl_trait(&mut ts.elem),
+        syn::Type::Array(ta) => erase_impl_trait(&mut ta.elem),
+        syn::Type::Ptr(tp) => erase_impl_trait(&mut tp.elem),
+        syn::Type::Paren(tp) => erase_impl_trait(&mut tp.elem),
+        syn::Type::Group(tg) => erase_impl_trait(&mut tg.elem),
+        syn::Type::FnPtr(fp) => {
+            for input in &mut fp.inputs {
+                erase_impl_trait(&mut input.ty);
+            }
+            if let syn::ReturnType::Type(_, ret_ty) = &mut fp.output {
+                erase_impl_trait(ret_ty);
+            }
+        }
+        syn::Type::TraitObject(to) => {
+            for bound in &mut to.bounds {
+                if let syn::TypeParamBound::Trait(tb) = bound {
+                    erase_impl_trait_in_path(&mut tb.path);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn erase_impl_trait_in_path(path: &mut syn::Path) {
+    for seg in &mut path.segments {
+        match &mut seg.arguments {
+            syn::PathArguments::AngleBracketed(ab) => {
+                for arg in &mut ab.args {
+                    match arg {
+                        syn::GenericArgument::Type(t) => erase_impl_trait(t),
+                        syn::GenericArgument::AssocType(at) => erase_impl_trait(&mut at.ty),
+                        _ => {}
+                    }
+                }
+            }
+            syn::PathArguments::Parenthesized(par) => {
+                for input in &mut par.inputs {
+                    erase_impl_trait(&mut input.ty);
+                }
+                if let syn::ReturnType::Type(_, ret_ty) = &mut par.output {
+                    erase_impl_trait(ret_ty);
+                }
+            }
+            syn::PathArguments::None => {}
+        }
+    }
 }
 
 fn validate_signature(func: &ItemFn) -> syn::Result<()> {
@@ -263,8 +359,8 @@ mod tests {
         assert!(text.contains("Profile :: discover"));
         assert!(text.contains("Option :: None"));
         assert!(text.contains("build_runtime (\"main\")"));
-        assert!(text.contains("async move ||"));
-        assert!(text.contains("__tokio_tune_body ()"));
+        assert!(text.contains("block_on (async move"));
+        assert!(text.contains("let __tokio_tune_ret : () = loop { }"));
 
         // Explicit runtime, relative embed, crate path override, cfg-gated parameter, Self return.
         let dir = temp_dir("rel");
@@ -297,8 +393,59 @@ mod tests {
         assert!(
             text.contains("# [cfg (unix)] let profile : my_tune :: Profile = __tokio_tune_profile")
         );
-        assert!(text.contains("pub fn main () -> Result < Self , String >"));
-        assert!(!text.contains("async move || ->"));
+        assert!(text.contains("let __tokio_tune_ret : Result < Self , String > = loop { }"));
+
+        // Top-level `impl Trait` omits the anchor; nested `impl Trait` erases only that position.
+        let out_impl = expand_main(
+            quote!(),
+            quote!(
+                async fn main() -> impl std::process::Termination {
+                    std::process::ExitCode::SUCCESS
+                }
+            ),
+            None,
+        )
+        .unwrap()
+        .to_string();
+        assert!(!out_impl.contains("__tokio_tune_ret"));
+
+        let out_nested = expand_main(
+            quote!(),
+            quote!(
+                async fn main() -> Result<impl std::fmt::Debug, Box<dyn std::error::Error>> {
+                    Ok(42u32)
+                }
+            ),
+            None,
+        )
+        .unwrap()
+        .to_string();
+        assert!(
+            out_nested.contains(
+                "let __tokio_tune_ret : Result < _ , Box < dyn std :: error :: Error > >"
+            )
+        );
+
+        // Exercise erase_impl_trait across tuple/ref/slice/array/ptr/paren/fn/trait-object types.
+        let out_complex = expand_main(
+            quote!(),
+            quote!(
+                async fn main() -> (
+                    &'static [impl Copy],
+                    [impl Copy; 1],
+                    *const (impl Copy),
+                    fn(impl Copy) -> impl Copy,
+                    Box<dyn Fn(impl Copy) -> impl Copy + Iterator<Item = impl Copy>>,
+                ) {
+                    loop {}
+                }
+            ),
+            None,
+        )
+        .unwrap()
+        .to_string();
+        assert!(out_complex.contains("__tokio_tune_ret"));
+        assert!(!out_complex.contains("let __tokio_tune_ret : ( & 'static [impl"));
 
         // String-form crate path + absolute embed path.
         let abs_str = prof_abs.to_str().unwrap();
