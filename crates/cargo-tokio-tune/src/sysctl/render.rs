@@ -22,6 +22,14 @@ fn sanitize_comment_line(raw: &str) -> String {
         .to_owned()
 }
 
+/// Sanitize a string for safe inclusion inside a Markdown table cell or
+/// inline code span (strips control/newline chars and escapes pipes/backticks).
+fn sanitize_md_table_cell(raw: &str) -> String {
+    sanitize_comment_line(raw)
+        .replace('|', "\\|")
+        .replace('`', "'")
+}
+
 /// Format a string as a double-quoted YAML scalar safe against any special
 /// characters.
 fn yaml_quote(s: &str) -> String {
@@ -122,19 +130,35 @@ pub fn render_sysctl_conf(
     if !plan.coherence.h2_userspace_buffers.is_empty() {
         out.push_str("\n# --- HTTP/2 userspace buffering notes (not kernel sysctls) ---\n");
         for buf in &plan.coherence.h2_userspace_buffers {
-            let mode = if buf.adaptive {
-                "adaptive cap"
+            let section = sanitize_comment_line(&buf.section);
+            if buf.adaptive {
+                let _ = writeln!(
+                    out,
+                    "# h2.{section}: worst-case userspace buffering = {} ({} conns * {} adaptive cap)",
+                    ByteSize::from_bytes(buf.worst_case_bytes),
+                    buf.expected_connections,
+                    ByteSize::from_bytes(buf.connection_window_bytes),
+                );
+            } else if buf.explicit_window {
+                let _ = writeln!(
+                    out,
+                    "# h2.{section}: worst-case userspace buffering = {} ({} conns * {} static connection window)",
+                    ByteSize::from_bytes(buf.worst_case_bytes),
+                    buf.expected_connections,
+                    ByteSize::from_bytes(buf.connection_window_bytes),
+                );
             } else {
-                "static connection window"
-            };
-            let _ = writeln!(
-                out,
-                "# h2.{}: worst-case userspace buffering = {} ({} conns * {} {mode})",
-                buf.section,
-                ByteSize::from_bytes(buf.worst_case_bytes),
-                buf.expected_connections,
-                ByteSize::from_bytes(buf.connection_window_bytes),
-            );
+                let _ = writeln!(
+                    out,
+                    "# h2.{section}: worst-case userspace buffering = {} client default ({} conns * {}) / {} server default ({} conns * {})",
+                    ByteSize::from_bytes(buf.client_worst_case_bytes),
+                    buf.expected_connections,
+                    ByteSize::from_bytes(buf.client_connection_window_bytes),
+                    ByteSize::from_bytes(buf.server_worst_case_bytes),
+                    buf.expected_connections,
+                    ByteSize::from_bytes(buf.server_connection_window_bytes),
+                );
+            }
         }
     }
 
@@ -189,8 +213,14 @@ fn write_tier_section(
     }
 }
 
-/// Render the default Kubernetes `k8s-sysctls.yaml` manifest containing ONLY
-/// Bucket 1 (`SafeNamespaced`) sysctls in `spec.securityContext.sysctls`.
+/// Render the default Kubernetes `k8s-sysctls.yaml` strategic-merge patch
+/// containing ONLY Bucket 1 (`SafeNamespaced`) sysctls under
+/// `spec.securityContext.sysctls`.
+///
+/// This is an explicit workload patch intended to be merged into an existing
+/// Pod (`kubectl patch pod <pod> --patch-file k8s-sysctls.yaml`) or Deployment
+/// pod template (`spec.template.spec.securityContext`), NOT a standalone
+/// `v1/Pod` manifest.
 ///
 /// Bucket 2 (`UnsafeNamespaced`) and Bucket 3 (`HostOnly`) sysctls are NEVER
 /// placed in the active YAML document; they are summarized in trailing comments
@@ -200,8 +230,15 @@ pub fn render_k8s_sysctls_yaml(plan: &SysctlPlan) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# Kubernetes safe namespaced sysctls for `{}` (target Kubernetes {}).",
+        "# Kubernetes safe namespaced sysctls strategic-merge patch for `{}` (target Kubernetes {}).",
         plan.service, plan.k8s_version
+    );
+    out.push_str(
+        "# Workload patch only (NOT a standalone v1/Pod manifest); merge into an existing Pod or Deployment pod template:\n",
+    );
+    out.push_str("#   - Pod:        kubectl patch pod <pod> --patch-file k8s-sysctls.yaml\n");
+    out.push_str(
+        "#   - Deployment: merge `spec.securityContext` into `spec.template.spec.securityContext`\n",
     );
     out.push_str(
         "# Contains ONLY safe namespaced sysctls allowed by default in pod securityContext.\n",
@@ -210,10 +247,6 @@ pub fn render_k8s_sysctls_yaml(plan: &SysctlPlan) -> String {
         "# Unsafe namespaced sysctls are emitted separately in k8s-unsafe-sysctls.yaml.\n",
     );
     out.push_str("# Host-only sysctls are emitted separately in k8s-node-sysctls.yaml.\n");
-    out.push_str("apiVersion: v1\n");
-    out.push_str("kind: Pod\n");
-    out.push_str("metadata:\n");
-    let _ = writeln!(out, "  name: {}", yaml_quote(&plan.service));
     out.push_str("spec:\n");
     out.push_str("  securityContext:\n");
 
@@ -342,6 +375,12 @@ pub fn render_host_notes_md(resolved: &ResolvedProfile, plan: &SysctlPlan) -> St
     }
     let _ = writeln!(
         out,
+        "- **Target kernel page size:** `{}` ({} bytes)",
+        ByteSize::from_bytes(plan.page_size_bytes),
+        plan.page_size_bytes
+    );
+    let _ = writeln!(
+        out,
         "- **Target Kubernetes version:** `{}`\n",
         plan.k8s_version
     );
@@ -411,16 +450,34 @@ pub fn render_host_notes_md(resolved: &ResolvedProfile, plan: &SysctlPlan) -> St
         out.push_str("| Section | Expected conns | Connection window | Worst-case userspace memory | Mode |\n");
         out.push_str("|---|---:|---:|---:|---|\n");
         for buf in &plan.coherence.h2_userspace_buffers {
-            let mode = if buf.adaptive { "adaptive" } else { "static" };
-            let _ = writeln!(
-                out,
-                "| `h2.{}` | {} | {} | {} | {} |",
-                buf.section,
-                buf.expected_connections,
-                ByteSize::from_bytes(buf.connection_window_bytes),
-                ByteSize::from_bytes(buf.worst_case_bytes),
-                mode,
-            );
+            let section = sanitize_md_table_cell(&buf.section);
+            if buf.adaptive {
+                let _ = writeln!(
+                    out,
+                    "| `h2.{section}` | {} | {} | {} | adaptive |",
+                    buf.expected_connections,
+                    ByteSize::from_bytes(buf.connection_window_bytes),
+                    ByteSize::from_bytes(buf.worst_case_bytes),
+                );
+            } else if buf.explicit_window {
+                let _ = writeln!(
+                    out,
+                    "| `h2.{section}` | {} | {} | {} | static |",
+                    buf.expected_connections,
+                    ByteSize::from_bytes(buf.connection_window_bytes),
+                    ByteSize::from_bytes(buf.worst_case_bytes),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "| `h2.{section}` | {} | {} (client) / {} (server) | {} (client) / {} (server) | default |",
+                    buf.expected_connections,
+                    ByteSize::from_bytes(buf.client_connection_window_bytes),
+                    ByteSize::from_bytes(buf.server_connection_window_bytes),
+                    ByteSize::from_bytes(buf.client_worst_case_bytes),
+                    ByteSize::from_bytes(buf.server_worst_case_bytes),
+                );
+            }
         }
         out.push('\n');
     }
@@ -428,7 +485,7 @@ pub fn render_host_notes_md(resolved: &ResolvedProfile, plan: &SysctlPlan) -> St
     out.push_str("## Kubernetes deployment summary\n\n");
     let _ = writeln!(
         out,
-        "- **Safe namespaced (`k8s-sysctls.yaml`):** {} sysctl(s) — safe by default on Kubernetes {}.",
+        "- **Safe namespaced (`k8s-sysctls.yaml` Pod `securityContext` patch):** {} sysctl(s) — safe by default on Kubernetes {}.",
         plan.k8s_safe_namespaced.len(),
         plan.k8s_version
     );
@@ -446,7 +503,7 @@ pub fn render_host_notes_md(resolved: &ResolvedProfile, plan: &SysctlPlan) -> St
     if !plan.coherence.warnings.is_empty() {
         out.push_str("\n## Coherence warnings\n\n");
         for warning in &plan.coherence.warnings {
-            let _ = writeln!(out, "- {warning}");
+            let _ = writeln!(out, "- {}", sanitize_comment_line(&warning.to_string()));
         }
     }
 

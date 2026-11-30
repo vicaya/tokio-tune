@@ -29,14 +29,31 @@ pub const MIN_DERIVED_TCP_RMEM_MAX_BYTES: u64 = 6 * 1024 * 1024;
 /// Minimum auto-derived `net.ipv4.tcp_wmem` max ceiling (4 MiB, Linux default).
 pub const MIN_DERIVED_TCP_WMEM_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Linux page size used when converting byte budgets to `net.ipv4.udp_mem` pages.
-pub const LINUX_PAGE_SIZE_BYTES: u64 = 4096;
+/// Default Linux base page size (4 KiB) used when no target or host page size
+/// is specified/detected.
+pub const DEFAULT_PAGE_SIZE_BYTES: u64 = 4096;
 
-/// Minimum derived `net.ipv4.udp_mem` max ceiling in 4 KiB pages (256 MiB).
-pub const MIN_DERIVED_UDP_MEM_MAX_PAGES: u64 = 65_536;
+/// Minimum allowed target kernel page size (4 KiB).
+pub const MIN_PAGE_SIZE_BYTES: u64 = 4096;
+
+/// Maximum allowed target kernel page size (16 MiB).
+pub const MAX_PAGE_SIZE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Minimum derived `net.ipv4.udp_mem` max ceiling in bytes (256 MiB), converted
+/// to native kernel pages via ceiling division.
+pub const MIN_DERIVED_UDP_MEM_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default derived `net.core.optmem_max` for QUIC / socket ancillary buffers.
 pub const DEFAULT_DERIVED_OPTMEM_MAX_BYTES: u64 = 65_536;
+
+/// Hyper 1.13 default HTTP/2 server initial connection window (1 MiB).
+pub const HYPER_DEFAULT_SERVER_CONN_WINDOW_BYTES: u64 = 1024 * 1024;
+
+/// Hyper 1.13 default HTTP/2 client initial connection window (5 MiB).
+pub const HYPER_DEFAULT_CLIENT_CONN_WINDOW_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Hyper 1.13 adaptive HTTP/2 BDP flow-control ceiling (`BDP_LIMIT`, 16 MiB).
+pub const HYPER_ADAPTIVE_MAX_CONN_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Errors returned while planning, validating, or writing companion sysctl
 /// artifacts.
@@ -198,109 +215,78 @@ impl FromStr for K8sVersion {
 /// Classify a Linux sysctl key into one of the three Kubernetes buckets for a
 /// target [`K8sVersion`] and optional Linux kernel [`Version`].
 ///
-/// Follows the official Kubernetes safe sysctl allowlist
-/// (<https://kubernetes.io/docs/tasks/administer-cluster/sysctl-cluster/>):
-/// - Always safe: `kernel.shm_rmid_forced`, `net.ipv4.ip_local_port_range`,
-///   `net.ipv4.tcp_syncookies`.
-/// - Safe since 1.18: `net.ipv4.ping_group_range`.
-/// - Safe since 1.22: `net.ipv4.ip_unprivileged_port_start`.
-/// - Safe since 1.27 (kernel ≥ 3.16): `net.ipv4.ip_local_reserved_ports`.
-/// - Safe since 1.29 (kernel ≥ 4.5 / 4.6): `net.ipv4.tcp_keepalive_{time,intvl,probes}`,
-///   `net.ipv4.tcp_fin_timeout`.
-/// - Safe since 1.32 (kernel ≥ 4.15): `net.ipv4.tcp_rmem`, `net.ipv4.tcp_wmem`.
-/// - Safe since 1.37 (kernel ≥ 4.15 / 4.6): `net.ipv4.tcp_slow_start_after_idle`,
-///   `net.ipv4.tcp_notsent_lowat`.
-/// - Always unsafe namespaced: `net.core.somaxconn`,
-///   `net.ipv4.tcp_congestion_control`, `net.ipv4.tcp_max_syn_backlog`,
-///   `net.ipv4.tcp_fastopen`, `net.ipv4.tcp_mtu_probing`,
-///   `net.ipv4.tcp_autocorking`.
-/// - Host-only (non-namespaced): `net.core.rmem_max`, `net.core.wmem_max`,
-///   `net.core.optmem_max`, `net.core.default_qdisc`, `net.core.busy_poll`,
-///   `net.core.busy_read`, `net.core.netdev_max_backlog`, `net.core.netdev_budget`,
-///   `net.ipv4.udp_mem`, and any unrecognized key (fail-closed).
+/// Separates **Linux kernel namespacing** from the **Kubernetes safe sysctl
+/// allowlist** (<https://kubernetes.io/docs/tasks/administer-cluster/sysctl-cluster/>):
+/// - If a known kernel version is older than the Linux version that namespaced
+///   a sysctl, it is classified as [`K8sSysctlBucket::HostOnly`] because even
+///   kubelet `allowedUnsafeSysctls` cannot set unnamespaced sysctls in a Pod.
+/// - Once namespaced by the target kernel, keys in the target Kubernetes
+///   version's safe allowlist map to [`K8sSysctlBucket::SafeNamespaced`], and
+///   all other namespaced keys map to [`K8sSysctlBucket::UnsafeNamespaced`].
+/// - Non-namespaced and unrecognized keys fail closed to
+///   [`K8sSysctlBucket::HostOnly`].
 #[must_use]
 pub fn classify_k8s_sysctl(
     key: &str,
     k8s: K8sVersion,
     kernel: Option<&Version>,
 ) -> K8sSysctlBucket {
-    let kernel_at_least = |major: u64, minor: u64| -> bool {
-        kernel.is_none_or(|k| (k.major, k.minor) >= (major, minor))
-    };
+    let classify_namespaced =
+        |min_kernel: Option<(u64, u64)>, min_safe_k8s: Option<K8sVersion>| -> K8sSysctlBucket {
+            if let (Some(min_k), Some(k)) = (min_kernel, kernel)
+                && (k.major, k.minor) < min_k
+            {
+                return K8sSysctlBucket::HostOnly;
+            }
+            match min_safe_k8s {
+                Some(min_k8s) if k8s >= min_k8s => K8sSysctlBucket::SafeNamespaced,
+                _ => K8sSysctlBucket::UnsafeNamespaced,
+            }
+        };
 
     match key {
-        // Always safe namespaced sysctls.
-        "kernel.shm_rmid_forced" | "net.ipv4.ip_local_port_range" | "net.ipv4.tcp_syncookies" => {
+        // Always namespaced and safe across supported Kubernetes versions.
+        "kernel.shm_rmid_forced" | "net.ipv4.ip_local_port_range" => {
             K8sSysctlBucket::SafeNamespaced
         }
+        "net.ipv4.tcp_syncookies" => classify_namespaced(Some((4, 6)), Some(K8sVersion::new(1, 0))),
 
-        // Version-gated safe namespaced sysctls (fall back to UnsafeNamespaced below threshold).
-        "net.ipv4.ping_group_range" => {
-            if k8s >= K8sVersion::new(1, 18) {
-                K8sSysctlBucket::SafeNamespaced
-            } else {
-                K8sSysctlBucket::UnsafeNamespaced
-            }
-        }
+        // Safe since Kubernetes 1.18 / 1.22 (with Linux kernel namespacing gates).
+        "net.ipv4.ping_group_range" => classify_namespaced(None, Some(K8sVersion::new(1, 18))),
         "net.ipv4.ip_unprivileged_port_start" => {
-            if k8s >= K8sVersion::new(1, 22) {
-                K8sSysctlBucket::SafeNamespaced
-            } else {
-                K8sSysctlBucket::UnsafeNamespaced
-            }
+            classify_namespaced(Some((4, 11)), Some(K8sVersion::new(1, 22)))
         }
+
+        // Kernel-gated namespacing + Kubernetes-version-gated safe allowlist.
         "net.ipv4.ip_local_reserved_ports" => {
-            if k8s >= K8sVersion::new(1, 27) && kernel_at_least(3, 16) {
-                K8sSysctlBucket::SafeNamespaced
-            } else {
-                K8sSysctlBucket::UnsafeNamespaced
-            }
+            classify_namespaced(Some((3, 16)), Some(K8sVersion::new(1, 27)))
         }
         "net.ipv4.tcp_keepalive_time"
         | "net.ipv4.tcp_keepalive_intvl"
         | "net.ipv4.tcp_keepalive_probes" => {
-            if k8s >= K8sVersion::new(1, 29) && kernel_at_least(4, 5) {
-                K8sSysctlBucket::SafeNamespaced
-            } else {
-                K8sSysctlBucket::UnsafeNamespaced
-            }
+            classify_namespaced(Some((4, 5)), Some(K8sVersion::new(1, 29)))
         }
         "net.ipv4.tcp_fin_timeout" => {
-            if k8s >= K8sVersion::new(1, 29) && kernel_at_least(4, 6) {
-                K8sSysctlBucket::SafeNamespaced
-            } else {
-                K8sSysctlBucket::UnsafeNamespaced
-            }
+            classify_namespaced(Some((4, 6)), Some(K8sVersion::new(1, 29)))
         }
         "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" => {
-            if k8s >= K8sVersion::new(1, 32) && kernel_at_least(4, 15) {
-                K8sSysctlBucket::SafeNamespaced
-            } else {
-                K8sSysctlBucket::UnsafeNamespaced
-            }
+            classify_namespaced(Some((4, 15)), Some(K8sVersion::new(1, 32)))
         }
         "net.ipv4.tcp_slow_start_after_idle" => {
-            if k8s >= K8sVersion::new(1, 37) && kernel_at_least(4, 15) {
-                K8sSysctlBucket::SafeNamespaced
-            } else {
-                K8sSysctlBucket::UnsafeNamespaced
-            }
+            classify_namespaced(Some((4, 15)), Some(K8sVersion::new(1, 37)))
         }
         "net.ipv4.tcp_notsent_lowat" => {
-            if k8s >= K8sVersion::new(1, 37) && kernel_at_least(4, 6) {
-                K8sSysctlBucket::SafeNamespaced
-            } else {
-                K8sSysctlBucket::UnsafeNamespaced
-            }
+            classify_namespaced(Some((4, 6)), Some(K8sVersion::new(1, 37)))
         }
 
-        // Known network-namespaced sysctls that are NOT safe in Kubernetes.
-        "net.core.somaxconn"
-        | "net.ipv4.tcp_congestion_control"
-        | "net.ipv4.tcp_max_syn_backlog"
-        | "net.ipv4.tcp_fastopen"
-        | "net.ipv4.tcp_mtu_probing"
-        | "net.ipv4.tcp_autocorking" => K8sSysctlBucket::UnsafeNamespaced,
+        // Namespaced sysctls that are never in the Kubernetes safe allowlist.
+        "net.core.somaxconn" => classify_namespaced(None, None),
+        "net.ipv4.tcp_max_syn_backlog" => classify_namespaced(Some((4, 4)), None),
+        "net.ipv4.tcp_mtu_probing" | "net.ipv4.tcp_autocorking" => {
+            classify_namespaced(Some((4, 6)), None)
+        }
+        "net.ipv4.tcp_fastopen" => classify_namespaced(Some((4, 14)), None),
+        "net.ipv4.tcp_congestion_control" => classify_namespaced(Some((4, 15)), None),
 
         // Host-only (non-namespaced) sysctls and fail-closed default for unrecognized keys.
         _ => K8sSysctlBucket::HostOnly,
@@ -314,6 +300,10 @@ pub struct HostKernelCaps {
     /// Kernel version override; falls back to `resolved.host.kernel` if `None`.
     #[serde(default)]
     pub kernel: Option<Version>,
+    /// Native kernel base page size in bytes (e.g. `4096` on x86_64, `65536` on
+    /// 64 KiB-page arm64 nodes), used to convert `net.ipv4.udp_mem` to pages.
+    #[serde(default)]
+    pub page_size_bytes: Option<u64>,
     /// Live host `net.core.rmem_max` in bytes, if probed.
     #[serde(default)]
     pub live_rmem_max: Option<u64>,
@@ -341,6 +331,13 @@ impl HostKernelCaps {
         Self::detect_from_sysroot(Path::new("/"))
     }
 
+    /// Detect the running host's base kernel page size in bytes (from
+    /// `/proc/self/auxv` or `/proc/self/smaps`), if available.
+    #[must_use]
+    pub fn detect_page_size() -> Option<u64> {
+        detect_page_size_from_sysroot(Path::new("/"))
+    }
+
     /// Probe kernel capabilities from a mock or real Linux sysroot for
     /// deterministic testing (`#![forbid(unsafe_code)]`).
     #[must_use]
@@ -350,6 +347,7 @@ impl HostKernelCaps {
         let live_default_qdisc = read_trimmed(root.join("proc/sys/net/core/default_qdisc"));
         let osrelease = read_trimmed(root.join("proc/sys/kernel/osrelease"));
         let kernel = osrelease.as_deref().and_then(parse_kernel_version);
+        let page_size_bytes = detect_page_size_from_sysroot(root);
 
         let mut avail = read_trimmed(
             root.join("proc/sys/net/ipv4/tcp_available_congestion_control"),
@@ -377,6 +375,7 @@ impl HostKernelCaps {
 
         Self {
             kernel,
+            page_size_bytes,
             live_rmem_max,
             live_wmem_max,
             available_congestion_controls: avail,
@@ -384,6 +383,69 @@ impl HostKernelCaps {
             enforce_live_buffer_limits: false,
         }
     }
+}
+
+/// Detect the target Linux base page size in bytes safely without `unsafe` FFI:
+/// checks `KernelPageSize:` in `/proc/self/smaps` and `AT_PAGESZ` (tag `6`) in
+/// `/proc/self/auxv`.
+fn detect_page_size_from_sysroot(root: &Path) -> Option<u64> {
+    if let Ok(auxv) = fs::read(root.join("proc/self/auxv"))
+        && let Some(sz) = parse_auxv_page_size(&auxv)
+    {
+        return Some(sz);
+    }
+    if let Ok(smaps) = fs::read_to_string(root.join("proc/self/smaps"))
+        && let Some(sz) = parse_smaps_kernel_page_size(&smaps)
+    {
+        return Some(sz);
+    }
+    None
+}
+
+fn is_valid_page_size(bytes: u64) -> bool {
+    (MIN_PAGE_SIZE_BYTES..=MAX_PAGE_SIZE_BYTES).contains(&bytes) && bytes.is_power_of_two()
+}
+
+fn parse_auxv_page_size(bytes: &[u8]) -> Option<u64> {
+    const AT_PAGESZ: usize = 6;
+    const WORD: usize = std::mem::size_of::<usize>();
+    let pair_len = WORD * 2;
+    if bytes.len() < pair_len {
+        return None;
+    }
+    for chunk in bytes.chunks_exact(pair_len) {
+        let key = usize::from_ne_bytes(chunk[..WORD].try_into().ok()?);
+        let val = usize::from_ne_bytes(chunk[WORD..].try_into().ok()?);
+        if key == 0 {
+            break;
+        }
+        if key == AT_PAGESZ {
+            let sz = val as u64;
+            if is_valid_page_size(sz) {
+                return Some(sz);
+            }
+        }
+    }
+    None
+}
+
+fn parse_smaps_kernel_page_size(smaps: &str) -> Option<u64> {
+    for line in smaps.lines() {
+        if let Some(rest) = line.strip_prefix("KernelPageSize:") {
+            let mut parts = rest.split_whitespace();
+            let num: u64 = parts.next()?.parse().ok()?;
+            let unit = parts.next().unwrap_or("kB");
+            let bytes = match unit {
+                "kB" | "KiB" => num.checked_mul(1024)?,
+                "B" => num,
+                _ => continue,
+            };
+            if is_valid_page_size(bytes) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
 }
 
 fn read_trimmed(path: PathBuf) -> Option<String> {
@@ -448,7 +510,8 @@ pub struct DerivedOverrides {
     /// Override `net.ipv4.tcp_wmem` (`min`, `default`, `max`) in bytes.
     #[serde(default)]
     pub tcp_wmem: Option<[u64; 3]>,
-    /// Override `net.ipv4.udp_mem` (`min`, `pressure`, `max`) in 4 KiB pages.
+    /// Override `net.ipv4.udp_mem` (`min`, `pressure`, `max`) in native kernel
+    /// pages (see [`SysctlEmitOptions::target_page_size_bytes`]).
     #[serde(default)]
     pub udp_mem: Option<[u64; 3]>,
     /// Override `net.core.optmem_max` in bytes.
@@ -584,6 +647,12 @@ pub struct SysctlEmitOptions {
     /// Expected concurrent connections for `udp_mem` sizing and HTTP/2
     /// worst-case userspace buffering reports.
     pub expected_connections: u64,
+    /// Optional explicit target kernel base page size in bytes (e.g. `4096`
+    /// or `65536` for 64 KiB-page arm64 nodes) used to convert `net.ipv4.udp_mem`
+    /// byte budgets into native kernel pages when generating artifacts off-host.
+    /// When `None`, falls back to `host_caps.page_size_bytes` and then
+    /// [`DEFAULT_PAGE_SIZE_BYTES`] (4 KiB).
+    pub target_page_size_bytes: Option<u64>,
     /// Optional memory budget for worst-case HTTP/2 userspace buffering; emits
     /// a coherence warning if exceeded.
     pub h2_memory_budget_bytes: Option<u64>,
@@ -612,6 +681,7 @@ impl SysctlEmitOptions {
         Self {
             service: service.into(),
             expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+            target_page_size_bytes: None,
             h2_memory_budget_bytes: None,
             k8s_version: K8sVersion::DEFAULT,
             host_caps: HostKernelCaps::default(),
@@ -877,10 +947,24 @@ pub struct H2UserspaceBuffering {
     pub section: String,
     /// Expected concurrent connections.
     pub expected_connections: u64,
-    /// Effective per-connection initial window (bytes).
+    /// Effective worst-case per-connection window (bytes) used for budget
+    /// checks. When `initial_connection_window` is omitted and `adaptive` is
+    /// `false`, this uses the larger Hyper 1.13 client default (5 MiB) so
+    /// outbound budget warnings cannot be missed.
     pub connection_window_bytes: u64,
     /// `expected_connections.saturating_mul(connection_window_bytes)`.
     pub worst_case_bytes: u64,
+    /// Role-specific per-connection window for HTTP/2 servers (bytes).
+    pub server_connection_window_bytes: u64,
+    /// Role-specific per-connection window for HTTP/2 clients (bytes).
+    pub client_connection_window_bytes: u64,
+    /// Role-specific worst-case buffering for HTTP/2 servers (bytes).
+    pub server_worst_case_bytes: u64,
+    /// Role-specific worst-case buffering for HTTP/2 clients (bytes).
+    pub client_worst_case_bytes: u64,
+    /// `true` when `initial_connection_window` was explicitly set in the
+    /// profile (not adaptive and not falling back to Hyper defaults).
+    pub explicit_window: bool,
     /// `true` if `adaptive_window = true` (window grows dynamically up to
     /// hyper's adaptive cap rather than a fixed static ceiling).
     pub adaptive: bool,
@@ -915,6 +999,9 @@ pub struct SysctlPlan {
     pub k8s_version: K8sVersion,
     /// Target kernel version used for GSO/GRO & k8s checks, if known.
     pub target_kernel: Option<Version>,
+    /// Target kernel base page size in bytes used for `net.ipv4.udp_mem`
+    /// page conversion.
+    pub page_size_bytes: u64,
     /// Design-envelope BDP in bytes, if `[network]` was configured.
     pub bdp_bytes: Option<u64>,
     /// Ordered planned sysctl entries across all tiers.
@@ -941,9 +1028,9 @@ pub struct EmittedSysctlBundle {
     pub plan: SysctlPlan,
     /// Annotated `sysctl/99-<svc>.conf` content (`docs/design.md` §7.3).
     pub sysctl_conf: String,
-    /// Default Kubernetes `k8s-sysctls.yaml` pod manifest containing ONLY
-    /// Bucket 1 (`SafeNamespaced`) entries (with Bucket 2/3 clearly documented
-    /// in trailing comments).
+    /// Default Kubernetes `k8s-sysctls.yaml` Pod `securityContext`
+    /// strategic-merge patch containing ONLY Bucket 1 (`SafeNamespaced`)
+    /// entries (with Bucket 2/3 clearly documented in trailing comments).
     pub k8s_sysctls_yaml: String,
     /// Opt-in Kubernetes `k8s-unsafe-sysctls.yaml` surfacing Bucket 2
     /// (`UnsafeNamespaced`) entries with kubelet `allowedUnsafeSysctls`, if any
@@ -1019,6 +1106,19 @@ pub fn plan_sysctls(
         return Err(Error::InvalidOption {
             field: "expected_connections".to_owned(),
             reason: "expected_connections must be at least 1".to_owned(),
+        });
+    }
+
+    let page_size_bytes = options
+        .target_page_size_bytes
+        .or(options.host_caps.page_size_bytes)
+        .unwrap_or(DEFAULT_PAGE_SIZE_BYTES);
+    if !is_valid_page_size(page_size_bytes) {
+        return Err(Error::InvalidOption {
+            field: "target_page_size_bytes".to_owned(),
+            reason: format!(
+                "page size must be a power of two between {MIN_PAGE_SIZE_BYTES} and {MAX_PAGE_SIZE_BYTES} bytes, got {page_size_bytes}"
+            ),
         });
     }
 
@@ -1169,7 +1269,7 @@ pub fn plan_sysctls(
         ));
     }
 
-    // UDP memory limits (in 4 KiB pages) when QUIC endpoints are configured.
+    // UDP memory limits (in native kernel pages) when QUIC endpoints are configured.
     let udp_mem = options.derived_overrides.udp_mem.or_else(|| {
         if resolved.quinn.is_empty() {
             return None;
@@ -1190,10 +1290,13 @@ pub fn plan_sysctls(
             })
             .max()
             .unwrap_or(2 * 1024 * 1024);
-        let total_bytes = options.expected_connections.saturating_mul(per_conn_bytes);
-        let max_pages = (total_bytes / LINUX_PAGE_SIZE_BYTES).max(MIN_DERIVED_UDP_MEM_MAX_PAGES);
-        let pressure_pages = max_pages / 2;
-        let min_pages = max_pages / 4;
+        let total_bytes = options
+            .expected_connections
+            .saturating_mul(per_conn_bytes)
+            .max(MIN_DERIVED_UDP_MEM_MAX_BYTES);
+        let max_pages = total_bytes.div_ceil(page_size_bytes);
+        let pressure_pages = max_pages.div_ceil(2).max(1);
+        let min_pages = max_pages.div_ceil(4).max(1);
         Some([min_pages, pressure_pages, max_pages])
     });
 
@@ -1202,7 +1305,8 @@ pub fn plan_sysctls(
             errors.push(CoherenceError::InvalidSysctlValue {
                 key: "net.ipv4.udp_mem".to_owned(),
                 reason: format!(
-                    "requires 0 < min <= pressure <= max (in 4 KiB pages), got `{min} {pressure} {max}`"
+                    "requires 0 < min <= pressure <= max (in {} pages), got `{min} {pressure} {max}`",
+                    ByteSize::from_bytes(page_size_bytes)
                 ),
             });
         }
@@ -1213,7 +1317,8 @@ pub fn plan_sysctls(
             options.k8s_version,
             target_kernel.as_ref(),
             vec![format!(
-                "UDP memory thresholds in 4 KiB pages for ~{} expected QUIC connections",
+                "UDP memory thresholds in {} ({page_size_bytes}-byte) pages for ~{} expected QUIC connections",
+                ByteSize::from_bytes(page_size_bytes),
                 options.expected_connections
             )],
         ));
@@ -1652,17 +1757,29 @@ pub fn plan_sysctls(
         }
 
         // Report worst-case userspace buffering (expected_connections * connection_window).
-        // When adaptive_window = true, hyper's adaptive ceiling can grow up to 16 MiB
-        // (or use the HTTP/2 default 65,535 / 1 MiB when static is omitted).
-        const HYPER_DEFAULT_CONN_WINDOW: u64 = 1024 * 1024;
-        const HYPER_ADAPTIVE_MAX_WINDOW: u64 = 16 * 1024 * 1024;
-        let conn_win = if adaptive {
-            HYPER_ADAPTIVE_MAX_WINDOW
+        // When adaptive_window = true, hyper's adaptive ceiling can grow up to 16 MiB.
+        // When initial_connection_window is omitted and non-adaptive, hyper 1.13 defaults
+        // to 1 MiB for HTTP/2 servers and 5 MiB for HTTP/2 clients; use the larger client
+        // default for the advertised worst case so outbound budget warnings are never missed,
+        // while preserving both role-specific estimates.
+        let (explicit_window, server_win, client_win) = if adaptive {
+            (
+                false,
+                HYPER_ADAPTIVE_MAX_CONN_WINDOW_BYTES,
+                HYPER_ADAPTIVE_MAX_CONN_WINDOW_BYTES,
+            )
+        } else if let Some(ref cw) = h2.initial_connection_window {
+            (true, cw.value.effective, cw.value.effective)
         } else {
-            h2.initial_connection_window
-                .as_ref()
-                .map_or(HYPER_DEFAULT_CONN_WINDOW, |e| e.value.effective)
+            (
+                false,
+                HYPER_DEFAULT_SERVER_CONN_WINDOW_BYTES,
+                HYPER_DEFAULT_CLIENT_CONN_WINDOW_BYTES,
+            )
         };
+        let conn_win = server_win.max(client_win);
+        let server_worst_case_bytes = options.expected_connections.saturating_mul(server_win);
+        let client_worst_case_bytes = options.expected_connections.saturating_mul(client_win);
         let worst_case_bytes = options.expected_connections.saturating_mul(conn_win);
         if let Some(budget_bytes) = options.h2_memory_budget_bytes
             && worst_case_bytes > budget_bytes
@@ -1680,6 +1797,11 @@ pub fn plan_sysctls(
             expected_connections: options.expected_connections,
             connection_window_bytes: conn_win,
             worst_case_bytes,
+            server_connection_window_bytes: server_win,
+            client_connection_window_bytes: client_win,
+            server_worst_case_bytes,
+            client_worst_case_bytes,
+            explicit_window,
             adaptive,
         });
     }
@@ -1726,6 +1848,7 @@ pub fn plan_sysctls(
         service: options.service.clone(),
         k8s_version: options.k8s_version,
         target_kernel,
+        page_size_bytes,
         bdp_bytes: bdp,
         entries,
         k8s_safe_namespaced,

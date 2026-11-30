@@ -105,11 +105,8 @@ fn section_7_3_searched() -> SearchedSysctls {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct K8sPodPatch {
-    #[serde(rename = "apiVersion")]
-    api_version: String,
-    kind: String,
-    metadata: K8sMeta,
     spec: K8sPodSpec,
 }
 
@@ -119,6 +116,7 @@ struct K8sMeta {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct K8sPodSpec {
     #[serde(rename = "securityContext")]
     security_context: K8sSecurityContext,
@@ -270,12 +268,20 @@ fn k8s_three_bucket_yaml_validation_and_somaxconn_fixture() {
 
     let bundle = emit_bundle(&resolved, &opts).expect("emit");
 
-    // 1. Parse default k8s-sysctls.yaml with a real YAML parser.
+    // 1. Parse default k8s-sysctls.yaml as an explicit Pod securityContext strategic-merge patch
+    // (must NOT emit an incomplete standalone v1/Pod without spec.containers).
+    assert!(
+        !bundle.k8s_sysctls_yaml.contains("\nkind: Pod\n")
+            && !bundle.k8s_sysctls_yaml.contains("\napiVersion: v1\n"),
+        "k8s-sysctls.yaml must be a strategic-merge patch, not an incomplete standalone v1/Pod"
+    );
+    assert!(
+        bundle
+            .k8s_sysctls_yaml
+            .contains("kubectl patch pod <pod> --patch-file k8s-sysctls.yaml")
+    );
     let pod: K8sPodPatch =
-        serde_yaml_ng::from_str(&bundle.k8s_sysctls_yaml).expect("valid pod YAML");
-    assert_eq!(pod.api_version, "v1");
-    assert_eq!(pod.kind, "Pod");
-    assert_eq!(pod.metadata.name, "api-server");
+        serde_yaml_ng::from_str(&bundle.k8s_sysctls_yaml).expect("valid pod patch YAML");
 
     let safe_keys: Vec<&str> = pod
         .spec
@@ -376,17 +382,136 @@ fn k8s_three_bucket_yaml_validation_and_somaxconn_fixture() {
     assert!(!host_conf.contains("net.core.somaxconn"));
     assert!(!host_conf.contains("net.ipv4.tcp_rmem"));
 
-    // 4. Version-gating across Kubernetes versions & kernels.
+    // 4. Version-gating across Kubernetes versions & Linux kernel namespacing boundaries.
     let k68 = Version::new(6, 8, 0);
     let k414 = Version::new(4, 14, 0);
+    let k413 = Version::new(4, 13, 0);
+    let k44 = Version::new(4, 4, 0);
+    let k43 = Version::new(4, 3, 0);
+    let k315 = Version::new(3, 15, 0);
+
+    // Sufficiently new kernel + older Kubernetes => UnsafeNamespaced.
     assert_eq!(
         classify_k8s_sysctl("net.ipv4.tcp_rmem", K8sVersion::new(1, 31), Some(&k68)),
         K8sSysctlBucket::UnsafeNamespaced
     );
+    // Older kernel where sysctl is NOT namespaced => HostOnly (NEVER UnsafeNamespaced).
     assert_eq!(
         classify_k8s_sysctl("net.ipv4.tcp_rmem", K8sVersion::new(1, 32), Some(&k414)),
-        K8sSysctlBucket::UnsafeNamespaced
+        K8sSysctlBucket::HostOnly
     );
+    assert_eq!(
+        classify_k8s_sysctl("net.ipv4.tcp_wmem", K8sVersion::new(1, 32), Some(&k414)),
+        K8sSysctlBucket::HostOnly
+    );
+    assert_eq!(
+        classify_k8s_sysctl(
+            "net.ipv4.tcp_slow_start_after_idle",
+            K8sVersion::new(1, 37),
+            Some(&k414)
+        ),
+        K8sSysctlBucket::HostOnly
+    );
+    assert_eq!(
+        classify_k8s_sysctl(
+            "net.ipv4.tcp_congestion_control",
+            K8sVersion::new(1, 37),
+            Some(&k414)
+        ),
+        K8sSysctlBucket::HostOnly
+    );
+    assert_eq!(
+        classify_k8s_sysctl("net.ipv4.tcp_fastopen", K8sVersion::new(1, 37), Some(&k413)),
+        K8sSysctlBucket::HostOnly
+    );
+    assert_eq!(
+        classify_k8s_sysctl(
+            "net.ipv4.tcp_notsent_lowat",
+            K8sVersion::new(1, 37),
+            Some(&k44)
+        ),
+        K8sSysctlBucket::HostOnly
+    );
+    assert_eq!(
+        classify_k8s_sysctl(
+            "net.ipv4.tcp_fin_timeout",
+            K8sVersion::new(1, 32),
+            Some(&k44)
+        ),
+        K8sSysctlBucket::HostOnly
+    );
+    assert_eq!(
+        classify_k8s_sysctl(
+            "net.ipv4.tcp_keepalive_time",
+            K8sVersion::new(1, 32),
+            Some(&k44)
+        ),
+        K8sSysctlBucket::HostOnly
+    );
+    assert_eq!(
+        classify_k8s_sysctl(
+            "net.ipv4.tcp_mtu_probing",
+            K8sVersion::new(1, 32),
+            Some(&k44)
+        ),
+        K8sSysctlBucket::HostOnly
+    );
+    assert_eq!(
+        classify_k8s_sysctl(
+            "net.ipv4.tcp_syncookies",
+            K8sVersion::new(1, 32),
+            Some(&k44)
+        ),
+        K8sSysctlBucket::HostOnly
+    );
+    assert_eq!(
+        classify_k8s_sysctl(
+            "net.ipv4.tcp_max_syn_backlog",
+            K8sVersion::new(1, 32),
+            Some(&k43)
+        ),
+        K8sSysctlBucket::HostOnly
+    );
+    assert_eq!(
+        classify_k8s_sysctl(
+            "net.ipv4.ip_local_reserved_ports",
+            K8sVersion::new(1, 32),
+            Some(&k315)
+        ),
+        K8sSysctlBucket::HostOnly
+    );
+
+    // End-to-end check on kernel 4.14: tcp_rmem/tcp_wmem/tcp_congestion_control/
+    // tcp_slow_start_after_idle land in k8s-node-sysctls.yaml (HostOnly), NOT k8s-unsafe-sysctls.yaml.
+    let mut old_opts = SysctlEmitOptions::for_service("legacy-node");
+    old_opts.k8s_version = K8sVersion::new(1, 32);
+    old_opts.host_caps.kernel = Some(k414.clone());
+    old_opts.searched = section_7_3_searched();
+    let old_bundle = emit_bundle(&resolved, &old_opts).expect("emit on 4.14");
+    let old_unsafe: K8sUnsafeDoc =
+        serde_yaml_ng::from_str(old_bundle.k8s_unsafe_sysctls_yaml.as_deref().unwrap()).unwrap();
+    let old_cm: K8sConfigMap =
+        serde_yaml_ng::from_str(old_bundle.k8s_node_sysctls_yaml.as_deref().unwrap()).unwrap();
+    let old_host_conf = old_cm.data.get("99-legacy-node.host.conf").unwrap();
+    for key in [
+        "net.ipv4.tcp_rmem",
+        "net.ipv4.tcp_wmem",
+        "net.ipv4.tcp_congestion_control",
+        "net.ipv4.tcp_slow_start_after_idle",
+    ] {
+        assert!(
+            !old_unsafe
+                .kubelet_configuration
+                .allowed_unsafe_sysctls
+                .contains(&key.to_owned()),
+            "{key} is unnamespaced on 4.14 and must NOT be in k8s-unsafe-sysctls.yaml"
+        );
+        assert!(
+            old_host_conf.contains(key),
+            "{key} must be placed in k8s-node-sysctls.yaml on kernel 4.14"
+        );
+    }
+
     assert_eq!(
         classify_k8s_sysctl(
             "net.ipv4.tcp_notsent_lowat",
@@ -446,7 +571,7 @@ fn k8s_three_bucket_yaml_validation_and_somaxconn_fixture() {
         K8sSysctlBucket::SafeNamespaced
     );
 
-    // 5. Empty safe bucket still yields valid YAML with sysctls: [].
+    // 5. Empty safe bucket still yields valid patch YAML with sysctls: [].
     let min_profile = Profile::from_toml_str("schema_version = 2\n").unwrap();
     let min_resolved = min_profile.resolve(&linux_68_host()).unwrap();
     let mut min_opts = SysctlEmitOptions::for_service("minimal");
@@ -1021,4 +1146,254 @@ fn cli_explain_check_and_sysctl_end_to_end_and_cargo_subcommand_invocation() {
     assert_eq!(min_written.len(), 3);
     assert!(!direct_dir.join("k8s-node-sysctls.yaml").exists());
     assert!(!direct_dir.join("k8s-unsafe-sysctls.yaml").exists());
+}
+
+#[test]
+fn h2_multiline_section_name_cannot_break_out_of_sysctl_comment_or_md_table() {
+    let toml = r#"
+schema_version = 2
+[h2."grpc\nnet.ipv4.ip_forward = 1 | `evil`"]
+adaptive_window = false
+initial_connection_window = "2MiB"
+"#;
+    let profile = Profile::from_toml_str(toml).expect("valid TOML quoted key");
+    let resolved = profile.resolve(&linux_68_host()).unwrap();
+    let bundle = emit_bundle(&resolved, &SysctlEmitOptions::for_service("api-server")).unwrap();
+
+    // Must never break out of the `#` comment into an active sysctl directive.
+    assert!(
+        !bundle
+            .sysctl_conf
+            .lines()
+            .any(|l| l.trim_start().starts_with("net.ipv4.ip_forward")),
+        "multiline h2 section name broke out of sysctl.conf comment:\n{}",
+        bundle.sysctl_conf
+    );
+    let h2_lines: Vec<&str> = bundle
+        .sysctl_conf
+        .lines()
+        .filter(|l| l.starts_with("# h2."))
+        .collect();
+    assert_eq!(
+        h2_lines.len(),
+        1,
+        "expected a single comment line for the h2 section"
+    );
+    assert!(h2_lines[0].contains("grpc net.ipv4.ip_forward = 1"));
+
+    // Markdown table row in host-notes.md must stay on one line with escaped pipe.
+    let md_rows: Vec<&str> = bundle
+        .host_notes_md
+        .lines()
+        .filter(|l| l.starts_with("| `h2."))
+        .collect();
+    assert_eq!(md_rows.len(), 1);
+    assert!(md_rows[0].contains("\\|"));
+}
+
+#[test]
+fn udp_mem_scales_by_native_page_size_with_ceiling_division_and_cli_override() {
+    // Profile with small QUIC windows so the 256 MiB floor applies at low conns,
+    // plus a non-page-aligned case to exercise ceiling division.
+    let toml = r#"
+schema_version = 2
+[quinn.pub]
+receive_window = "1MiB"
+send_window = "1MiB"
+"#;
+    let profile = Profile::from_toml_str(toml).unwrap();
+    let resolved = profile.resolve(&linux_68_host()).unwrap();
+
+    // 1. 4 KiB pages at 10 conns -> hits 256 MiB floor -> 65,536 pages.
+    let mut opts_4k = SysctlEmitOptions::for_service("quic-x86");
+    opts_4k.expected_connections = 10;
+    opts_4k.target_page_size_bytes = Some(4096);
+    let b4k = emit_bundle(&resolved, &opts_4k).unwrap();
+    assert_eq!(b4k.plan.page_size_bytes, 4096);
+    let udp_4k = b4k
+        .plan
+        .entries
+        .iter()
+        .find(|e| e.key == "net.ipv4.udp_mem")
+        .unwrap();
+    assert_eq!(udp_4k.value, "16384 32768 65536");
+
+    // 2. 64 KiB arm64 pages at 10 conns -> same 256 MiB byte floor -> 4,096 pages (1/16th of 4 KiB count!).
+    let mut opts_64k = SysctlEmitOptions::for_service("quic-arm64");
+    opts_64k.expected_connections = 10;
+    opts_64k.target_page_size_bytes = Some(65_536);
+    let b64k = emit_bundle(&resolved, &opts_64k).unwrap();
+    assert_eq!(b64k.plan.page_size_bytes, 65_536);
+    let udp_64k = b64k
+        .plan
+        .entries
+        .iter()
+        .find(|e| e.key == "net.ipv4.udp_mem")
+        .unwrap();
+    assert_eq!(udp_64k.value, "1024 2048 4096");
+    assert!(b64k.sysctl_conf.contains("64KiB (65536-byte) pages"));
+    assert!(b64k.host_notes_md.contains("64KiB"));
+
+    // 3. Ceiling division check: 1000 conns * (256 KiB + 256 KiB + 1 B) > 512 MiB.
+    let odd_toml = r#"
+schema_version = 2
+[quinn.pub]
+receive_window = "262145B"
+send_window = "262144B"
+"#;
+    let odd_res = Profile::from_toml_str(odd_toml)
+        .unwrap()
+        .resolve(&linux_68_host())
+        .unwrap();
+    let mut opts_ceil = SysctlEmitOptions::for_service("quic-ceil");
+    opts_ceil.expected_connections = 1000;
+    opts_ceil.target_page_size_bytes = Some(65_536);
+    // total_bytes = 1000 * 524_289 = 524_289_000 B.
+    // 524_289_000 / 65_536 = 8000.015... -> ceil = 8001 pages (NOT 8000!).
+    let bceil = emit_bundle(&odd_res, &opts_ceil).unwrap();
+    let udp_ceil = bceil
+        .plan
+        .entries
+        .iter()
+        .find(|e| e.key == "net.ipv4.udp_mem")
+        .unwrap();
+    assert_eq!(udp_ceil.value, "2001 4001 8001");
+
+    // 4. Invalid target page sizes (non-power-of-two, too small, too large) are rejected.
+    for bad_pg in [0, 1024, 6000, 32 * 1024 * 1024] {
+        let mut bad = SysctlEmitOptions::for_service("quic-bad");
+        bad.target_page_size_bytes = Some(bad_pg);
+        assert!(
+            matches!(
+                plan_sysctls(&resolved, &bad),
+                Err(Error::InvalidOption { ref field, .. }) if field == "target_page_size_bytes"
+            ),
+            "page size {bad_pg} must be rejected"
+        );
+    }
+
+    // 5. Mock sysroot detection via /proc/self/auxv (AT_PAGESZ=6) and /proc/self/smaps fallback.
+    let auxv_dir = TempDir::new().unwrap();
+    fs::create_dir_all(auxv_dir.path().join("proc/self")).unwrap();
+    let mut auxv_bytes = Vec::new();
+    auxv_bytes.extend_from_slice(&6usize.to_ne_bytes()); // AT_PAGESZ
+    auxv_bytes.extend_from_slice(&65_536usize.to_ne_bytes());
+    auxv_bytes.extend_from_slice(&0usize.to_ne_bytes()); // AT_NULL
+    auxv_bytes.extend_from_slice(&0usize.to_ne_bytes());
+    fs::write(auxv_dir.path().join("proc/self/auxv"), auxv_bytes).unwrap();
+    let caps_auxv = HostKernelCaps::detect_from_sysroot(auxv_dir.path());
+    assert_eq!(caps_auxv.page_size_bytes, Some(65_536));
+
+    let smaps_dir = TempDir::new().unwrap();
+    fs::create_dir_all(smaps_dir.path().join("proc/self")).unwrap();
+    fs::write(
+        smaps_dir.path().join("proc/self/smaps"),
+        "00400000-00401000 r--p 00000000 00:00 0\nKernelPageSize:       64 kB\n",
+    )
+    .unwrap();
+    let caps_smaps = HostKernelCaps::detect_from_sysroot(smaps_dir.path());
+    assert_eq!(caps_smaps.page_size_bytes, Some(65_536));
+
+    // 6. CLI `--page-size 64KiB` override works on both `check` and `sysctl`.
+    let prof_path = auxv_dir.path().join("quic.toml");
+    fs::write(&prof_path, toml).unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "sysctl",
+            "--profile",
+            prof_path.to_str().unwrap(),
+            "--service",
+            "quic-arm64",
+            "--expected-conns",
+            "10",
+            "--page-size",
+            "64KiB",
+        ],
+        &mut out,
+        &mut err,
+    )
+    .expect("cli sysctl --page-size 64KiB");
+    let conf_out = String::from_utf8(out).unwrap();
+    assert!(conf_out.contains("net.ipv4.udp_mem = 1024 2048 4096"));
+}
+
+#[test]
+fn h2_omitted_connection_window_uses_conservative_client_default_and_reports_both_roles() {
+    let toml = r#"
+schema_version = 2
+[h2.outbound]
+adaptive_window = false
+tcp_nodelay = true
+"#;
+    let profile = Profile::from_toml_str(toml).unwrap();
+    let resolved = profile.resolve(&linux_68_host()).unwrap();
+
+    // 100 conns with 200 MiB budget:
+    //   - Hyper server default (1 MiB): 100 MiB <= 200 MiB
+    //   - Hyper client default (5 MiB): 500 MiB > 200 MiB  <-- MUST trigger warning!
+    let mut opts = SysctlEmitOptions::for_service("client-svc");
+    opts.expected_connections = 100;
+    opts.h2_memory_budget_bytes = Some(200 * 1024 * 1024);
+
+    let bundle = emit_bundle(&resolved, &opts).unwrap();
+    assert_eq!(bundle.plan.coherence.h2_userspace_buffers.len(), 1);
+    let buf = &bundle.plan.coherence.h2_userspace_buffers[0];
+    assert!(!buf.adaptive);
+    assert!(!buf.explicit_window);
+    assert_eq!(buf.server_connection_window_bytes, 1024 * 1024);
+    assert_eq!(buf.client_connection_window_bytes, 5 * 1024 * 1024);
+    assert_eq!(buf.server_worst_case_bytes, 100 * 1024 * 1024);
+    assert_eq!(buf.client_worst_case_bytes, 500 * 1024 * 1024);
+    assert_eq!(buf.connection_window_bytes, 5 * 1024 * 1024);
+    assert_eq!(buf.worst_case_bytes, 500 * 1024 * 1024);
+
+    assert!(
+        bundle.plan.coherence.warnings.iter().any(|w| matches!(
+            w,
+            CoherenceWarning::H2UserspaceMemoryExceedsBudget {
+                section,
+                worst_case_bytes,
+                ..
+            } if section == "outbound" && *worst_case_bytes == 500 * 1024 * 1024
+        )),
+        "expected budget warning using 5 MiB client default (500 MiB > 200 MiB)"
+    );
+
+    // Both client and server role defaults appear in 99-<svc>.conf and host-notes.md.
+    assert!(bundle.sysctl_conf.contains("client default"));
+    assert!(bundle.sysctl_conf.contains("server default"));
+    assert!(bundle.host_notes_md.contains("(client)"));
+    assert!(bundle.host_notes_md.contains("(server)"));
+
+    // Also verify CLI `check` text output prints both client and server estimates.
+    let dir = TempDir::new().unwrap();
+    let prof_path = dir.path().join("h2.toml");
+    fs::write(&prof_path, toml).unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "check",
+            "--profile",
+            prof_path.to_str().unwrap(),
+            "--service",
+            "client-svc",
+            "--expected-conns",
+            "100",
+            "--h2-memory-budget",
+            "200MiB",
+        ],
+        &mut out,
+        &mut err,
+    )
+    .expect("check succeeds with advisory budget warning");
+    let stdout_str = String::from_utf8(out).unwrap();
+    let stderr_str = String::from_utf8(err).unwrap();
+    assert!(stdout_str.contains("client default"));
+    assert!(stdout_str.contains("server default"));
+    assert!(stderr_str.contains("exceeds configured budget"));
 }

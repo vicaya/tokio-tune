@@ -104,6 +104,11 @@ pub struct CheckArgs {
     #[arg(long, default_value_t = DEFAULT_EXPECTED_CONNECTIONS)]
     pub expected_conns: u64,
 
+    /// Optional explicit target kernel base page size for `net.ipv4.udp_mem`
+    /// page conversion (e.g. `"4KiB"` or `"64KiB"` for 64 KiB-page arm64 nodes).
+    #[arg(long)]
+    pub page_size: Option<ByteSize>,
+
     /// Optional memory budget for worst-case HTTP/2 userspace buffering (e.g. `"512MiB"`).
     #[arg(long)]
     pub h2_memory_budget: Option<ByteSize>,
@@ -146,6 +151,11 @@ pub struct SysctlArgs {
     /// Expected concurrent connections for `udp_mem` and HTTP/2 memory reports.
     #[arg(long, default_value_t = DEFAULT_EXPECTED_CONNECTIONS)]
     pub expected_conns: u64,
+
+    /// Optional explicit target kernel base page size for `net.ipv4.udp_mem`
+    /// page conversion (e.g. `"4KiB"` or `"64KiB"` for 64 KiB-page arm64 nodes).
+    #[arg(long)]
+    pub page_size: Option<ByteSize>,
 
     /// Optional memory budget for worst-case HTTP/2 userspace buffering (e.g. `"512MiB"`).
     #[arg(long)]
@@ -277,13 +287,17 @@ fn run_check<W1: Write, W2: Write>(
     let mut host_caps = if args.check_host {
         HostKernelCaps::detect()
     } else {
-        HostKernelCaps::default()
+        HostKernelCaps {
+            page_size_bytes: HostKernelCaps::detect_page_size(),
+            ..HostKernelCaps::default()
+        }
     };
     host_caps.enforce_live_buffer_limits = args.check_host;
 
     let mut opts = SysctlEmitOptions::for_service(args.service);
     opts.k8s_version = args.k8s_version;
     opts.expected_connections = args.expected_conns;
+    opts.target_page_size_bytes = args.page_size.map(ByteSize::as_bytes);
     opts.h2_memory_budget_bytes = args.h2_memory_budget.map(ByteSize::as_bytes);
     opts.host_caps = host_caps;
     opts.searched = searched;
@@ -295,10 +309,11 @@ fn run_check<W1: Write, W2: Write>(
     } else {
         writeln!(
             stdout,
-            "Profile check for `{}` (host class: {}, k8s {})",
+            "Profile check for `{}` (host class: {}, k8s {}, page size {})",
             plan.service,
             resolved.host.class_id(),
-            plan.k8s_version
+            plan.k8s_version,
+            ByteSize::from_bytes(plan.page_size_bytes),
         )?;
         writeln!(
             stdout,
@@ -309,14 +324,28 @@ fn run_check<W1: Write, W2: Write>(
             plan.k8s_host_only.len(),
         )?;
         for buf in &plan.coherence.h2_userspace_buffers {
-            writeln!(
-                stdout,
-                "  h2.{} worst-case userspace buffering: {} ({} conns × {})",
-                buf.section,
-                ByteSize::from_bytes(buf.worst_case_bytes),
-                buf.expected_connections,
-                ByteSize::from_bytes(buf.connection_window_bytes),
-            )?;
+            if !buf.adaptive && !buf.explicit_window {
+                writeln!(
+                    stdout,
+                    "  h2.{} worst-case userspace buffering: {} client default ({} conns × {}) / {} server default ({} conns × {})",
+                    buf.section,
+                    ByteSize::from_bytes(buf.client_worst_case_bytes),
+                    buf.expected_connections,
+                    ByteSize::from_bytes(buf.client_connection_window_bytes),
+                    ByteSize::from_bytes(buf.server_worst_case_bytes),
+                    buf.expected_connections,
+                    ByteSize::from_bytes(buf.server_connection_window_bytes),
+                )?;
+            } else {
+                writeln!(
+                    stdout,
+                    "  h2.{} worst-case userspace buffering: {} ({} conns × {})",
+                    buf.section,
+                    ByteSize::from_bytes(buf.worst_case_bytes),
+                    buf.expected_connections,
+                    ByteSize::from_bytes(buf.connection_window_bytes),
+                )?;
+            }
         }
         for warning in &plan.coherence.warnings {
             writeln!(stderr, "warning: {warning}")?;
@@ -348,7 +377,10 @@ fn run_sysctl<W1: Write, W2: Write>(
     let mut host_caps = if args.check_host {
         HostKernelCaps::detect()
     } else {
-        HostKernelCaps::default()
+        HostKernelCaps {
+            page_size_bytes: HostKernelCaps::detect_page_size(),
+            ..HostKernelCaps::default()
+        }
     };
     // During emission, live host rmem_max/wmem_max shortfalls are advisory warnings
     // because the emitted 99-<svc>.conf is what updates them.
@@ -357,6 +389,7 @@ fn run_sysctl<W1: Write, W2: Write>(
     let mut opts = SysctlEmitOptions::for_service(args.service);
     opts.k8s_version = args.k8s_version;
     opts.expected_connections = args.expected_conns;
+    opts.target_page_size_bytes = args.page_size.map(ByteSize::as_bytes);
     opts.h2_memory_budget_bytes = args.h2_memory_budget.map(ByteSize::as_bytes);
     opts.host_caps = host_caps;
     opts.searched = searched;
