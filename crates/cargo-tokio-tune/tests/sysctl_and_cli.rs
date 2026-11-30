@@ -268,20 +268,30 @@ fn k8s_three_bucket_yaml_validation_and_somaxconn_fixture() {
 
     let bundle = emit_bundle(&resolved, &opts).expect("emit");
 
-    // 1. Parse default k8s-sysctls.yaml as an explicit Pod securityContext strategic-merge patch
-    // (must NOT emit an incomplete standalone v1/Pod without spec.containers).
+    // 1. Parse default k8s-sysctls.yaml as an explicit PodSpec securityContext fragment
+    // (must NOT emit an incomplete standalone v1/Pod without spec.containers, and must NOT
+    // suggest patching immutable spec.securityContext.sysctls on a running Pod).
     assert!(
         !bundle.k8s_sysctls_yaml.contains("\nkind: Pod\n")
             && !bundle.k8s_sysctls_yaml.contains("\napiVersion: v1\n"),
-        "k8s-sysctls.yaml must be a strategic-merge patch, not an incomplete standalone v1/Pod"
+        "k8s-sysctls.yaml must be a PodSpec fragment, not an incomplete standalone v1/Pod"
+    );
+    assert!(
+        !bundle.k8s_sysctls_yaml.contains("kubectl patch pod"),
+        "Pod spec.securityContext.sysctls is immutable; must not recommend `kubectl patch pod`"
     );
     assert!(
         bundle
             .k8s_sysctls_yaml
-            .contains("kubectl patch pod <pod> --patch-file k8s-sysctls.yaml")
+            .contains("spec.template.spec.securityContext")
+    );
+    assert!(
+        bundle
+            .k8s_sysctls_yaml
+            .contains("merge `spec.securityContext` into your Pod spec before `kubectl apply`")
     );
     let pod: K8sPodPatch =
-        serde_yaml_ng::from_str(&bundle.k8s_sysctls_yaml).expect("valid pod patch YAML");
+        serde_yaml_ng::from_str(&bundle.k8s_sysctls_yaml).expect("valid pod fragment YAML");
 
     let safe_keys: Vec<&str> = pod
         .spec
@@ -395,6 +405,30 @@ fn k8s_three_bucket_yaml_validation_and_somaxconn_fixture() {
         classify_k8s_sysctl("net.ipv4.tcp_rmem", K8sVersion::new(1, 31), Some(&k68)),
         K8sSysctlBucket::UnsafeNamespaced
     );
+    // Unknown kernel (e.g. off-host non-Linux generation) MUST fail closed to HostOnly
+    // for every kernel-gated sysctl until --target-kernel is verified!
+    for key in [
+        "net.ipv4.tcp_rmem",
+        "net.ipv4.tcp_wmem",
+        "net.ipv4.tcp_slow_start_after_idle",
+        "net.ipv4.tcp_congestion_control",
+        "net.ipv4.tcp_fastopen",
+        "net.ipv4.tcp_notsent_lowat",
+        "net.ipv4.tcp_fin_timeout",
+        "net.ipv4.tcp_keepalive_time",
+        "net.ipv4.tcp_mtu_probing",
+        "net.ipv4.tcp_syncookies",
+        "net.ipv4.tcp_max_syn_backlog",
+        "net.ipv4.ip_local_reserved_ports",
+        "net.ipv4.ip_unprivileged_port_start",
+    ] {
+        assert_eq!(
+            classify_k8s_sysctl(key, K8sVersion::new(1, 37), None),
+            K8sSysctlBucket::HostOnly,
+            "{key} must fail closed to HostOnly when target kernel is unknown"
+        );
+    }
+
     // Older kernel where sysctl is NOT namespaced => HostOnly (NEVER UnsafeNamespaced).
     assert_eq!(
         classify_k8s_sysctl("net.ipv4.tcp_rmem", K8sVersion::new(1, 32), Some(&k414)),
@@ -485,7 +519,7 @@ fn k8s_three_bucket_yaml_validation_and_somaxconn_fixture() {
     // tcp_slow_start_after_idle land in k8s-node-sysctls.yaml (HostOnly), NOT k8s-unsafe-sysctls.yaml.
     let mut old_opts = SysctlEmitOptions::for_service("legacy-node");
     old_opts.k8s_version = K8sVersion::new(1, 32);
-    old_opts.host_caps.kernel = Some(k414.clone());
+    old_opts.target_kernel = Some(k414.clone());
     old_opts.searched = section_7_3_searched();
     let old_bundle = emit_bundle(&resolved, &old_opts).expect("emit on 4.14");
     let old_unsafe: K8sUnsafeDoc =
@@ -511,6 +545,40 @@ fn k8s_three_bucket_yaml_validation_and_somaxconn_fixture() {
             "{key} must be placed in k8s-node-sysctls.yaml on kernel 4.14"
         );
     }
+
+    // End-to-end check when host kernel is unknown (e.g. off-host non-Linux build):
+    // tcp_rmem/tcp_wmem stay out of k8s-sysctls.yaml until target_kernel is specified.
+    let mut unknown_host = linux_68_host();
+    unknown_host.kernel = None;
+    let unknown_resolved = profile.resolve(&unknown_host).unwrap();
+    let mut unk_opts = SysctlEmitOptions::for_service("off-host");
+    unk_opts.k8s_version = K8sVersion::new(1, 32);
+    let unk_bundle = emit_bundle(&unknown_resolved, &unk_opts).unwrap();
+    let unk_pod: K8sPodPatch = serde_yaml_ng::from_str(&unk_bundle.k8s_sysctls_yaml).unwrap();
+    let unk_safe_keys: Vec<&str> = unk_pod
+        .spec
+        .security_context
+        .sysctls
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(unk_safe_keys, vec!["net.ipv4.ip_local_port_range"]);
+    assert!(unk_bundle.k8s_sysctls_yaml.contains("--target-kernel"));
+    assert!(unk_bundle.host_notes_md.contains("--target-kernel"));
+    // Supplying target_kernel = Some(6.8.0) restores tcp_rmem/tcp_wmem into SafeNamespaced!
+    unk_opts.target_kernel = Some(k68.clone());
+    let targeted_bundle = emit_bundle(&unknown_resolved, &unk_opts).unwrap();
+    let targeted_pod: K8sPodPatch =
+        serde_yaml_ng::from_str(&targeted_bundle.k8s_sysctls_yaml).unwrap();
+    let targeted_safe: Vec<&str> = targeted_pod
+        .spec
+        .security_context
+        .sysctls
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(targeted_safe.contains(&"net.ipv4.tcp_rmem"));
+    assert!(targeted_safe.contains(&"net.ipv4.tcp_wmem"));
 
     assert_eq!(
         classify_k8s_sysctl(
@@ -542,7 +610,7 @@ fn k8s_three_bucket_yaml_validation_and_somaxconn_fixture() {
         classify_k8s_sysctl(
             "net.ipv4.ip_unprivileged_port_start",
             K8sVersion::new(1, 22),
-            None
+            Some(&k68)
         ),
         K8sSysctlBucket::SafeNamespaced
     );
@@ -1396,4 +1464,190 @@ tcp_nodelay = true
     assert!(stdout_str.contains("client default"));
     assert!(stdout_str.contains("server default"));
     assert!(stderr_str.contains("exceeds configured budget"));
+}
+
+#[test]
+fn h2_omitted_non_adaptive_windows_warn_when_below_network_bdp() {
+    // 80ms * 1Gbit ~= 10 MB BDP > Hyper 1.13 defaults (1 MiB server / 2 MiB stream / 5 MiB client conn).
+    let toml = r#"
+schema_version = 2
+[network]
+target_rtt = "80ms"
+target_bandwidth = "1Gbit"
+
+[h2.default_static]
+adaptive_window = false
+tcp_nodelay = true
+
+[h2.default_implicit]
+tcp_nodelay = true
+
+[h2.adaptive_ok]
+adaptive_window = true
+"#;
+    let profile = Profile::from_toml_str(toml).unwrap();
+    let resolved = profile.resolve(&linux_68_host()).unwrap();
+    let bundle = emit_bundle(&resolved, &SysctlEmitOptions::for_service("wan-h2")).unwrap();
+
+    for sec in ["default_static", "default_implicit"] {
+        assert!(
+            bundle.plan.coherence.warnings.iter().any(|w| matches!(
+                w,
+                CoherenceWarning::H2WindowBelowBdp {
+                    section,
+                    field: "initial_stream_window",
+                    is_default: true,
+                    ..
+                } if section == sec
+            )),
+            "expected default initial_stream_window BDP warning for h2.{sec}"
+        );
+        assert!(
+            bundle.plan.coherence.warnings.iter().any(|w| matches!(
+                w,
+                CoherenceWarning::H2WindowBelowBdp {
+                    section,
+                    field: "initial_connection_window",
+                    is_default: true,
+                    ..
+                } if section == sec
+            )),
+            "expected default initial_connection_window BDP warning for h2.{sec}"
+        );
+    }
+
+    // Adaptive section must NOT emit BDP window warnings.
+    assert!(
+        !bundle.plan.coherence.warnings.iter().any(|w| matches!(
+            w,
+            CoherenceWarning::H2WindowBelowBdp { section, .. } if section == "adaptive_ok"
+        )),
+        "adaptive H2 section should not warn about static window below BDP"
+    );
+    assert!(bundle.sysctl_conf.contains("Hyper defaults:"));
+
+    // Small LAN BDP (1ms * 1Gbit = 125 KB < 1 MiB default) must NOT warn.
+    let lan_toml = r#"
+schema_version = 2
+[network]
+target_rtt = "1ms"
+target_bandwidth = "1Gbit"
+
+[h2.lan_ok]
+adaptive_window = false
+"#;
+    let lan_res = Profile::from_toml_str(lan_toml)
+        .unwrap()
+        .resolve(&linux_68_host())
+        .unwrap();
+    let lan_bundle = emit_bundle(&lan_res, &SysctlEmitOptions::for_service("lan-h2")).unwrap();
+    assert!(
+        !lan_bundle
+            .plan
+            .coherence
+            .warnings
+            .iter()
+            .any(|w| matches!(w, CoherenceWarning::H2WindowBelowBdp { .. })),
+        "1 MiB Hyper defaults exceed 125 KB LAN BDP and should not warn"
+    );
+}
+
+#[test]
+fn cli_target_kernel_controls_k8s_classification_and_rejects_invalid_values() {
+    let dir = TempDir::new().unwrap();
+    let prof_path = dir.path().join("profile.toml");
+    fs::write(&prof_path, DESIGN_DOC_PROFILE).unwrap();
+
+    // --target-kernel 4.14 pushes tcp_rmem/tcp_wmem into HostOnly (k8s-node-sysctls.yaml).
+    let out_414 = dir.path().join("out-414");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "sysctl",
+            "--profile",
+            prof_path.to_str().unwrap(),
+            "--service",
+            "legacy-svc",
+            "--k8s-version",
+            "1.32",
+            "--target-kernel",
+            "4.14",
+            "--out-dir",
+            out_414.to_str().unwrap(),
+        ],
+        &mut out,
+        &mut err,
+    )
+    .expect("sysctl --target-kernel 4.14");
+    let pod_414: K8sPodPatch =
+        serde_yaml_ng::from_str(&fs::read_to_string(out_414.join("k8s-sysctls.yaml")).unwrap())
+            .unwrap();
+    assert!(
+        !pod_414
+            .spec
+            .security_context
+            .sysctls
+            .iter()
+            .any(|s| s.name == "net.ipv4.tcp_rmem"),
+        "tcp_rmem must not be in k8s-sysctls.yaml for --target-kernel 4.14"
+    );
+
+    // --target-kernel 6.8 places tcp_rmem/tcp_wmem into SafeNamespaced (k8s-sysctls.yaml).
+    let out_68 = dir.path().join("out-68");
+    out.clear();
+    err.clear();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "sysctl",
+            "--profile",
+            prof_path.to_str().unwrap(),
+            "--service",
+            "modern-svc",
+            "--k8s-version",
+            "1.32",
+            "--target-kernel",
+            "6.8.0-generic",
+            "--out-dir",
+            out_68.to_str().unwrap(),
+        ],
+        &mut out,
+        &mut err,
+    )
+    .expect("sysctl --target-kernel 6.8.0-generic");
+    let pod_68: K8sPodPatch =
+        serde_yaml_ng::from_str(&fs::read_to_string(out_68.join("k8s-sysctls.yaml")).unwrap())
+            .unwrap();
+    assert!(
+        pod_68
+            .spec
+            .security_context
+            .sysctls
+            .iter()
+            .any(|s| s.name == "net.ipv4.tcp_rmem")
+    );
+
+    // Invalid --target-kernel values fail argument parsing cleanly.
+    for bad in ["abc", "0.1", "6", "6.8.0.1", "6.8foo"] {
+        let mut o = Vec::new();
+        let mut e = Vec::new();
+        assert!(
+            run_with_args(
+                [
+                    "cargo-tokio-tune",
+                    "check",
+                    "--profile",
+                    prof_path.to_str().unwrap(),
+                    "--target-kernel",
+                    bad,
+                ],
+                &mut o,
+                &mut e,
+            )
+            .is_err(),
+            "invalid --target-kernel `{bad}` must fail"
+        );
+    }
 }

@@ -49,8 +49,14 @@ pub const DEFAULT_DERIVED_OPTMEM_MAX_BYTES: u64 = 65_536;
 /// Hyper 1.13 default HTTP/2 server initial connection window (1 MiB).
 pub const HYPER_DEFAULT_SERVER_CONN_WINDOW_BYTES: u64 = 1024 * 1024;
 
+/// Hyper 1.13 default HTTP/2 server initial stream window (1 MiB).
+pub const HYPER_DEFAULT_SERVER_STREAM_WINDOW_BYTES: u64 = 1024 * 1024;
+
 /// Hyper 1.13 default HTTP/2 client initial connection window (5 MiB).
 pub const HYPER_DEFAULT_CLIENT_CONN_WINDOW_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Hyper 1.13 default HTTP/2 client initial stream window (2 MiB).
+pub const HYPER_DEFAULT_CLIENT_STREAM_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Hyper 1.13 adaptive HTTP/2 BDP flow-control ceiling (`BDP_LIMIT`, 16 MiB).
 pub const HYPER_ADAPTIVE_MAX_CONN_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
@@ -217,12 +223,14 @@ impl FromStr for K8sVersion {
 ///
 /// Separates **Linux kernel namespacing** from the **Kubernetes safe sysctl
 /// allowlist** (<https://kubernetes.io/docs/tasks/administer-cluster/sysctl-cluster/>):
-/// - If a known kernel version is older than the Linux version that namespaced
-///   a sysctl, it is classified as [`K8sSysctlBucket::HostOnly`] because even
-///   kubelet `allowedUnsafeSysctls` cannot set unnamespaced sysctls in a Pod.
-/// - Once namespaced by the target kernel, keys in the target Kubernetes
-///   version's safe allowlist map to [`K8sSysctlBucket::SafeNamespaced`], and
-///   all other namespaced keys map to [`K8sSysctlBucket::UnsafeNamespaced`].
+/// - If a sysctl requires a minimum Linux kernel version for namespacing and
+///   the target kernel version is unknown (`None`) or older than that minimum,
+///   it fails closed to [`K8sSysctlBucket::HostOnly`] because even kubelet
+///   `allowedUnsafeSysctls` cannot set unnamespaced sysctls in a Pod.
+/// - Once namespacing is verified on the target kernel, keys in the target
+///   Kubernetes version's safe allowlist map to
+///   [`K8sSysctlBucket::SafeNamespaced`], and all other namespaced keys map to
+///   [`K8sSysctlBucket::UnsafeNamespaced`].
 /// - Non-namespaced and unrecognized keys fail closed to
 ///   [`K8sSysctlBucket::HostOnly`].
 #[must_use]
@@ -233,10 +241,11 @@ pub fn classify_k8s_sysctl(
 ) -> K8sSysctlBucket {
     let classify_namespaced =
         |min_kernel: Option<(u64, u64)>, min_safe_k8s: Option<K8sVersion>| -> K8sSysctlBucket {
-            if let (Some(min_k), Some(k)) = (min_kernel, kernel)
-                && (k.major, k.minor) < min_k
-            {
-                return K8sSysctlBucket::HostOnly;
+            if let Some(min_k) = min_kernel {
+                match kernel {
+                    Some(k) if (k.major, k.minor) >= min_k => {}
+                    _ => return K8sSysctlBucket::HostOnly,
+                }
             }
             match min_safe_k8s {
                 Some(min_k8s) if k8s >= min_k8s => K8sSysctlBucket::SafeNamespaced,
@@ -458,17 +467,61 @@ fn read_u64(path: PathBuf) -> Option<u64> {
     read_trimmed(path)?.parse::<u64>().ok()
 }
 
-fn parse_kernel_version(raw: &str) -> Option<Version> {
-    let prefix: String = raw
-        .trim()
+/// Parse a target Linux kernel version string (e.g. `"6.8"`, `"6.8.0"`,
+/// `"5.15.0-100-generic"`) for off-host CLI targeting.
+pub fn parse_target_kernel(raw: &str) -> Result<Version, Error> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let prefix: String = trimmed
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
-    let mut parts = prefix.split('.');
-    let major: u64 = parts.next()?.parse().ok()?;
-    let minor: u64 = parts.next().unwrap_or("0").parse().ok()?;
-    let patch: u64 = parts.next().unwrap_or("0").parse().ok()?;
-    Some(Version::new(major, minor, patch))
+    if prefix.is_empty() {
+        return Err(Error::InvalidOption {
+            field: "target_kernel".to_owned(),
+            reason: format!("expected `<major>.<minor>[.<patch>]`, got `{raw}`"),
+        });
+    }
+    let remainder = &trimmed[prefix.len()..];
+    if !remainder.is_empty() && !remainder.starts_with('-') && !remainder.starts_with('+') {
+        return Err(Error::InvalidOption {
+            field: "target_kernel".to_owned(),
+            reason: format!("unexpected trailing characters in kernel version `{raw}`"),
+        });
+    }
+    let parts: Vec<&str> = prefix.split('.').collect();
+    if parts.len() < 2 || parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
+        return Err(Error::InvalidOption {
+            field: "target_kernel".to_owned(),
+            reason: format!("expected `<major>.<minor>[.<patch>]`, got `{raw}`"),
+        });
+    }
+    let major: u64 = parts[0].parse().map_err(|_| Error::InvalidOption {
+        field: "target_kernel".to_owned(),
+        reason: format!("invalid kernel major version in `{raw}`"),
+    })?;
+    let minor: u64 = parts[1].parse().map_err(|_| Error::InvalidOption {
+        field: "target_kernel".to_owned(),
+        reason: format!("invalid kernel minor version in `{raw}`"),
+    })?;
+    let patch: u64 = if parts.len() == 3 {
+        parts[2].parse().map_err(|_| Error::InvalidOption {
+            field: "target_kernel".to_owned(),
+            reason: format!("invalid kernel patch version in `{raw}`"),
+        })?
+    } else {
+        0
+    };
+    if major == 0 {
+        return Err(Error::InvalidOption {
+            field: "target_kernel".to_owned(),
+            reason: "kernel major version must be >= 1".to_owned(),
+        });
+    }
+    Ok(Version::new(major, minor, patch))
+}
+
+fn parse_kernel_version(raw: &str) -> Option<Version> {
+    parse_target_kernel(raw).ok()
 }
 
 fn discover_tcp_cc_modules(content: &str) -> Vec<String> {
@@ -656,6 +709,11 @@ pub struct SysctlEmitOptions {
     /// Optional memory budget for worst-case HTTP/2 userspace buffering; emits
     /// a coherence warning if exceeded.
     pub h2_memory_budget_bytes: Option<u64>,
+    /// Optional explicit target Linux kernel version (e.g. `6.8.0`) for
+    /// off-host artifact generation. When `None`, falls back to
+    /// `host_caps.kernel` and then `resolved.host.kernel`; if still unknown,
+    /// kernel-gated Kubernetes sysctls fail closed to [`K8sSysctlBucket::HostOnly`].
+    pub target_kernel: Option<Version>,
     /// Target Kubernetes version for safe vs unsafe namespaced sysctl split.
     pub k8s_version: K8sVersion,
     /// Optional host kernel capabilities used for §7.2 checks.
@@ -683,6 +741,7 @@ impl SysctlEmitOptions {
             expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
             target_page_size_bytes: None,
             h2_memory_budget_bytes: None,
+            target_kernel: None,
             k8s_version: K8sVersion::DEFAULT,
             host_caps: HostKernelCaps::default(),
             derived_overrides: DerivedOverrides::default(),
@@ -824,17 +883,22 @@ pub enum CoherenceWarning {
         /// Configured qdisc, if any.
         configured_qdisc: Option<String>,
     },
-    /// An `[h2.<name>]` static window is smaller than `[network]` BDP, capping
-    /// per-stream or per-connection throughput at the design envelope.
+    /// An `[h2.<name>]` static window (explicit or Hyper default) is smaller
+    /// than `[network]` BDP, capping per-stream or per-connection throughput at
+    /// the design envelope.
     H2WindowBelowBdp {
         /// `[h2.<name>]` section name.
         section: String,
         /// `"initial_stream_window"` or `"initial_connection_window"`.
         field: &'static str,
-        /// Effective window size in bytes.
+        /// Effective window size in bytes (for omitted defaults, the smallest
+        /// Hyper 1.13 role default).
         window_bytes: u64,
         /// Design-envelope BDP in bytes.
         bdp_bytes: u64,
+        /// `true` when the profile omitted the field and the check evaluated
+        /// Hyper's built-in non-adaptive defaults.
+        is_default: bool,
     },
     /// Worst-case HTTP/2 userspace buffering exceeds the configured memory
     /// budget.
@@ -893,12 +957,30 @@ impl fmt::Display for CoherenceWarning {
                 field,
                 window_bytes,
                 bdp_bytes,
-            } => write!(
-                f,
-                "h2.{section}.{field} = {} ({window_bytes} B) is below design-envelope BDP {} ({bdp_bytes} B) and will cap throughput (note: h2 windows live in userspace and are intentionally not compared with tcp_rmem)",
-                ByteSize::from_bytes(*window_bytes),
-                ByteSize::from_bytes(*bdp_bytes),
-            ),
+                is_default,
+            } => {
+                if *is_default {
+                    let client_default = if *field == "initial_stream_window" {
+                        HYPER_DEFAULT_CLIENT_STREAM_WINDOW_BYTES
+                    } else {
+                        HYPER_DEFAULT_CLIENT_CONN_WINDOW_BYTES
+                    };
+                    write!(
+                        f,
+                        "h2.{section}.{field} is omitted (Hyper defaults: {} server / {} client) and falls below design-envelope BDP {} ({bdp_bytes} B), capping throughput (note: h2 windows live in userspace and are intentionally not compared with tcp_rmem)",
+                        ByteSize::from_bytes(*window_bytes),
+                        ByteSize::from_bytes(client_default),
+                        ByteSize::from_bytes(*bdp_bytes),
+                    )
+                } else {
+                    write!(
+                        f,
+                        "h2.{section}.{field} = {} ({window_bytes} B) is below design-envelope BDP {} ({bdp_bytes} B) and will cap throughput (note: h2 windows live in userspace and are intentionally not compared with tcp_rmem)",
+                        ByteSize::from_bytes(*window_bytes),
+                        ByteSize::from_bytes(*bdp_bytes),
+                    )
+                }
+            }
             Self::H2UserspaceMemoryExceedsBudget {
                 section,
                 expected_connections,
@@ -1123,9 +1205,9 @@ pub fn plan_sysctls(
     }
 
     let target_kernel = options
-        .host_caps
-        .kernel
+        .target_kernel
         .clone()
+        .or_else(|| options.host_caps.kernel.clone())
         .or_else(|| resolved.host.kernel.clone());
     let bdp = resolved.network.map(|n| n.bdp_bytes());
 
@@ -1734,24 +1816,31 @@ pub fn plan_sysctls(
     for (section, h2) in &resolved.h2 {
         let adaptive = h2.adaptive_window == Some(true);
         if !adaptive && let Some(bdp_bytes) = bdp {
-            if let Some(ref sw) = h2.initial_stream_window
-                && sw.value.effective < bdp_bytes
-            {
+            let (stream_win, stream_is_default) = match h2.initial_stream_window {
+                Some(ref sw) => (sw.value.effective, false),
+                None => (HYPER_DEFAULT_SERVER_STREAM_WINDOW_BYTES, true),
+            };
+            if stream_win < bdp_bytes {
                 warnings.push(CoherenceWarning::H2WindowBelowBdp {
                     section: section.clone(),
                     field: "initial_stream_window",
-                    window_bytes: sw.value.effective,
+                    window_bytes: stream_win,
                     bdp_bytes,
+                    is_default: stream_is_default,
                 });
             }
-            if let Some(ref cw) = h2.initial_connection_window
-                && cw.value.effective < bdp_bytes
-            {
+
+            let (conn_win_for_bdp, conn_is_default) = match h2.initial_connection_window {
+                Some(ref cw) => (cw.value.effective, false),
+                None => (HYPER_DEFAULT_SERVER_CONN_WINDOW_BYTES, true),
+            };
+            if conn_win_for_bdp < bdp_bytes {
                 warnings.push(CoherenceWarning::H2WindowBelowBdp {
                     section: section.clone(),
                     field: "initial_connection_window",
-                    window_bytes: cw.value.effective,
+                    window_bytes: conn_win_for_bdp,
                     bdp_bytes,
+                    is_default: conn_is_default,
                 });
             }
         }

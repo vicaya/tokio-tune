@@ -11,8 +11,10 @@ use tokio_tune::{ByteSize, Profile, ProfileSource};
 
 use crate::sysctl::{
     DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError, HostKernelCaps, K8sVersion,
-    SearchedSysctls, SysctlEmitOptions, emit_bundle, plan_sysctls, write_bundle,
+    SearchedSysctls, SysctlEmitOptions, emit_bundle, parse_target_kernel, plan_sysctls,
+    write_bundle,
 };
+use semver::Version;
 
 /// Errors returned by CLI execution.
 #[derive(Debug, thiserror::Error)]
@@ -100,6 +102,11 @@ pub struct CheckArgs {
     #[arg(long, default_value_t = K8sVersion::DEFAULT)]
     pub k8s_version: K8sVersion,
 
+    /// Optional explicit target Linux kernel version (e.g. `"6.8"` or `"5.15.0"`)
+    /// for off-host artifact generation and Kubernetes namespacing checks.
+    #[arg(long, value_parser = parse_target_kernel)]
+    pub target_kernel: Option<Version>,
+
     /// Expected concurrent connections for `udp_mem` and HTTP/2 memory reports.
     #[arg(long, default_value_t = DEFAULT_EXPECTED_CONNECTIONS)]
     pub expected_conns: u64,
@@ -147,6 +154,11 @@ pub struct SysctlArgs {
     /// Target Kubernetes version (`<major>.<minor>`) for safe sysctl allowlist.
     #[arg(long, default_value_t = K8sVersion::DEFAULT)]
     pub k8s_version: K8sVersion,
+
+    /// Optional explicit target Linux kernel version (e.g. `"6.8"` or `"5.15.0"`)
+    /// for off-host artifact generation and Kubernetes namespacing checks.
+    #[arg(long, value_parser = parse_target_kernel)]
+    pub target_kernel: Option<Version>,
 
     /// Expected concurrent connections for `udp_mem` and HTTP/2 memory reports.
     #[arg(long, default_value_t = DEFAULT_EXPECTED_CONNECTIONS)]
@@ -296,6 +308,7 @@ fn run_check<W1: Write, W2: Write>(
 
     let mut opts = SysctlEmitOptions::for_service(args.service);
     opts.k8s_version = args.k8s_version;
+    opts.target_kernel = args.target_kernel;
     opts.expected_connections = args.expected_conns;
     opts.target_page_size_bytes = args.page_size.map(ByteSize::as_bytes);
     opts.h2_memory_budget_bytes = args.h2_memory_budget.map(ByteSize::as_bytes);
@@ -388,6 +401,7 @@ fn run_sysctl<W1: Write, W2: Write>(
 
     let mut opts = SysctlEmitOptions::for_service(args.service);
     opts.k8s_version = args.k8s_version;
+    opts.target_kernel = args.target_kernel;
     opts.expected_connections = args.expected_conns;
     opts.target_page_size_bytes = args.page_size.map(ByteSize::as_bytes);
     opts.h2_memory_budget_bytes = args.h2_memory_budget.map(ByteSize::as_bytes);

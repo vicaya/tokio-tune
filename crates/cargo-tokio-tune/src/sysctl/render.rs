@@ -213,14 +213,14 @@ fn write_tier_section(
     }
 }
 
-/// Render the default Kubernetes `k8s-sysctls.yaml` strategic-merge patch
+/// Render the default Kubernetes `k8s-sysctls.yaml` PodSpec fragment
 /// containing ONLY Bucket 1 (`SafeNamespaced`) sysctls under
 /// `spec.securityContext.sysctls`.
 ///
-/// This is an explicit workload patch intended to be merged into an existing
-/// Pod (`kubectl patch pod <pod> --patch-file k8s-sysctls.yaml`) or Deployment
-/// pod template (`spec.template.spec.securityContext`), NOT a standalone
-/// `v1/Pod` manifest.
+/// Kubernetes treats `Pod.spec.securityContext.sysctls` as immutable after Pod
+/// creation, so this fragment MUST be merged into a Pod manifest before
+/// creation or into a controller's `spec.template.spec.securityContext`
+/// (Deployment, StatefulSet, DaemonSet) to roll out replacement Pods.
 ///
 /// Bucket 2 (`UnsafeNamespaced`) and Bucket 3 (`HostOnly`) sysctls are NEVER
 /// placed in the active YAML document; they are summarized in trailing comments
@@ -230,16 +230,28 @@ pub fn render_k8s_sysctls_yaml(plan: &SysctlPlan) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# Kubernetes safe namespaced sysctls strategic-merge patch for `{}` (target Kubernetes {}).",
+        "# Kubernetes safe namespaced sysctls PodSpec fragment for `{}` (target Kubernetes {}).",
         plan.service, plan.k8s_version
     );
     out.push_str(
-        "# Workload patch only (NOT a standalone v1/Pod manifest); merge into an existing Pod or Deployment pod template:\n",
+        "# Pod `spec.securityContext.sysctls` is immutable after creation (NOT a standalone v1/Pod manifest;\n",
     );
-    out.push_str("#   - Pod:        kubectl patch pod <pod> --patch-file k8s-sysctls.yaml\n");
+    out.push_str("# do not patch an existing Pod directly). Apply before creation or via a controller rollout:\n");
+    out.push_str("#   - Pod manifest: merge `spec.securityContext` into your Pod spec before `kubectl apply`\n");
     out.push_str(
-        "#   - Deployment: merge `spec.securityContext` into `spec.template.spec.securityContext`\n",
+        "#   - Deployment / StatefulSet / DaemonSet: merge `spec.securityContext` into `spec.template.spec.securityContext`\n",
     );
+    out.push_str(
+        "#     (e.g. via Kustomize, Helm values, or `kubectl patch deployment <name>` to roll out replacement Pods)\n",
+    );
+    if plan.target_kernel.is_none() {
+        out.push_str(
+            "# Note: target Linux kernel version is unknown, so kernel-gated sysctls were conservatively\n",
+        );
+        out.push_str(
+            "# placed in k8s-node-sysctls.yaml (HostOnly). Pass `--target-kernel <major.minor>` for off-host targeting.\n",
+        );
+    }
     out.push_str(
         "# Contains ONLY safe namespaced sysctls allowed by default in pod securityContext.\n",
     );
@@ -372,6 +384,10 @@ pub fn render_host_notes_md(resolved: &ResolvedProfile, plan: &SysctlPlan) -> St
     }
     if let Some(ref k) = plan.target_kernel {
         let _ = writeln!(out, "- **Target kernel:** `{k}`");
+    } else {
+        out.push_str(
+            "- **Target kernel:** unknown (kernel-gated Kubernetes sysctls defaulted to `HostOnly`; pass `--target-kernel <major.minor>` for off-host targeting)\n",
+        );
     }
     let _ = writeln!(
         out,
@@ -485,7 +501,7 @@ pub fn render_host_notes_md(resolved: &ResolvedProfile, plan: &SysctlPlan) -> St
     out.push_str("## Kubernetes deployment summary\n\n");
     let _ = writeln!(
         out,
-        "- **Safe namespaced (`k8s-sysctls.yaml` Pod `securityContext` patch):** {} sysctl(s) — safe by default on Kubernetes {}.",
+        "- **Safe namespaced (`k8s-sysctls.yaml` PodSpec `securityContext` fragment):** {} sysctl(s) — safe by default on Kubernetes {}; merge before Pod creation or into a controller's `spec.template.spec.securityContext`.",
         plan.k8s_safe_namespaced.len(),
         plan.k8s_version
     );
