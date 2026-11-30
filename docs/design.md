@@ -585,9 +585,11 @@ RTTs are illustrative; the harness measures them. Several hub topologies (for ex
 [lightsail]
 enabled        = false
 role_arn       = "arn:aws:iam::123456789012:role/tokio-tune-lightsail"
-budget_usd     = 25            # hard cap for the whole run: the plan job sums every topology's estimate
-                               # and aborts if the total exceeds it; each job gets an allocation (§10.6)
-ttl            = "4h"          # janitor deletes anything older, by Lightsail's createdAt (not by tags)
+budget_usd     = 25            # preflight cap on *estimated* spend for the whole run (summed across
+                               # topologies); not a real-time billing cutoff (§10.5, §10.7)
+ttl            = "4h"          # max instance lifetime; janitor deletes by Lightsail's createdAt (§10.5)
+max_egress_gb  = 200           # hard traffic cap for the run, split per job by lightsail-plan (§10.5)
+# dedicated_account_id = "123456789012"  # opt-in: enables age-only janitor sweep after STS check (§10.5)
 blueprint      = "ubuntu_24_04"
 ip_address_type = "dualstack"
 
@@ -653,10 +655,15 @@ clients = [
   - The OIDC trust policy's `sub` pins that environment, so pull-request runs can't assume the role, approved or not.
   - Lightsail jobs build their binaries from the trusted ref in the same run, never from pull-request artifacts.
   - Pull requests run only the free tier. A change gets real-path testing after it merges.
-- **Limits are enforced outside the job**, so a misbehaving run is still bounded:
-  - Account-level Lightsail instance quotas sized to the largest topology matrix, where Service Quotas allows lowering them. Otherwise the Budgets action below is the backstop.
-  - An AWS Budgets **action**, not just an alert, that attaches a deny policy for `lightsail:CreateInstances` to the role when the monthly `tokio-tune` budget is exceeded.
-  - A janitor that deletes by Lightsail's own `createdAt` and the configured `ttl`. In the dedicated account it deletes any instance older than `ttl`, so it never relies on tags the creator chose. The janitor runs from the default branch with a separate delete-only role.
+- **Limits and cleanup outside the job:**
+  - **Preflight estimate vs. actual exposure.** `budget_usd` is a preflight cap on *estimated* spend, not a real-time billing cutoff. An AWS Budgets **action** that attaches a deny policy for `lightsail:CreateInstances` to the role when the monthly `tokio-tune` budget is exceeded evaluates **delayed billing data** (hours behind usage). While billing data catches up, running workflows can still incur charges, and denying future `CreateInstances` calls does not stop existing instances or halt their data transfer. Treat the Budgets action as a delayed monthly circuit breaker against runaway repeat runs, not a per-run hard cap.
+  - **Operational bounds on actual exposure** are sized and enforced independently of the monthly budget action:
+    - **Runtime:** per-job `timeout-minutes` plus the janitor's `ttl` cap how long any instance can stay billed.
+    - **Instance count & bundle:** fixed topology definitions in the default branch plus account-level Lightsail instance quotas sized to the largest topology matrix (where Service Quotas allows lowering them).
+    - **Traffic / data transfer:** `max_egress_gb` is split across topologies by `lightsail-plan` and enforced as a hard cap on total bytes transferred (client + server) by the loadgen and harness, alongside firewall rules that restrict traffic to the known client IPs — keeping egress bounded even on already-running nodes.
+  - **Janitor (default branch, separate delete-only role), scoped by account mode.** In both modes age is measured from Lightsail's own `createdAt` + `ttl`, never from a creator-supplied `expires_at` tag:
+    - *Shared account (default, `dedicated_account_id` unset):* deletes only instances that carry `tokio-tune=true` **and** have `createdAt + ttl < now`. The janitor's IAM role enforces `"aws:ResourceTag/tokio-tune": "true"` on `lightsail:DeleteInstance`, so unrelated instances in the account can never be deleted.
+    - *Dedicated account (opt-in):* age-only deletion (`createdAt + ttl < now`, ignoring tags) is enabled **only** when `dedicated_account_id` is explicitly configured, and the janitor verifies `sts:GetCallerIdentity` returns that exact account ID before sweeping (aborting on any mismatch).
 
 - **Tags on every node**: `tokio-tune=true`, `run_id`, `topology`, `expires_at`.
 - **SSH without stored secrets.** The job generates an ephemeral client keypair **and** an ephemeral host keypair, and injects both via `user-data`. The runner then connects with `StrictHostKeyChecking=yes` against the known host key. No Lightsail key pairs are used and nothing is persisted.
@@ -701,11 +708,11 @@ flowchart TD
     RP --> CAL["calibrate<br/>measured path stats → updated netem scenarios"]
     RP --> EMIT["emit + summary + PR"]
     CAL --> EMIT
-    JAN["janitor.yml (cron hourly, default branch, delete-only role)<br/>delete instances where createdAt + ttl < now"] -.-> RP
+    JAN["janitor.yml (cron hourly, default branch, delete-only role)<br/>createdAt + ttl < now (tagged + IAM-gated; age-only if verified dedicated account)"] -.-> RP
 ```
 
-- **Spend is capped for the whole matrix, before anything is provisioned.** Parallel topology jobs can each fit under `budget_usd` while together exceeding it. So a `lightsail-plan` job sums the estimates of **all** topologies (instances × hours + egress beyond allowance, with a safety margin) and skips the tier if the total exceeds `budget_usd`. It writes the total and each job's allocation to the job summary, which is what the `aws-lightsail` approver sees. Each topology job re-estimates with live `get-bundles` prices and aborts before `create-instances` if it would exceed **its allocation**. Allocations sum to at most the approved total. `lightsail-plan` only needs read-only pricing (`GetBundles`, `GetRegions`), through a separate role that isn't bound to the protected environment and has no create or delete rights.
-- **Teardown and limits run four ways:** a teardown step in each job (`if: always()`, which also runs on cancel), the hourly **janitor** (by `createdAt`, not tags), account instance quotas, and an AWS Budgets **action** that denies further `CreateInstances` once the `tokio-tune` budget is exceeded (§10.5).
+- **Estimated spend is capped for the whole matrix before anything is provisioned.** Parallel topology jobs can each fit under `budget_usd` while together exceeding it. So a `lightsail-plan` job sums the estimates of **all** topologies (instances × hours + egress beyond allowance, with a safety margin) and skips the tier if the total exceeds `budget_usd`. It writes the total and each job's cost and egress allocations to the job summary, which is what the `aws-lightsail` approver sees. Each topology job re-estimates with live `get-bundles` prices and aborts before `create-instances` if it would exceed **its allocation** (allocations sum to at most the approved total). `lightsail-plan` only needs read-only pricing (`GetBundles`, `GetRegions`), through a separate role that isn't bound to the protected environment and has no create or delete rights. Because `budget_usd` is a preflight cap on *estimated* spend, actual exposure is bounded independently by job timeouts, instance quotas, loadgen egress caps, and the janitor (§10.5).
+- **Teardown and limits:** a teardown step in each job (`if: always()`, which also runs on cancel), the hourly **janitor** (`createdAt + ttl < now` plus `tokio-tune=true` enforced in its IAM role by default; age-only only after verifying an explicitly configured `dedicated_account_id`), operational bounds (job timeouts, instance quotas, loadgen traffic caps), and a delayed monthly AWS Budgets **action** that denies new `CreateInstances` calls as a circuit breaker against repeat runs (§10.5).
 - **Decision rule in `emit`:** a candidate that regresses on **any** real path (by the same TOST/CPU/health guards) is downgraded, even if it won in the free tier. Real paths have veto power.
 - **Netem calibration:** `emit` proposes updated `[[scenario]]` values (delay, jitter, loss distribution, rate) from measured paths and adds them to the same PR. Future free-tier runs then get more realistic.
 
@@ -826,5 +833,5 @@ adaptive_window = [true, false]
 5. **Runner budget:** public repo (free standard + ARM runners) or private (minutes billed; larger runners available)? This sets default shard counts.
 6. **`tokio_unstable`:** acceptable in tuning builds only, so the probe gets richer metrics and LIFO can be searched?
 7. **Lightsail topology:** which server regions match your real deployments, and which client regions represent your real cross-region callers?
-8. **Lightsail spend:** what's an acceptable per-run cap (the default `budget_usd = 25` is illustrative), and who should approve the `aws-lightsail` environment?
+8. **Lightsail spend:** what's an acceptable per-run preflight cap on estimated spend (the default `budget_usd = 25` is illustrative), and who should approve the `aws-lightsail` environment?
 9. **Lightsail role:** should Lightsail stay **confirm-only**, or also run a small search on host-only knobs (`rmem_max`, qdisc/CC) where netem is least trustworthy?
