@@ -437,9 +437,9 @@ impl GrpcDriver {
                         .unwrap_or(raw_host);
                     let port = uri.port_u16().unwrap_or(80);
                     let stream = TcpStream::connect((host, port)).await?;
-                    if let Some(nodelay) = tcp_nodelay {
-                        stream.set_nodelay(nodelay)?;
-                    }
+                    // Preserve Tonic's default `TCP_NODELAY = true` when the selected
+                    // `[h2]` section omits `tcp_nodelay`, while honoring explicit `false`.
+                    stream.set_nodelay(tcp_nodelay.unwrap_or(true))?;
                     Ok::<_, io::Error>(TokioIo::new(BoundedGrpcIo {
                         inner: stream,
                         state,

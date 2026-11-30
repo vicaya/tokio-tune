@@ -566,12 +566,14 @@ impl Workload for Http1Driver {
             };
 
             // Use the exact serialized request bytes written on the socket (capturing
-            // Hyper's `Content-Length` header on POST as well as request line, Host, and CRLFs).
-            let tx_bytes = io_state
-                .req_raw_tx
-                .load(Ordering::Relaxed)
-                .max(est_tx_bytes)
-                .min(tx_max);
+            // both compact GET requests without overestimate and POST `Content-Length`),
+            // falling back to `est_tx_bytes` only if no raw bytes were observed.
+            let raw_tx = io_state.req_raw_tx.load(Ordering::Relaxed);
+            let tx_bytes = if raw_tx > 0 {
+                raw_tx.min(tx_max)
+            } else {
+                est_tx_bytes.min(tx_max)
+            };
 
             let status = resp.status();
             let resp_header_bytes = http1_head_bytes(resp.headers());
@@ -627,13 +629,14 @@ impl Workload for Http1Driver {
                 }
             };
             // Charge the complete raw HTTP/1.1 request TX and response RX bytes on
-            // the socket (capturing POST `Content-Length`, arbitrary status-line
+            // the socket (exact serialized GET/POST request, arbitrary status-line
             // reason phrases, raw whitespace, 1xx heads, chunk framing/trailers, and body).
-            let tx_bytes = io_state
-                .req_raw_tx
-                .load(Ordering::Relaxed)
-                .max(tx_bytes)
-                .min(tx_max);
+            let raw_tx = io_state.req_raw_tx.load(Ordering::Relaxed);
+            let tx_bytes = if raw_tx > 0 {
+                raw_tx.min(tx_max)
+            } else {
+                tx_bytes
+            };
             let raw_rx = io_state.req_raw_rx.load(Ordering::Relaxed);
             let rx_bytes = total_header_bytes
                 .saturating_add(body.len() as u64)

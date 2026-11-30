@@ -663,10 +663,8 @@ pub async fn run_load(
                 Duration::try_from_secs_f64((seq as f64) / config.rate_rps)
             }
             ArrivalMode::Poisson => {
-                if seq > 0 {
-                    let u = poisson_rng.f64().clamp(1e-12, 1.0 - 1e-12);
-                    poisson_offset_secs += -u.ln() / config.rate_rps;
-                }
+                let u = poisson_rng.f64().clamp(1e-12, 1.0 - 1e-12);
+                poisson_offset_secs += -u.ln() / config.rate_rps;
                 Duration::try_from_secs_f64(poisson_offset_secs)
             }
         };

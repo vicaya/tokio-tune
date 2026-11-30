@@ -2291,3 +2291,117 @@ async fn grpc_1xx_informational_frames_are_charged_and_bounded() {
     );
     flood_srv.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http1_get_exact_tx_and_poisson_first_arrival_sampled() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Astra 4739939904: Completed HTTP/1.1 GET must report exact raw bytes written
+    //    on the socket (not inflated by the conservative error-path estimate).
+    let get_raw_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let get_rx_clone = Arc::clone(&get_raw_received);
+    let get_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let get_addr = get_listener.local_addr().unwrap();
+    let get_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = get_listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = stream.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            get_rx_clone.store(buf.len(), Ordering::Release);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    let mut get_cfg = Http1DriverConfig::new(get_addr);
+    get_cfg.path_template = "/healthz".to_owned();
+    get_cfg.connections = 1;
+    let get_driver = Http1Driver::connect(get_cfg)
+        .await
+        .expect("connect get raw srv");
+    let get_out = get_driver.execute(1).await;
+    assert!(get_out.ok, "GET failed: {get_out:?}");
+    let observed_get_tx = get_raw_received.load(Ordering::Acquire) as u64;
+    assert_eq!(
+        get_out.bytes_tx, observed_get_tx,
+        "HTTP/1.1 GET bytes_tx ({}) must equal exact raw bytes received by server ({observed_get_tx})",
+        get_out.bytes_tx
+    );
+    let _ = get_srv.await;
+
+    // 2. Codex 4739952330: Homogeneous Poisson process MUST sample the first arrival
+    //    exponentially instead of forcing seq=0 at t=0. At rate=1 rps over 5ms,
+    //    E[N(T)] = 0.005 so P(N=0) ~= 99.5% (zero arrivals on almost every seed).
+    let stub = Arc::new(MockWorkload {
+        name: "fast".to_owned(),
+        est_bytes: 128,
+        tx: 64,
+        rx: 64,
+        delay: Duration::ZERO,
+        ok: true,
+        calls: Arc::new(AtomicU64::new(0)),
+    });
+    let mut zero_count = 0usize;
+    for seed in 1u64..=10 {
+        let mut p_cfg = LoadConfig::new(1.0, Duration::from_millis(5));
+        p_cfg.arrival = ArrivalMode::Poisson;
+        p_cfg.warmup = Duration::ZERO;
+        p_cfg.seed = seed;
+        let rep = run_load(
+            p_cfg,
+            vec![WeightedWorkload::new(1.0, Arc::clone(&stub) as _)],
+        )
+        .await
+        .expect("poisson low-rate run");
+        if rep.aggregate.scheduled == 0 {
+            zero_count += 1;
+        }
+    }
+    assert!(
+        zero_count >= 8,
+        "Poisson 1 rps over 5ms must usually have 0 arrivals when seq=0 is sampled exponentially (got {zero_count}/10 zero-arrival runs)"
+    );
+
+    // 3. Astra 4739939911: GrpcDriver with a profile whose [h2] section omits `tcp_nodelay`
+    //    still connects and completes RPCs cleanly with Tonic's default `TCP_NODELAY = true`.
+    let server = RefServerHandle::start(RefServerConfig::ephemeral_loopback())
+        .await
+        .expect("start ref-server");
+    let profile_no_nodelay = tokio_tune::Profile::from_toml_str(
+        r#"
+schema_version = 2
+[meta]
+generated_by = "nodelay-default-test"
+[network]
+target_rtt = "2ms"
+target_bandwidth = "1Gbit"
+[h2.grpc]
+adaptive_window = true
+"#,
+    )
+    .expect("parse profile without tcp_nodelay");
+    let mut g_cfg = GrpcDriverConfig::new(
+        format!("http://{}", server.ready_info().grpc_addr),
+        "api.V1/Get",
+    );
+    g_cfg.connections = 1;
+    g_cfg.profile = Some((profile_no_nodelay, "grpc".to_owned()));
+    let g_driver = GrpcDriver::connect(g_cfg).await.expect("connect grpc");
+    let g_out = g_driver.execute(1).await;
+    assert!(
+        g_out.ok,
+        "gRPC call with omitted tcp_nodelay failed: {g_out:?}"
+    );
+    server.shutdown().await;
+}
