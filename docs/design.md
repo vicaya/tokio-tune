@@ -475,7 +475,7 @@ jobs:
 | Kernel/network knobs, buffer coherence, CC choice, WAN scenarios | ✅ mostly |
 | Micro scheduler knobs (`event_interval`, LIFO, `max_io_events_per_tick`) | 🟡 direction usually holds; magnitude varies |
 | CPU-vendor deltas (Intel vs AMD vs ARM) | 🟡 same micro-arch family only |
-| Topology (`worker_threads`, `endpoints`, separate runtimes) at 2 server cores | ❌ re-confirm on prod-shaped larger GitHub-hosted runners, or on self-hosted runners in a **separate default-branch-only workflow** (`workflow_dispatch`/`schedule` + protected environment; **never** add self-hosted labels to the `pull_request`-triggered workflow, since fork PRs touching `tuning/**` run `cargo build` / `build.rs` and would gain code execution on a persistent host) |
+| Topology (`worker_threads`, `endpoints`, separate runtimes) at 2 server cores | ❌ re-confirm on prod-shaped larger GitHub-hosted runners, or on self-hosted runners in a **separate default-branch-only workflow** (`workflow_dispatch`/`schedule` + protected environment; **never** add self-hosted labels to the `pull_request`-triggered workflow, since fork PRs touching `tuning/**` run `cargo build` / `build.rs` and would gain code execution on a persistent host). Enforce that separation on the runner side too: restrict the self-hosted runner group to the specific confirmation workflow at the protected default-branch ref so no other workflow in the repo can schedule jobs onto it; where runner-group workflow restrictions are unavailable, place the self-hosted runner in a separate trusted repository with no PR workloads |
 
 ### 9.6 Workflow summary (rendered by `cargo tokio-tune summary`)
 
