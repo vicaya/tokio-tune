@@ -20,8 +20,9 @@
 # changes (scripts/ci/docs-only.sh) still counts as at SHA: CI skips the
 # coverage job for those, so these are the newest figures it will get. A
 # branch that no longer exists on the remote counts as superseded; a
-# remote that can't be queried (network or authentication failure) is an
-# error, so a transient failure never silently keeps stale badges.
+# remote that can't be queried, or a new tip that can't be fetched
+# (network or authentication failure), is an error, so a transient failure
+# never silently keeps stale badges.
 #
 # Every publication is generated on top of the current tip of the badges
 # branch and pushed with a plain fast-forward. If the push is rejected
@@ -45,8 +46,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 # Exits 0 (nothing to do) unless the source branch on the remote still
 # points at the commit these figures were measured at, or has moved past
-# it only by documentation changes. Exits 1 if the remote can't be queried:
-# only a successful, empty answer means the branch is gone.
+# it only by documentation changes. Exits 1 if the remote can't be queried
+# or its new tip can't be fetched: only a successful, empty answer means the
+# branch is gone.
 source_is_current() {
     if ! refs=$(git ls-remote "$remote" "refs/heads/$branch"); then
         echo "publish-badges: could not query $remote for $branch; not publishing" >&2
@@ -56,13 +58,22 @@ source_is_current() {
     if [ "$current" = "$source_sha" ]; then
         return 0
     fi
-    if [ -n "$current" ] &&
-        git -c maintenance.auto=false -c gc.auto=0 fetch -q --depth=1 --no-write-fetch-head "$remote" "$current" 2>/dev/null &&
-        sh "$here/docs-only.sh" "$source_sha" "$current" >/dev/null; then
+    if [ -z "$current" ]; then
+        echo "publish-badges: $branch advanced from $source_sha to nothing (branch gone); superseded, not publishing"
+        exit 0
+    fi
+    # The tip must be fetched to tell a docs-only advance (publish: CI skips
+    # coverage for it, so nothing else will) from a real one (superseded),
+    # so failing to fetch it is an error, not "superseded".
+    if ! git -c maintenance.auto=false -c gc.auto=0 fetch -q --depth=1 --no-write-fetch-head "$remote" "$current"; then
+        echo "publish-badges: could not fetch $current ($branch) from $remote; not publishing" >&2
+        exit 1
+    fi
+    if sh "$here/docs-only.sh" "$source_sha" "$current" >/dev/null; then
         echo "publish-badges: $branch advanced from $source_sha to $current by documentation changes only; publishing"
         return 0
     fi
-    echo "publish-badges: $branch advanced from $source_sha to ${current:-nothing (branch gone)}; superseded, not publishing"
+    echo "publish-badges: $branch advanced from $source_sha to $current; superseded, not publishing"
     exit 0
 }
 source_is_current
