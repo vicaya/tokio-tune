@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![doc = include_str!("../../../README.md")]
+#![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", env!("CARGO_PKG_README")))]
 
 #[cfg(test)]
 mod tests {
