@@ -55,6 +55,16 @@ pub enum Error {
         source: tonic::transport::Error,
     },
 
+    /// Destination URI uses a scheme (such as `https`) that requires caller-configured
+    /// TLS rather than the plaintext [`endpoint`] convenience constructor.
+    #[error("unsupported tonic endpoint scheme `{scheme}`: {reason}")]
+    UnsupportedScheme {
+        /// URI scheme (e.g. `"https"`).
+        scheme: String,
+        /// Actionable guidance for configuring TLS explicitly.
+        reason: String,
+    },
+
     /// I/O error while binding a TCP listener for [`TcpIncoming`].
     #[error("h2.{section}: {op} failed: {source}")]
     Io {
@@ -228,18 +238,26 @@ pub fn apply_server<L>(
         server = server.tcp_nodelay(nodelay);
     }
 
+    let has_static_windows =
+        v.initial_stream_window.is_some() || v.initial_connection_window.is_some();
+
     if v.adaptive_window == Some(true) {
-        server = server.http2_adaptive_window(Some(true));
-    } else {
+        server = server
+            .initial_stream_window_size(None)
+            .initial_connection_window_size(None)
+            .http2_adaptive_window(Some(true));
+    } else if has_static_windows {
         if let Some(sz) = v.initial_stream_window {
             server = server.initial_stream_window_size(Some(sz));
         }
         if let Some(sz) = v.initial_connection_window {
             server = server.initial_connection_window_size(Some(sz));
         }
-        if let Some(adaptive) = v.adaptive_window {
-            server = server.http2_adaptive_window(Some(adaptive));
-        }
+        // Clear any earlier adaptive-window flag on an existing Server so the
+        // profile's static initial windows take effect (matching hyper).
+        server = server.http2_adaptive_window(Some(false));
+    } else if let Some(adaptive) = v.adaptive_window {
+        server = server.http2_adaptive_window(Some(adaptive));
     }
 
     if let Some(max) = v.max_concurrent_streams {
@@ -340,6 +358,9 @@ pub fn bind_tcp_incoming(
 /// [`tonic::transport::Endpoint`], returning both the updated endpoint and any
 /// warnings.
 ///
+/// This preserves any caller-supplied TLS configuration on `endpoint` (use this
+/// or [`configure_endpoint`] for `https://` destinations).
+///
 /// Note: `tonic::transport::Endpoint` does not expose a client-side
 /// `max_concurrent_streams` limit (HTTP/2 servers advertise their own
 /// `SETTINGS_MAX_CONCURRENT_STREAMS`), so `max_concurrent_streams` is validated
@@ -355,18 +376,26 @@ pub fn apply_endpoint(
         endpoint = endpoint.tcp_nodelay(nodelay);
     }
 
+    let has_static_windows =
+        v.initial_stream_window.is_some() || v.initial_connection_window.is_some();
+
     if v.adaptive_window == Some(true) {
-        endpoint = endpoint.http2_adaptive_window(true);
-    } else {
+        endpoint = endpoint
+            .initial_stream_window_size(None)
+            .initial_connection_window_size(None)
+            .http2_adaptive_window(true);
+    } else if has_static_windows {
         if let Some(sz) = v.initial_stream_window {
             endpoint = endpoint.initial_stream_window_size(Some(sz));
         }
         if let Some(sz) = v.initial_connection_window {
             endpoint = endpoint.initial_connection_window_size(Some(sz));
         }
-        if let Some(adaptive) = v.adaptive_window {
-            endpoint = endpoint.http2_adaptive_window(adaptive);
-        }
+        // Clear any earlier adaptive-window flag on an existing Endpoint so the
+        // profile's static initial windows take effect (matching hyper).
+        endpoint = endpoint.http2_adaptive_window(false);
+    } else if let Some(adaptive) = v.adaptive_window {
+        endpoint = endpoint.http2_adaptive_window(adaptive);
     }
 
     if let Some(sz) = v.max_frame_size {
@@ -379,8 +408,40 @@ pub fn apply_endpoint(
     Ok((endpoint, warnings))
 }
 
-/// Build a client [`tonic::transport::Endpoint`] for `dst` and collect any
-/// warnings from a resolved `[h2.<name>]` section.
+/// Apply a resolved `[h2.<name>]` section onto an existing caller-constructed
+/// [`tonic::transport::Endpoint`] (preserving any caller-supplied TLS setup),
+/// returning both the updated endpoint and any warnings.
+pub fn configure_endpoint_from_resolved_with_warnings(
+    resolved: &ResolvedProfile,
+    name: &str,
+    endpoint: Endpoint,
+) -> Result<(Endpoint, Vec<TonicWarning>), Error> {
+    let h2 = h2_section(resolved, name)?;
+    apply_endpoint(endpoint, name, h2)
+}
+
+/// Resolve `profile` for the current host and apply `[h2.<name>]` onto an
+/// existing caller-constructed [`tonic::transport::Endpoint`] (such as an
+/// `https://` endpoint already configured with `.tls_config(...)`), logging any
+/// warnings to `stderr`.
+pub fn configure_endpoint(
+    profile: &Profile,
+    name: &str,
+    endpoint: Endpoint,
+) -> Result<Endpoint, Error> {
+    let resolved = profile.resolve_for_current_host()?;
+    let (ep, warnings) = configure_endpoint_from_resolved_with_warnings(&resolved, name, endpoint)?;
+    emit_warnings(&warnings);
+    Ok(ep)
+}
+
+/// Build a plaintext (`http://` or `unix:`) client [`tonic::transport::Endpoint`]
+/// for `dst` and collect any warnings from a resolved `[h2.<name>]` section.
+///
+/// Returns [`Error::UnsupportedScheme`] for `https://` destinations because this
+/// adapter intentionally does not force a TLS crypto provider or root-store
+/// feature on Tonic; for HTTPS, construct an [`Endpoint`] with `.tls_config(...)`
+/// and apply the profile via [`configure_endpoint`] or [`apply_endpoint`].
 pub fn endpoint_from_resolved_with_warnings(
     resolved: &ResolvedProfile,
     name: &str,
@@ -388,11 +449,24 @@ pub fn endpoint_from_resolved_with_warnings(
 ) -> Result<(Endpoint, Vec<TonicWarning>), Error> {
     let h2 = h2_section(resolved, name)?;
     let ep = Endpoint::from_shared(dst).map_err(|source| Error::InvalidEndpoint { source })?;
+    if let Some(scheme) = ep.uri().scheme_str()
+        && scheme.eq_ignore_ascii_case("https")
+    {
+        return Err(Error::UnsupportedScheme {
+            scheme: scheme.to_ascii_lowercase(),
+            reason: "tokio_tune_tonic::endpoint constructs plaintext endpoints without TLS; configure TLS on tonic::transport::Endpoint via `.tls_config(...)` and pass it to `configure_endpoint` or `apply_endpoint`".to_owned(),
+        });
+    }
     apply_endpoint(ep, name, h2)
 }
 
-/// Build a client [`tonic::transport::Endpoint`] for `[h2.<name>]` and `dst` by
-/// resolving `profile` for the current host, logging any warnings to `stderr`.
+/// Build a plaintext (`http://` or `unix:`) client [`tonic::transport::Endpoint`]
+/// for `[h2.<name>]` and `dst` by resolving `profile` for the current host,
+/// logging any warnings to `stderr`.
+///
+/// For `https://` destinations, returns [`Error::UnsupportedScheme`]; configure
+/// TLS on an [`Endpoint`] first and pass it to [`configure_endpoint`] or
+/// [`apply_endpoint`].
 pub fn endpoint(profile: &Profile, name: &str, dst: impl Into<Bytes>) -> Result<Endpoint, Error> {
     let resolved = profile.resolve_for_current_host()?;
     let (ep, warnings) = endpoint_from_resolved_with_warnings(&resolved, name, dst)?;

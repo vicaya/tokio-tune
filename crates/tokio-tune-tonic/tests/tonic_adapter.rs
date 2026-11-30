@@ -13,7 +13,8 @@ use tokio_stream::Stream;
 use tokio_tune::{ByteSize, DurationSpec, EvaluatedValue, Profile, ResolvedExpr, ResolvedH2};
 use tokio_tune_tonic::{
     Error, MAX_H2_WINDOW_SIZE, TonicWarning, apply_endpoint, apply_server, bind_tcp_incoming,
-    build_server, endpoint, endpoint_from_resolved_with_warnings, http_connector, server,
+    build_server, configure_endpoint, configure_endpoint_from_resolved_with_warnings, endpoint,
+    endpoint_from_resolved_with_warnings, http_connector, server,
     server_from_resolved_with_warnings, tcp_incoming,
 };
 use tonic::body::Body;
@@ -575,4 +576,178 @@ async fn wire_http2_settings_match_profile_on_server_and_client() {
     drop(raw_cli2);
     let _ = adapt_tx.send(());
     adapt_task.await.unwrap();
+}
+
+#[test]
+fn endpoint_rejects_https_scheme_while_configure_and_apply_preserve_caller_endpoint() {
+    let profile = Profile::from_toml_str(
+        r#"
+        schema_version = 2
+        [h2.grpc]
+        tcp_nodelay = false
+        "#,
+    )
+    .expect("valid profile");
+
+    for uri in ["https://example.com:443", "HTTPS://example.com:443"] {
+        let err = endpoint(&profile, "grpc", uri).expect_err("https must be rejected");
+        assert!(
+            matches!(err, Error::UnsupportedScheme { ref scheme, .. } if scheme == "https"),
+            "unexpected error for {uri}: {err:?}"
+        );
+        assert!(err.to_string().contains("configure_endpoint"));
+    }
+
+    // Unix domain sockets and plaintext HTTP stay accepted.
+    assert!(endpoint(&profile, "grpc", "unix:///tmp/tokio-tune-test.sock").is_ok());
+    assert!(endpoint(&profile, "grpc", "http://127.0.0.1:50051").is_ok());
+
+    // Caller-constructed https:// endpoints work via configure_endpoint / apply_endpoint.
+    let resolved = profile.resolve_for_current_host().unwrap();
+    let https_ep = tonic::transport::Endpoint::from_static("https://example.com:443");
+    let configured = configure_endpoint(&profile, "grpc", https_ep.clone()).unwrap();
+    assert!(!configured.get_tcp_nodelay());
+    assert_eq!(configured.uri().scheme_str(), Some("https"));
+
+    let (configured2, warns) =
+        configure_endpoint_from_resolved_with_warnings(&resolved, "grpc", https_ep).unwrap();
+    assert!(warns.is_empty());
+    assert!(!configured2.get_tcp_nodelay());
+}
+
+#[tokio::test]
+async fn apply_server_and_endpoint_override_or_preserve_existing_adaptive_window() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let profile = Profile::from_toml_str(
+        r#"
+        schema_version = 2
+
+        [network]
+        target_rtt       = "20ms"
+        target_bandwidth = "100Mbit"
+
+        # Static windows configured, adaptive_window omitted: must override an existing
+        # adaptive Server/Endpoint so static windows actually take effect.
+        [h2.static_only]
+        initial_stream_window     = "bdp"
+        initial_connection_window = "bdp * 2"
+
+        # No flow-control settings configured: must preserve existing adaptive setting.
+        [h2.no_flow_control]
+        tcp_nodelay = true
+        "#,
+    )
+    .expect("valid profile");
+
+    let resolved = profile.resolve_for_current_host().unwrap();
+    let static_h2 = &resolved.h2["static_only"];
+    let no_fc_h2 = &resolved.h2["no_flow_control"];
+
+    // 1. apply_server(existing_adaptive, static_only) -> SETTINGS_INITIAL_WINDOW_SIZE == 250_000.
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let existing_adaptive_srv =
+        tonic::transport::Server::builder().http2_adaptive_window(Some(true));
+    let (mut srv, warns) = apply_server(existing_adaptive_srv, "static_only", static_h2).unwrap();
+    assert!(warns.is_empty());
+    let inc = tcp_incoming(&profile, "static_only", listener).unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = srv
+            .add_service(EchoGrpcService)
+            .serve_with_incoming_shutdown(inc, async {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let mut raw_cli = tokio::net::TcpStream::connect(addr).await.unwrap();
+    raw_cli
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    let (ft, _, payload) = read_h2_frame(&mut raw_cli).await;
+    assert_eq!(ft, 0x04);
+    let settings = parse_h2_settings(&payload);
+    assert_eq!(settings.get(&0x04), Some(&250_000));
+    let (ft2, payload2) = loop {
+        let (ft, flags, p) = read_h2_frame(&mut raw_cli).await;
+        if ft == 0x04 && (flags & 0x01) != 0 {
+            continue;
+        }
+        break (ft, p);
+    };
+    assert_eq!(ft2, 0x08);
+    let wu = u32::from_be_bytes(payload2[..4].try_into().unwrap()) & 0x7fff_ffff;
+    assert_eq!(wu, 500_000 - 65_535);
+    drop(raw_cli);
+    let _ = tx.send(());
+    srv_task.await.unwrap();
+
+    // 2. apply_endpoint(existing_adaptive, static_only) -> client SETTINGS == 250_000 + WU.
+    let raw_srv_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let raw_srv_addr = raw_srv_listener.local_addr().unwrap();
+    let raw_srv_task = tokio::spawn(async move {
+        let (mut sock, _) = raw_srv_listener.accept().await.unwrap();
+        let mut preface = [0u8; 24];
+        sock.read_exact(&mut preface).await.unwrap();
+        let (ft1, _, p1) = read_h2_frame(&mut sock).await;
+        assert_eq!(ft1, 0x04);
+        let settings = parse_h2_settings(&p1);
+        let (ft2, _, p2) = read_h2_frame(&mut sock).await;
+        assert_eq!(ft2, 0x08);
+        let wu = u32::from_be_bytes(p2[..4].try_into().unwrap()) & 0x7fff_ffff;
+        let _ = sock
+            .write_all(b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x04\x01\x00\x00\x00\x00")
+            .await;
+        (settings, wu)
+    });
+
+    let existing_adaptive_ep =
+        tonic::transport::Endpoint::from_shared(format!("http://{raw_srv_addr}"))
+            .unwrap()
+            .http2_adaptive_window(true);
+    let (ep, ep_warns) = apply_endpoint(existing_adaptive_ep, "static_only", static_h2).unwrap();
+    assert!(ep_warns.is_empty());
+    let _ch = ep.connect().await.expect("connect");
+    let (cli_settings, cli_wu) = raw_srv_task.await.unwrap();
+    assert_eq!(cli_settings.get(&0x04), Some(&250_000));
+    assert_eq!(cli_wu, 500_000 - 65_535);
+
+    // 3. apply_server(existing_adaptive, no_flow_control) -> preserves adaptive (65_535).
+    let pres_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let pres_addr = pres_listener.local_addr().unwrap();
+    let (ptx, prx) = oneshot::channel::<()>();
+    let existing_adaptive_srv2 =
+        tonic::transport::Server::builder().http2_adaptive_window(Some(true));
+    let (mut pres_srv, pwarns) =
+        apply_server(existing_adaptive_srv2, "no_flow_control", no_fc_h2).unwrap();
+    assert!(pwarns.is_empty());
+    let pres_inc = tcp_incoming(&profile, "no_flow_control", pres_listener).unwrap();
+    let pres_task = tokio::spawn(async move {
+        let _ = pres_srv
+            .add_service(EchoGrpcService)
+            .serve_with_incoming_shutdown(pres_inc, async {
+                let _ = prx.await;
+            })
+            .await;
+    });
+    let mut raw_cli2 = tokio::net::TcpStream::connect(pres_addr).await.unwrap();
+    raw_cli2
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    let (pft, _, pp) = read_h2_frame(&mut raw_cli2).await;
+    assert_eq!(pft, 0x04);
+    assert_eq!(parse_h2_settings(&pp).get(&0x04), Some(&65_535));
+    drop(raw_cli2);
+    let _ = ptx.send(());
+    pres_task.await.unwrap();
 }
