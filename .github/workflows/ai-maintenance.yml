@@ -108,6 +108,8 @@ jobs:
           since-file: ${{ inputs.state-run != '' && format('{0}/ai-watch-state/state.txt', runner.temp) || '' }}
           branch-prefix: ${{ env.BRANCH_PREFIX }}
           quiet-minutes: ${{ vars.AI_MAINTENANCE_QUIET_MINUTES || '90' }}
+          trusted-users: ${{ vars.AI_MAINTENANCE_TRUSTED_USERS }}
+          trusted-roles: ${{ vars.AI_MAINTENANCE_TRUSTED_ROLES || 'admin,maintain' }}
           trusted-bots: ${{ vars.AI_MAINTENANCE_TRUSTED_BOTS }}
 
   # The agent: API keys, read-only token, result as an artifact.

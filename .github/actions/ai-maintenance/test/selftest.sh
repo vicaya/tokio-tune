@@ -1394,6 +1394,14 @@ pr_json() { # state head_ref head_repo [number] [sha]
     printf '{"number":%s,"state":"%s","merged":false,"head":{"ref":"%s","sha":"%s","repo":{"full_name":"%s"}}}' \
         "${4:-7}" "$1" "$2" "${5:-abc}" "$3" >"$gh_dir/repos_o_r_pulls_${4:-7}.json"
 }
+perm_json() { # login permission role_name
+    printf '{"permission":"%s","role_name":"%s"}' "$2" "$3" \
+        >"$gh_dir/repos_o_r_collaborators_${1}_permission.json"
+}
+perm_json alice admin admin
+perm_json bob write maintain
+perm_json carol write maintain
+perm_json mallory read read
 head -c 200000 /dev/zero | tr '\0' x >"$tmp/big.txt"
 jq -n --rawfile big "$tmp/big.txt" '[
  {id: 1, user: {login: "old"}, author_association: "OWNER", state: "CHANGES_REQUESTED", body: $big, submitted_at: "2026-01-01T00:00:00Z", html_url: "u0"},
@@ -1648,6 +1656,56 @@ pr_json open ai-maintenance/20260205-2 o/r 15
 mkcomments 15 comments 1 10 e
 watch PR=15 SINCE=2026-02-03T00:00:00Z
 eq "watch: a pull request closed during the settle period is closed" "0 closed" "$rc $(output status)"
+
+# Permission verification and explicit allowlist: author_association alone
+# never grants trust; lookups fail closed and re-check on settle.
+pr_json open ai-maintenance/20260206-1 o/r 16
+perm_json member-reader read read
+perm_json collab-triage read triage
+perm_json collab-writer write write
+perm_json custom-reader read custom-reviewer
+cat >"$gh_dir/repos_o_r_issues_16_comments.json" <<'EOF'
+[{"id":81,"user":{"login":"member-reader"},"author_association":"MEMBER","body":"Org read-only injection","created_at":"2026-02-06T10:00:00Z","html_url":"u11"},
+ {"id":82,"user":{"login":"collab-triage"},"author_association":"COLLABORATOR","body":"Triage collaborator injection","created_at":"2026-02-06T10:01:00Z","html_url":"u12"},
+ {"id":83,"user":{"login":"collab-writer"},"author_association":"COLLABORATOR","body":"Write-only collaborator note","created_at":"2026-02-06T10:02:00Z","html_url":"u13"},
+ {"id":84,"user":{"login":"custom-reader"},"author_association":"COLLABORATOR","body":"Custom read-role injection","created_at":"2026-02-06T10:03:00Z","html_url":"u14"},
+ {"id":85,"user":{"login":"lookup-fail"},"author_association":"OWNER","body":"Owner whose lookup failed","created_at":"2026-02-06T10:04:00Z","html_url":"u15"},
+ {"id":86,"user":{"login":"alice"},"author_association":"NONE","body":"Verified admin note","created_at":"2026-02-06T10:05:00Z","html_url":"u16"}]
+EOF
+watch PR=16 SINCE=2026-02-06T00:00:00Z
+check "watch: only current admin/maintain roles count; read/triage/write and failed lookups do not" bash -c \
+    '[ "$2" = feedback ] && grep -q "Verified admin note" "$1" &&
+     ! grep -qE "Org read-only|Triage collaborator|Write-only collaborator|Custom read-role|lookup failed" "$1"' \
+    _ "$fb" "$(output status)"
+watch PR=16 SINCE=2026-02-06T00:00:00Z TRUSTED_ROLES="admin,maintain,write"
+check "watch: write collaborators count only when write is explicitly included in TRUSTED_ROLES" bash -c \
+    '[ "$2" = feedback ] && grep -q "Write-only collaborator note" "$1" && grep -q "Verified admin note" "$1" &&
+     ! grep -qE "Org read-only|Triage collaborator|Custom read-role|lookup failed" "$1"' \
+    _ "$fb" "$(output status)"
+watch PR=16 SINCE=2026-02-06T00:00:00Z TRUSTED_ROLES="custom-reviewer"
+eq "watch: a custom role with read-only effective permission still fails closed" "0 quiet" "$rc $(output status)"
+: >"$gh_dir/api-calls"
+watch PR=16 SINCE=2026-02-06T00:00:00Z TRUSTED_USERS="Collab-Writer"
+check "watch: TRUSTED_USERS is an exact allowlist (case-insensitive) and skips permission lookups" bash -c \
+    '[ "$2" = feedback ] && grep -q "Write-only collaborator note" "$1" && ! grep -q "Verified admin note" "$1" &&
+     ! grep -q "/collaborators/" "$3"' _ "$fb" "$(output status)" "$gh_dir/api-calls"
+for bad_role in read triage none pull "admin,read" " , "; do
+    watch PR=16 SINCE=2026-02-06T00:00:00Z TRUSTED_ROLES="$bad_role"
+    eq "watch: TRUSTED_ROLES='$bad_role' is a configuration error" 2 "$rc"
+done
+watch PR=16 SINCE=2026-02-06T00:00:00Z TRUSTED_ASSOCIATIONS=OWNER
+eq "watch: removed TRUSTED_ASSOCIATIONS is rejected as a configuration error" 2 "$rc"
+# Demotion during the settle period drops the user's pending feedback.
+pr_json open ai-maintenance/20260206-2 o/r 17
+echo '[{"id":91,"user":{"login":"demoted"},"author_association":"COLLABORATOR","body":"Revoked mid-settle","path":"a","line":1,"created_at":"2026-02-06T11:00:00Z","html_url":"u17"}]' \
+    >"$gh_dir/repos_o_r_pulls_17_comments.json"
+perm_json demoted write maintain
+printf '{"permission":"read","role_name":"read"}' >"$gh_dir/repos_o_r_collaborators_demoted_permission.json.next"
+watch PR=17 SINCE=2026-02-06T00:00:00Z
+eq "watch: permission revoked during the settle period drops the feedback" "0 quiet" "$rc $(output status)"
+check "codex adapter: strips secret-named env vars from spawned shell commands" bash -c \
+    'grep -qF "shell_environment_policy.ignore_default_excludes=false" "$1" &&
+     grep -qF "features.shell_snapshot=false" "$1"' _ "$action/providers/codex.sh"
 
 # --- gate.sh ------------------------------------------------------------------------
 gate() { # max

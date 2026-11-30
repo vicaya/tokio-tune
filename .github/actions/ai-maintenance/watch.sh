@@ -20,7 +20,13 @@
 #   BRANCH_PREFIX                    the PR must come from this repository on
 #                                    a branch with this prefix
 #   QUIET_MINUTES (90)  POLL_SECONDS (300)  SETTLE_SECONDS (300)
-#   TRUSTED_ASSOCIATIONS ("OWNER,MEMBER,COLLABORATOR")
+#   TRUSTED_USERS                    comma-separated allowlist of human logins;
+#                                    when set, only these logins (and
+#                                    TRUSTED_BOTS) count and no permission
+#                                    lookup is done
+#   TRUSTED_ROLES ("admin,maintain") repository roles verified live via
+#                                    collaborators/<login>/permission when
+#                                    TRUSTED_USERS is empty (fail-closed)
 #   TRUSTED_BOTS                     comma-separated bot logins whose
 #                                    reviews count (e.g. "copilot-pull-request-reviewer[bot]")
 #   FEEDBACK_FILE                    where to write the feedback (Markdown;
@@ -61,8 +67,31 @@ quiet=$((${QUIET_MINUTES:-90} * 60))
 poll=${POLL_SECONDS:-300}
 settle=${SETTLE_SECONDS:-300}
 budget=${FEEDBACK_BUDGET:-60000}
-associations=${TRUSTED_ASSOCIATIONS:-OWNER,MEMBER,COLLABORATOR}
+if [ -n "${TRUSTED_ASSOCIATIONS:-}" ]; then
+    ai_log "TRUSTED_ASSOCIATIONS is no longer supported (author_association does not verify repository permissions); use TRUSTED_USERS or TRUSTED_ROLES"
+    exit 2
+fi
+trusted_users=${TRUSTED_USERS:-}
+trusted_roles=${TRUSTED_ROLES:-admin,maintain}
 bots=${TRUSTED_BOTS:-}
+jq -nc --arg s "$trusted_users" \
+    '$s | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase | select(length > 0)) | unique' \
+    >"$work/trusted-users.json"
+jq -nc --arg s "$bots" \
+    '$s | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase | select(length > 0)) | unique' \
+    >"$work/trusted-bots.json"
+jq -nc --arg s "$trusted_roles" \
+    '$s | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase | select(length > 0)) | unique' \
+    >"$work/trusted-roles.json"
+bad_role=$(jq -r 'first(.[] | select(. == "none" or . == "read" or . == "pull" or . == "triage")) // empty' "$work/trusted-roles.json")
+if [ -n "$bad_role" ]; then
+    ai_log "TRUSTED_ROLES: '$bad_role' is not a write/maintain/admin role"
+    exit 2
+fi
+if [ "$(jq length "$work/trusted-users.json")" -eq 0 ] && [ "$(jq length "$work/trusted-roles.json")" -eq 0 ]; then
+    ai_log "TRUSTED_ROLES must not be empty when TRUSTED_USERS is unset"
+    exit 2
+fi
 # Marks the workflow's own comments, which are never feedback.
 MARKER='<!-- ai-maintenance -->'
 # Every item has a key "<kind><id>" (kind r, c or i: review, inline
@@ -117,28 +146,73 @@ pr_state() {
 # digest, offset, class, path, line, url}. Each page is cut down to these
 # fields by gh and the records reach jq through files, so a long review
 # history is no burden.
+resolve_trusted() {
+    # Explicit login allowlist: trust only TRUSTED_USERS + TRUSTED_BOTS.
+    if [ "$(jq length "$work/trusted-users.json")" -gt 0 ]; then
+        jq -cs '.[0] + .[1] | unique' "$work/trusted-users.json" "$work/trusted-bots.json" >"$work/trusted.json"
+        return 0
+    fi
+    # Otherwise verify each active commenter's *current* repository role via
+    # GitHub's collaborator permission API (fail-closed; author_association is
+    # never trusted because org members and collaborators may only have read
+    # or triage access, or may have been demoted).
+    jq -r --arg floor "$floor" --slurpfile hs "$work/handed.json" --slurpfile b "$work/trusted-bots.json" '
+        $hs[0] as $handed | $b[0] as $bots
+        | [ .[] | select($handed[.key] != null or .at > $floor or .updated > $floor)
+                | .login | select(type == "string" and length > 0) | ascii_downcase ]
+        | unique
+        | map(select(. as $l | any($bots[]; . == $l) | not))
+        | .[]' "$work/raw.json" >"$work/candidates"
+    : >"$work/verified"
+    local login perm_json
+    while IFS= read -r login; do
+        [ -n "$login" ] || continue
+        # Only query valid GitHub user logins (never bots or path characters).
+        if [[ ! $login =~ ^[a-z0-9]([a-z0-9-]{0,37}[a-z0-9])?$ ]]; then
+            continue
+        fi
+        if ! perm_json=$(gh api "repos/$repo/collaborators/$login/permission" \
+            --jq 'if type == "object" then {permission: (.permission // "" | tostring | ascii_downcase), role_name: (.role_name // "" | tostring | ascii_downcase)} else error("unexpected response") end' \
+            2>/dev/null); then
+            ai_log "could not verify repository permission for @$login; ignoring their feedback"
+            continue
+        fi
+        if jq -e --slurpfile roles "$work/trusted-roles.json" '
+            $roles[0] as $r | .role_name as $rn | .permission as $p
+            | ($p == "admin" or $p == "write")
+              and (($rn != "" and any($r[]; . == $rn))
+                   or ($p == "admin" and any($r[]; . == "admin")))
+        ' <<<"$perm_json" >/dev/null 2>&1; then
+            printf '%s\n' "$login" >>"$work/verified"
+        fi
+    done <"$work/candidates"
+    jq -Rn --slurpfile b "$work/trusted-bots.json" '[inputs | select(length > 0)] + $b[0] | unique' \
+        "$work/verified" >"$work/trusted.json"
+}
+
 collect() {
-    local project='.[] | {id, login: .user.login, association: .author_association, state, body,
+    local project='.[] | {id, login: .user.login, state, body,
         at: (.submitted_at // .created_at), updated: (.updated_at // .submitted_at // .created_at),
         path, line: (.line // .original_line), url: .html_url}'
     gh api --paginate "repos/$repo/pulls/$PR/reviews?per_page=100" --jq "$project" >"$work/r.jsonl"
     gh api --paginate "repos/$repo/pulls/$PR/comments?per_page=100" --jq "$project" >"$work/c.jsonl"
     gh api --paginate "repos/$repo/issues/$PR/comments?per_page=100" --jq "$project" >"$work/i.jsonl"
     jq -n --slurpfile r "$work/r.jsonl" --slurpfile c "$work/c.jsonl" --slurpfile i "$work/i.jsonl" \
-        --arg assoc "$associations" --arg bots "$bots" --arg marker "$MARKER" '
-        ($assoc | split(",") | map(ascii_upcase | select(length > 0))) as $assoc
-        | ($bots | split(",") | map(select(length > 0))) as $bots
-        | def trusted: (.association // "" | ascii_upcase) as $a | (.login // "") as $l
-              | any($assoc[]; . == $a) or any($bots[]; . == $l);
-          def mine: (.body // "") | contains($marker);
-          def pad: tostring | ([range(20 - length)] | map("0") | join("")) + .;
-          def item($code; $kind): . + {kind: $kind, author: .login, body: (.body // ""),
-              key: "\($code)\(.id)", cursor: "\(.at // "")#\($code)-\(.id | pad)"};
+        --arg marker "$MARKER" '
+        def mine: (.body // "") | contains($marker);
+        def pad: tostring | ([range(20 - length)] | map("0") | join("")) + .;
+        def item($code; $kind): . + {kind: $kind, author: .login, body: (.body // ""),
+            key: "\($code)\(.id)", cursor: "\(.at // "")#\($code)-\(.id | pad)"};
         [ ($r[] | select(.state != "PENDING" and (.state == "CHANGES_REQUESTED" or ((.body // "") | length) > 0))
                 | item("r"; "review (\(.state | ascii_downcase | gsub("_"; " ")))") | .path = null | .line = null),
           ($c[] | item("c"; "inline comment")),
           ($i[] | item("i"; "comment") | .path = null | .line = null)
-        ] | map(select(trusted and (mine | not))) | sort_by(.cursor)' >"$work/items.json"
+        ] | map(select(mine | not)) | sort_by(.cursor)' >"$work/raw.json"
+    resolve_trusted
+    jq --slurpfile t "$work/trusted.json" '
+        $t[0] as $trusted
+        | map(select((.login // "" | ascii_downcase) as $l | any($trusted[]; . == $l)))' \
+        "$work/raw.json" >"$work/items.json"
     # Each body's digest, computed outside jq (base64 keeps one per line).
     jq -r '.[].body | @base64' "$work/items.json" | while IFS= read -r b; do
         printf '%s' "$b" | base64 -d | sha256sum | cut -c1-16

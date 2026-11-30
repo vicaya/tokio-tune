@@ -24,9 +24,13 @@ provider_install() {
 provider_run() {
     local key=$1 prompt=$2 final=$3 model=$4 options=$5 effort=${6:-} base_url
     # The runner is the sandbox: Codex's own sandbox would block the
-    # network and writes outside the checkout that builds need.
+    # network and writes outside the checkout that builds need. Still strip
+    # secret-named variables (OPENAI_API_KEY, CODEX_API_KEY, ...) from
+    # commands Codex spawns (disabling shell_snapshot so it cannot re-add them).
     local -a args=(exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check
-        --ephemeral --color never -o "$final")
+        --ephemeral --color never -o "$final"
+        -c shell_environment_policy.ignore_default_excludes=false
+        -c features.shell_snapshot=false)
     [ -n "$model" ] && args+=(-m "$model")
     if [ "$effort" = max ]; then
         effort=xhigh

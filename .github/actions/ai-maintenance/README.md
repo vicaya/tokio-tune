@@ -46,8 +46,12 @@ nightly (schedule)                      review round (workflow_dispatch, mode=re
    request whose description is the agent's final message.
 3. **Watch** (`watch/`, job `watch`). The workflow re-dispatches itself in
    `review` mode and polls the pull request every 5 minutes for reviews,
-   inline comments and conversation comments. Only comments from owners,
-   members and collaborators count, plus any bots you list. When feedback
+   inline comments and conversation comments. Only comments from explicitly
+   listed logins (`AI_MAINTENANCE_TRUSTED_USERS`) or, when that is empty,
+   users whose **current** repository role is verified via GitHub's
+   collaborator permission API (`AI_MAINTENANCE_TRUSTED_ROLES`, default
+   `admin,maintain`) count, plus any bots you list. `author_association` is
+   never trusted on its own, and failed permission lookups fail closed. When feedback
    arrives, the watch waits until 5 minutes pass with nothing newer, so a
    whole review is handled at once. The agent then addresses it, the fix is
    pushed to the PR branch, and the agent's message is posted as a reply.
@@ -178,11 +182,24 @@ Around the agent job:
   `logs-complete` output is `false`; the attempt's result stands. What the
   instructions ask for
   can still be inferred from the change itself.
-- Review feedback is passed on only from trusted authors. Anyone else's
-  comments (possible prompt injection in a public repository) are ignored.
+- Review feedback is passed on only from explicitly allowlisted logins
+  (`AI_MAINTENANCE_TRUSTED_USERS`, plus `AI_MAINTENANCE_TRUSTED_BOTS`) or,
+  when no user allowlist is set, from users whose current repository role
+  matches `AI_MAINTENANCE_TRUSTED_ROLES` (`admin,maintain` by default) via
+  `GET /repos/{owner}/{repo}/collaborators/{login}/permission` (re-checked
+  on every poll and after settle; fail-closed on errors). Anyone else's
+  comments — including read- or triage-only organization members and
+  collaborators — are ignored.
 
-The agent can still use its own key and make network requests. Use keys
-with spending limits.
+Inside an attempt container, the provider CLI still needs to reach its API
+and make network requests. The `codex` adapter strips secret-named
+environment variables from spawned shell commands via
+`shell_environment_policy`, but other CLIs (and same-UID `/proc` reads
+inside a `--cap-drop ALL` container without nested user namespaces) do not
+isolate the attempt's key from tool subprocesses. Use keys with spending
+limits — or route `base_url` through a gateway that holds the upstream
+provider key — and only list accounts you trust with that access in
+`AI_MAINTENANCE_TRUSTED_USERS` and `AI_MAINTENANCE_TRUSTED_BOTS`.
 
 ## Setup
 
@@ -358,6 +375,8 @@ All optional (Settings → Secrets and variables → Actions → Variables):
 | `AI_MAINTENANCE_ATTEMPT_TIMEOUT` | `60m` | Time limit per attempt (`timeout(1)` duration). |
 | `AI_MAINTENANCE_QUIET_MINUTES` | `90` | The review loop ends after this long without feedback. |
 | `AI_MAINTENANCE_MAX_REVIEW_ROUNDS` | `5` | Most review rounds per pull request. |
+| `AI_MAINTENANCE_TRUSTED_USERS` | | Comma-separated allowlist of human GitHub logins whose review feedback counts. When set, only these logins (plus `AI_MAINTENANCE_TRUSTED_BOTS`) count and no collaborator permission API lookup is performed. |
+| `AI_MAINTENANCE_TRUSTED_ROLES` | `admin,maintain` | Repository roles verified live via GitHub's collaborator permission API when `AI_MAINTENANCE_TRUSTED_USERS` is empty. Low-privilege roles (`read`, `triage`, `none`, `pull`) are rejected; lookup errors fail closed. |
 | `AI_MAINTENANCE_TRUSTED_BOTS` | | Comma-separated bot logins whose reviews count, e.g. `copilot-pull-request-reviewer[bot]`. |
 | `AI_MAINTENANCE_MAX_OPEN_PRS` | `1` | The nightly run skips while this many maintenance pull requests (from this repository, on the branch prefix: the same rule the watch uses) are open. `0` never skips. |
 | `AI_MAINTENANCE_BRANCH_PREFIX` | `ai-maintenance/` | Branch prefix of maintenance pull requests. |

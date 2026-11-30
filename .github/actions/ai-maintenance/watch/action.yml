@@ -28,9 +28,12 @@ inputs:
   settle-seconds:
     description: After feedback appears, wait until none newer arrives for this long.
     default: "300"
-  trusted-associations:
-    description: Author associations whose feedback counts.
-    default: OWNER,MEMBER,COLLABORATOR
+  trusted-users:
+    description: Comma-separated allowlist of human logins whose feedback counts; when set, only these logins (and trusted-bots) count.
+    default: ""
+  trusted-roles:
+    description: Repository roles verified live via GitHub's collaborator permission API when trusted-users is empty.
+    default: admin,maintain
   trusted-bots:
     description: Comma-separated bot logins whose reviews count.
     default: ""
@@ -72,7 +75,8 @@ runs:
         QUIET_MINUTES: ${{ inputs.quiet-minutes }}
         POLL_SECONDS: ${{ inputs.poll-seconds }}
         SETTLE_SECONDS: ${{ inputs.settle-seconds }}
-        TRUSTED_ASSOCIATIONS: ${{ inputs.trusted-associations }}
+        TRUSTED_USERS: ${{ inputs.trusted-users }}
+        TRUSTED_ROLES: ${{ inputs.trusted-roles }}
         TRUSTED_BOTS: ${{ inputs.trusted-bots }}
       # The feedback and the state go to a fresh directory of this
       # invocation's own (the feedback-file and state-file outputs).
