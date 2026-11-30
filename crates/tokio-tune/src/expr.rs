@@ -7,20 +7,18 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::Error;
-use crate::units::ByteSize;
+use crate::units::byte_unit_multiplier;
 
 /// Maximum byte length allowed for any expression string.
 pub const MAX_EXPR_LEN: usize = 256;
 /// Maximum recursion / parenthesization depth allowed while parsing.
 pub const MAX_EXPR_DEPTH: usize = 16;
 
-/// Inclusive bounds applied after evaluating an expression.
+/// Inclusive bounds (`min <= max`) applied after evaluating an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
-    /// Minimum allowed value (inclusive).
-    pub min: u64,
-    /// Maximum allowed value (inclusive).
-    pub max: u64,
+    min: u64,
+    max: u64,
 }
 
 impl Bounds {
@@ -28,11 +26,36 @@ impl Bounds {
     ///
     /// # Panics
     ///
-    /// Panics if `min > max`.
+    /// Panics if `min > max`. For fallible construction from runtime values,
+    /// use [`Self::try_new`].
     #[must_use]
     pub const fn new(min: u64, max: u64) -> Self {
         assert!(min <= max, "Bounds::new requires min <= max");
         Self { min, max }
+    }
+
+    /// Fallibly construct inclusive `[min, max]` bounds, returning an error if
+    /// `min > max`.
+    pub fn try_new(min: u64, max: u64) -> Result<Self, Error> {
+        if min > max {
+            return Err(Error::Validation {
+                field: "bounds".to_owned(),
+                reason: format!("min ({min}) must not exceed max ({max})"),
+            });
+        }
+        Ok(Self { min, max })
+    }
+
+    /// Return the inclusive lower bound.
+    #[must_use]
+    pub const fn min(self) -> u64 {
+        self.min
+    }
+
+    /// Return the inclusive upper bound.
+    #[must_use]
+    pub const fn max(self) -> u64 {
+        self.max
     }
 
     /// Default bounds for thread counts (`1..=1024`).
@@ -351,14 +374,33 @@ fn tokenize(input: &str, kind: ExprKind) -> Result<Vec<Token>, Error> {
                             ),
                         });
                     }
-                    let size: ByteSize =
-                        input[start..i]
-                            .parse()
-                            .map_err(|e: Error| Error::InvalidExpr {
+                    let base =
+                        Rational::parse_decimal(&input[start..num_end]).map_err(|reason| {
+                            Error::InvalidExpr {
                                 expr: input.to_owned(),
-                                reason: e.to_string(),
-                            })?;
-                    tokens.push(Token::Number(Rational::from_u64(size.as_bytes())));
+                                reason,
+                            }
+                        })?;
+                    let mult = byte_unit_multiplier(&input[num_end..i]).map_err(|reason| {
+                        Error::InvalidExpr {
+                            expr: input.to_owned(),
+                            reason,
+                        }
+                    })?;
+                    let mult_i128 = i128::try_from(mult).map_err(|_| Error::InvalidExpr {
+                        expr: input.to_owned(),
+                        reason: "numeric overflow".to_owned(),
+                    })?;
+                    let r = base
+                        .checked_mul(Rational {
+                            num: mult_i128,
+                            den: 1,
+                        })
+                        .map_err(|reason| Error::InvalidExpr {
+                            expr: input.to_owned(),
+                            reason,
+                        })?;
+                    tokens.push(Token::Number(r));
                 } else {
                     let r = Rational::parse_decimal(&input[start..num_end]).map_err(|reason| {
                         Error::InvalidExpr {

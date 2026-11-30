@@ -329,6 +329,23 @@ impl ByteSize {
     }
 }
 
+/// Return the byte multiplier for a byte-size unit suffix (`""`, `"B"`,
+/// `"KiB"`, `"MiB"`, `"GiB"`, `"TiB"`, `"KB"`, `"kB"`, `"MB"`, `"GB"`, `"TB"`).
+pub(crate) fn byte_unit_multiplier(suffix: &str) -> Result<u128, String> {
+    match suffix {
+        "" | "B" => Ok(1),
+        "KiB" => Ok(1_024),
+        "MiB" => Ok(1_024 * 1_024),
+        "GiB" => Ok(1_024 * 1_024 * 1_024),
+        "TiB" => Ok(1_024u128.pow(4)),
+        "KB" | "kB" => Ok(1_000),
+        "MB" => Ok(1_000 * 1_000),
+        "GB" => Ok(1_000 * 1_000 * 1_000),
+        "TB" => Ok(1_000u128.pow(4)),
+        other => Err(format!("unknown byte size unit `{other}`")),
+    }
+}
+
 impl FromStr for ByteSize {
     type Err = Error;
 
@@ -339,24 +356,11 @@ impl FromStr for ByteSize {
                 input: input.to_owned(),
                 reason,
             })?;
-        let mult: u128 = match suffix {
-            "" | "B" => 1,
-            "KiB" => 1_024,
-            "MiB" => 1_024 * 1_024,
-            "GiB" => 1_024 * 1_024 * 1_024,
-            "TiB" => 1_024u128.pow(4),
-            "KB" | "kB" => 1_000,
-            "MB" => 1_000 * 1_000,
-            "GB" => 1_000 * 1_000 * 1_000,
-            "TB" => 1_000u128.pow(4),
-            other => {
-                return Err(Error::InvalidUnit {
-                    kind: "byte size",
-                    input: input.to_owned(),
-                    reason: format!("unknown byte size unit `{other}`"),
-                });
-            }
-        };
+        let mult = byte_unit_multiplier(suffix).map_err(|reason| Error::InvalidUnit {
+            kind: "byte size",
+            input: input.to_owned(),
+            reason,
+        })?;
         let bytes = scale_decimal_to_u64(num, mult).map_err(|reason| Error::InvalidUnit {
             kind: "byte size",
             input: input.to_owned(),

@@ -371,6 +371,63 @@ pub struct AckFrequencyConfig {
     pub max_ack_delay: DurationSpec,
 }
 
+/// QUIC ACK frequency setting allowing an explicit `"off"` override to disable
+/// an inherited base configuration in a `[[quinn.<name>.when]]` rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckFrequencySetting {
+    /// Explicitly disable ACK frequency tuning (`ack_frequency = "off"`).
+    Off,
+    /// Enable ACK frequency tuning with concrete parameters.
+    Enabled(AckFrequencyConfig),
+}
+
+impl Serialize for AckFrequencySetting {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_str("off"),
+            Self::Enabled(cfg) => cfg.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AckFrequencySetting {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AckFrequencyVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for AckFrequencyVisitor {
+            type Value = AckFrequencySetting;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(
+                    "`\"off\"` or an ACK frequency table `{ ack_eliciting_threshold, max_ack_delay }`",
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.trim().eq_ignore_ascii_case("off") {
+                    Ok(AckFrequencySetting::Off)
+                } else {
+                    Err(E::custom(format!(
+                        "expected `\"off\"` or an ACK frequency table, got `{v}`"
+                    )))
+                }
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let cfg = AckFrequencyConfig::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(AckFrequencySetting::Enabled(cfg))
+            }
+        }
+
+        deserializer.deserialize_any(AckFrequencyVisitor)
+    }
+}
+
 /// Quinn QUIC configuration (`[quinn.<name>]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -411,9 +468,9 @@ pub struct QuinnConfig {
     /// Maximum idle timeout.
     #[serde(default)]
     pub max_idle_timeout: Option<DurationSpec>,
-    /// Optional ACK frequency parameters.
+    /// Optional ACK frequency setting (`"off"` or `{ ... }`).
     #[serde(default)]
-    pub ack_frequency: Option<AckFrequencyConfig>,
+    pub ack_frequency: Option<AckFrequencySetting>,
     /// Per-host-class overrides (`[[quinn.<name>.when]]`).
     #[serde(default)]
     pub when: Vec<QuinnOverride>,
@@ -462,9 +519,10 @@ pub struct QuinnOverride {
     /// Optional max idle timeout override.
     #[serde(default)]
     pub max_idle_timeout: Option<DurationSpec>,
-    /// Optional ACK frequency override.
+    /// Optional ACK frequency override: `None` inherits base, `Some(Off)`
+    /// disables an inherited setting, and `Some(Enabled(..))` overrides it.
     #[serde(default)]
-    pub ack_frequency: Option<AckFrequencyConfig>,
+    pub ack_frequency: Option<AckFrequencySetting>,
 }
 
 /// HTTP/2 / gRPC configuration (`[h2.<name>]`).
@@ -765,7 +823,7 @@ fn validate_quinn_fields(
     initial_mtu: Option<u16>,
     keep_alive_interval: Option<DurationSpec>,
     max_idle_timeout: Option<DurationSpec>,
-    ack_frequency: Option<AckFrequencyConfig>,
+    ack_frequency: Option<AckFrequencySetting>,
 ) -> Result<(), Error> {
     if let Some(sock_name) = socket
         && !sockets.contains_key(sock_name)
@@ -826,7 +884,7 @@ fn validate_quinn_fields(
             reason: "max_idle_timeout must be greater than zero".to_owned(),
         });
     }
-    if let Some(ack) = ack_frequency {
+    if let Some(AckFrequencySetting::Enabled(ack)) = ack_frequency {
         if ack.ack_eliciting_threshold == 0 {
             return Err(Error::Validation {
                 field: format!("{prefix}.ack_frequency.ack_eliciting_threshold"),

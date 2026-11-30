@@ -1,9 +1,10 @@
+use std::ffi::OsString;
 use std::time::Duration;
 
 use tokio_tune::{
-    AutoOr, Bandwidth, Bounds, ByteExpr, ByteSize, CongestionControl, CountExpr, DurationSpec,
-    ENV_PROFILE_PATH, Error, EvalContext, MAX_BDP_BYTES, MIN_BDP_BYTES, Percent, Profile,
-    ProfileSource, RuntimeFlavor, SUPPORTED_SCHEMA_VERSION,
+    AckFrequencySetting, AutoOr, Bandwidth, Bounds, ByteExpr, ByteSize, CongestionControl,
+    CountExpr, DurationSpec, ENV_PROFILE_PATH, Error, EvalContext, MAX_BDP_BYTES, MIN_BDP_BYTES,
+    Percent, Profile, ProfileSource, RuntimeFlavor, SUPPORTED_SCHEMA_VERSION,
 };
 
 /// Verbatim excerpt from `docs/design.md` §4.1 (with §10.8 `validated_on` and
@@ -324,12 +325,40 @@ fn expression_evaluation_clamping_and_errors() {
 
     let b_const = ByteExpr::from_bytes(65_536);
     assert!(!b_const.uses_bdp());
+    let custom_bounds = Bounds::try_new(1024, 1_048_576).unwrap();
     assert_eq!(
-        b_const
-            .evaluate(&ctx, Bounds::new(1024, 1_048_576))
-            .unwrap()
-            .effective,
+        (custom_bounds.min(), custom_bounds.max()),
+        (1024, 1_048_576)
+    );
+    assert!(matches!(
+        Bounds::try_new(1024, 512),
+        Err(Error::Validation { .. })
+    ));
+    assert_eq!(
+        b_const.evaluate(&ctx, custom_bounds).unwrap().effective,
         65_536
+    );
+
+    // Fractional byte literals stay exact rationals until final evaluation.
+    let frac_mul: ByteExpr = "0.5B * 65536".parse().unwrap();
+    let frac_mul_val = frac_mul.evaluate(&ctx, Bounds::BUFFER_BYTES).unwrap();
+    assert_eq!(
+        (
+            frac_mul_val.raw,
+            frac_mul_val.effective,
+            frac_mul_val.clamped
+        ),
+        (32_768, 32_768, false)
+    );
+    let frac_div: ByteExpr = "65536B / 0.5B".parse().unwrap();
+    let frac_div_val = frac_div.evaluate(&ctx, Bounds::BUFFER_BYTES).unwrap();
+    assert_eq!(
+        (
+            frac_div_val.raw,
+            frac_div_val.effective,
+            frac_div_val.clamped
+        ),
+        (131_072, 131_072, false)
     );
 
     // Missing bdp in context fails cleanly.
@@ -690,6 +719,51 @@ fn validates_schema_errors_and_cross_references() {
 }
 
 #[test]
+fn ack_frequency_three_state_override_roundtrips() {
+    let src = r#"
+schema_version = 2
+
+[quinn.public]
+ack_frequency = { ack_eliciting_threshold = 2, max_ack_delay = "25ms" }
+
+[[quinn.public.when]]
+match = { cpu_vendor = "AuthenticAMD", arch = "x86_64" }
+ack_frequency = "off"
+
+[[quinn.public.when]]
+match = { cpu_vendor = "GenuineIntel", arch = "x86_64" }
+initial_mtu = 1400
+
+[[quinn.public.when]]
+match = { arch = "aarch64" }
+ack_frequency = { ack_eliciting_threshold = 4, max_ack_delay = "10ms" }
+"#;
+    let profile = Profile::from_toml_str(src).expect("valid three-state ack_frequency profile");
+    let q = &profile.quinn["public"];
+    assert!(matches!(
+        q.ack_frequency,
+        Some(AckFrequencySetting::Enabled(cfg))
+            if cfg.ack_eliciting_threshold == 2
+                && cfg.max_ack_delay.as_duration() == Duration::from_millis(25)
+    ));
+    assert_eq!(q.when[0].ack_frequency, Some(AckFrequencySetting::Off));
+    assert_eq!(q.when[1].ack_frequency, None);
+    assert!(matches!(
+        q.when[2].ack_frequency,
+        Some(AckFrequencySetting::Enabled(cfg)) if cfg.ack_eliciting_threshold == 4
+    ));
+
+    let serialized = toml::to_string(&profile).expect("serialize");
+    let reparsed = Profile::from_toml_str(&serialized).expect("reparse");
+    assert_eq!(reparsed, profile);
+
+    assert!(matches!(
+        Profile::from_toml_str("schema_version = 2\n[quinn.p]\nack_frequency = \"on\""),
+        Err(Error::Toml(_))
+    ));
+}
+
+#[test]
 fn profile_discovery_prefers_env_then_embedded_then_errors() {
     let embedded = "schema_version = 2\n[runtime.main]\nevent_interval = 61\n";
     let file_toml = "schema_version = 2\n[runtime.main]\nevent_interval = 31\n";
@@ -702,7 +776,7 @@ fn profile_discovery_prefers_env_then_embedded_then_errors() {
     let (prof, src) = Profile::discover_with_env(
         |k| {
             assert_eq!(k, ENV_PROFILE_PATH);
-            Some(tmp_path.display().to_string())
+            Some(tmp_path.as_os_str().to_os_string())
         },
         Some(embedded),
     )
@@ -710,30 +784,64 @@ fn profile_discovery_prefers_env_then_embedded_then_errors() {
     assert_eq!(src, ProfileSource::EnvPath(tmp_path.clone()));
     assert_eq!(prof.runtime["main"].event_interval, Some(31));
 
-    // 2. Empty/whitespace env var falls back to embedded.
-    let (prof, src) =
-        Profile::discover_with_env(|_| Some("   ".to_owned()), Some(embedded)).unwrap();
+    // 2. Empty env var falls back to embedded.
+    let (prof, src) = Profile::discover_with_env(|_| Some(OsString::new()), Some(embedded))
+        .expect("empty env falls back");
     assert_eq!(src, ProfileSource::Embedded);
     assert_eq!(prof.runtime["main"].event_interval, Some(61));
 
-    // 3. Unset env var falls back to embedded.
+    // 3. Leading/trailing spaces in a filename are preserved (not trimmed or treated as empty).
+    let spaced_path = std::env::temp_dir().join(format!(
+        " tokio-tune-p02-spaced-{}.toml ",
+        std::process::id()
+    ));
+    std::fs::write(&spaced_path, file_toml).expect("write spaced profile");
+    let (prof, src) = Profile::discover_with_env(
+        |_| Some(spaced_path.as_os_str().to_os_string()),
+        Some(embedded),
+    )
+    .expect("discover spaced path");
+    assert_eq!(src, ProfileSource::EnvPath(spaced_path.clone()));
+    assert_eq!(prof.runtime["main"].event_interval, Some(31));
+    let _ = std::fs::remove_file(&spaced_path);
+
+    // 4. Non-UTF-8 Unix path is loaded verbatim instead of silently falling back to embedded.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut raw_name = format!("tokio-tune-p02-nonutf8-{}-", std::process::id()).into_bytes();
+        raw_name.push(0xFF);
+        raw_name.extend_from_slice(b".toml");
+        let non_utf8_path = std::env::temp_dir().join(OsString::from_vec(raw_name));
+        std::fs::write(&non_utf8_path, file_toml).expect("write non-utf8 profile");
+        let (prof, src) = Profile::discover_with_env(
+            |_| Some(non_utf8_path.as_os_str().to_os_string()),
+            Some(embedded),
+        )
+        .expect("discover non-utf8 path");
+        assert_eq!(src, ProfileSource::EnvPath(non_utf8_path.clone()));
+        assert_eq!(prof.runtime["main"].event_interval, Some(31));
+        let _ = std::fs::remove_file(&non_utf8_path);
+    }
+
+    // 5. Unset env var falls back to embedded.
     let (prof, src) = Profile::discover_with_env(|_| None, Some(embedded)).unwrap();
     assert_eq!(src, ProfileSource::Embedded);
     assert_eq!(prof.runtime["main"].event_interval, Some(61));
 
-    // 4. Process discover() with embedded when TOKIO_TUNE_PROFILE is unset.
+    // 6. Process discover() with embedded when TOKIO_TUNE_PROFILE is unset.
     if std::env::var_os(ENV_PROFILE_PATH).is_none() {
         let (_, src) = Profile::discover(Some(embedded)).unwrap();
         assert_eq!(src, ProfileSource::Embedded);
     }
 
-    // 5. Neither env var nor embedded returns NoProfileConfigured.
+    // 7. Neither env var nor embedded returns NoProfileConfigured.
     assert!(matches!(
         Profile::discover_with_env(|_| None, None),
         Err(Error::NoProfileConfigured)
     ));
 
-    // 6. Missing file returns Error::Io.
+    // 8. Missing file returns Error::Io.
     let missing = tmp_path.with_extension("missing.toml");
     assert!(matches!(
         Profile::from_file(&missing),
