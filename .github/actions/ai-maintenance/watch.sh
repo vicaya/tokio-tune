@@ -150,6 +150,7 @@ resolve_trusted() {
     # Explicit login allowlist: trust only TRUSTED_USERS + TRUSTED_BOTS.
     if [ "$(jq length "$work/trusted-users.json")" -gt 0 ]; then
         jq -cs '.[0] + .[1] | unique' "$work/trusted-users.json" "$work/trusted-bots.json" >"$work/trusted.json"
+        printf '[]\n' >"$work/lookup-failed.json"
         return 0
     fi
     # Otherwise verify each active commenter's *current* repository role via
@@ -164,17 +165,22 @@ resolve_trusted() {
         | map(select(. as $l | any($bots[]; . == $l) | not))
         | .[]' "$work/raw.json" >"$work/candidates"
     : >"$work/verified"
-    local login perm_json
+    : >"$work/failed"
+    local login enc perm_json
     while IFS= read -r login; do
         [ -n "$login" ] || continue
-        # Only query valid GitHub user logins (never bots or path characters).
-        if [[ ! $login =~ ^[a-z0-9]([a-z0-9-]{0,37}[a-z0-9])?$ ]]; then
+        # Bots are trusted only via TRUSTED_BOTS; skip dot segments and
+        # URL-encode the login as a single path segment so Enterprise Managed
+        # User logins (with "_") and other valid handles reach GitHub safely.
+        if [[ $login == *"[bot]" ]] || [ "$login" = "." ] || [ "$login" = ".." ]; then
             continue
         fi
-        if ! perm_json=$(gh api "repos/$repo/collaborators/$login/permission" \
-            --jq 'if type == "object" then {permission: (.permission // "" | tostring | ascii_downcase), role_name: (.role_name // "" | tostring | ascii_downcase)} else error("unexpected response") end' \
-            2>/dev/null); then
+        enc=$(jq -rn --arg s "$login" '$s | @uri')
+        if ! perm_json=$(gh api "repos/$repo/collaborators/$enc/permission" \
+            --jq 'if type == "object" and (.permission | type == "string") then {permission: (.permission | ascii_downcase), role_name: (.role_name // "" | tostring | ascii_downcase)} else error("unexpected response") end' \
+            2>/dev/null) || ! jq -e 'type == "object" and (.permission | type == "string")' <<<"$perm_json" >/dev/null 2>&1; then
             ai_log "could not verify repository permission for @$login; ignoring their feedback"
+            printf '%s\n' "$login" >>"$work/failed"
             continue
         fi
         if jq -e --slurpfile roles "$work/trusted-roles.json" '
@@ -188,6 +194,7 @@ resolve_trusted() {
     done <"$work/candidates"
     jq -Rn --slurpfile b "$work/trusted-bots.json" '[inputs | select(length > 0)] + $b[0] | unique' \
         "$work/verified" >"$work/trusted.json"
+    jq -Rn '[inputs | select(length > 0)] | unique' "$work/failed" >"$work/lookup-failed.json"
 }
 
 collect() {
@@ -308,7 +315,8 @@ while :; do
         # next round continues it. Each item handed over is recorded with
         # the digest of its body; the others keep what was recorded for them.
         jq --arg intro "$intro" --arg note "$note" --arg marker "$marker" --argjson budget "$budget" \
-            --slurpfile hs "$work/handed.json" --slurpfile all "$work/all.json" '
+            --slurpfile hs "$work/handed.json" --slurpfile all "$work/all.json" \
+            --slurpfile raw "$work/raw.json" --slurpfile failed "$work/lookup-failed.json" '
             def bytes: utf8bytelength;
             $hs[0] as $handed |
             def cut($n): if $n <= 0 then "" elif bytes <= $n then . else .[: (length * $n / bytes | floor)] | cut($n) end;
@@ -332,8 +340,13 @@ while :; do
                       | .partial = true | .full = true
                   else .full = true end
                 end)
-            # Items gone (deleted, or no longer trusted) are forgotten.
-            | ($all[0] | map({key: .key, value: true}) | from_entries) as $live
+            # Items gone (deleted, or confirmed no longer trusted) are forgotten.
+            # Live items whose author lookup failed transiently are excluded from
+            # this handoff, but their existing digests stay so recovery does not
+            # re-deliver unchanged feedback.
+            | ($failed[0] | map({key: ., value: true}) | from_entries) as $failed_logins
+            | (($all[0] | map({key: .key, value: true}) | from_entries)
+               + ($raw[0] | map(select($failed_logins[(.login // "" | ascii_downcase)]) | {key: .key, value: true}) | from_entries)) as $live
             | (.parts | length) as $n
             | ($total - $n + (if .partial then 1 else 0 end)) as $left
             | {handed: (.handed | with_entries(select($live[.key])) | to_entries | sort_by(.key)

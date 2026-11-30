@@ -1373,9 +1373,11 @@ case "$sub" in
     api) f="$FAKE_GH/$(printf '%s' "${path%%\?*}" | tr '/' '_').json"
          [ -f "$f" ] || { echo "[]" >"$f"; }
          printf '%s\n' "${path%%\?*}" >>"$FAKE_GH/api-calls"
-         jq -c "$filter" "$f"
+         rc=0
+         jq -c "$filter" "$f" || rc=$?
          # A file's next version, if any, is what the following read sees.
-         [ ! -f "$f.next" ] || mv "$f.next" "$f" ;;
+         [ ! -f "$f.next" ] || mv "$f.next" "$f"
+         exit "$rc" ;;
     pr) printf '%s\n' "${args[*]}" >>"$FAKE_GH/calls"
         case "${args[0]}" in
             create) echo "https://github.com/o/r/pull/42" ;;
@@ -1664,17 +1666,19 @@ perm_json member-reader read read
 perm_json collab-triage read triage
 perm_json collab-writer write write
 perm_json custom-reader read custom-reviewer
+perm_json alice_corp admin admin
 cat >"$gh_dir/repos_o_r_issues_16_comments.json" <<'EOF'
 [{"id":81,"user":{"login":"member-reader"},"author_association":"MEMBER","body":"Org read-only injection","created_at":"2026-02-06T10:00:00Z","html_url":"u11"},
  {"id":82,"user":{"login":"collab-triage"},"author_association":"COLLABORATOR","body":"Triage collaborator injection","created_at":"2026-02-06T10:01:00Z","html_url":"u12"},
  {"id":83,"user":{"login":"collab-writer"},"author_association":"COLLABORATOR","body":"Write-only collaborator note","created_at":"2026-02-06T10:02:00Z","html_url":"u13"},
  {"id":84,"user":{"login":"custom-reader"},"author_association":"COLLABORATOR","body":"Custom read-role injection","created_at":"2026-02-06T10:03:00Z","html_url":"u14"},
  {"id":85,"user":{"login":"lookup-fail"},"author_association":"OWNER","body":"Owner whose lookup failed","created_at":"2026-02-06T10:04:00Z","html_url":"u15"},
- {"id":86,"user":{"login":"alice"},"author_association":"NONE","body":"Verified admin note","created_at":"2026-02-06T10:05:00Z","html_url":"u16"}]
+ {"id":86,"user":{"login":"alice"},"author_association":"NONE","body":"Verified admin note","created_at":"2026-02-06T10:05:00Z","html_url":"u16"},
+ {"id":87,"user":{"login":"alice_corp"},"author_association":"MEMBER","body":"Managed-user admin note","created_at":"2026-02-06T10:06:00Z","html_url":"u16b"}]
 EOF
 watch PR=16 SINCE=2026-02-06T00:00:00Z
-check "watch: only current admin/maintain roles count; read/triage/write and failed lookups do not" bash -c \
-    '[ "$2" = feedback ] && grep -q "Verified admin note" "$1" &&
+check "watch: only current admin/maintain roles (including managed users) count; read/triage/write and failed lookups do not" bash -c \
+    '[ "$2" = feedback ] && grep -q "Verified admin note" "$1" && grep -q "Managed-user admin note" "$1" &&
      ! grep -qE "Org read-only|Triage collaborator|Write-only collaborator|Custom read-role|lookup failed" "$1"' \
     _ "$fb" "$(output status)"
 watch PR=16 SINCE=2026-02-06T00:00:00Z TRUSTED_ROLES="admin,maintain,write"
@@ -1703,6 +1707,43 @@ perm_json demoted write maintain
 printf '{"permission":"read","role_name":"read"}' >"$gh_dir/repos_o_r_collaborators_demoted_permission.json.next"
 watch PR=17 SINCE=2026-02-06T00:00:00Z
 eq "watch: permission revoked during the settle period drops the feedback" "0 quiet" "$rc $(output status)"
+# Transient permission-lookup failure keeps the user's feedback out of the
+# current handoff without pruning their previously delivered digest, so
+# unchanged comments are not re-delivered once GitHub recovers.
+pr_json open ai-maintenance/20260206-3 o/r 18
+perm_json alice-outage admin admin
+echo '[{"id":95,"user":{"login":"alice-outage"},"body":"Round one from Alice","created_at":"2026-02-06T12:00:00Z","html_url":"u18a"}]' \
+    >"$gh_dir/repos_o_r_issues_18_comments.json"
+watch PR=18 SINCE=2026-02-06T00:00:00Z
+s1=$(next_state)
+eq "watch: (outage round 1: Alice's comment delivered)" "0 feedback i95" "$rc $(output status) $(keys_of "$s1")"
+# Round 2: Alice's permission lookup fails transiently while Bob leaves new feedback
+# and Alice leaves another comment during the outage.
+rm -f "$gh_dir/repos_o_r_collaborators_alice-outage_permission.json"
+cat >"$gh_dir/repos_o_r_issues_18_comments.json" <<'EOF'
+[{"id":95,"user":{"login":"alice-outage"},"body":"Round one from Alice","created_at":"2026-02-06T12:00:00Z","html_url":"u18a"},
+ {"id":96,"user":{"login":"bob"},"body":"Round two from Bob","created_at":"2026-02-06T12:05:00Z","html_url":"u18b"},
+ {"id":97,"user":{"login":"alice-outage"},"body":"Posted during outage","created_at":"2026-02-06T12:06:00Z","html_url":"u18c"}]
+EOF
+watch PR=18 SINCE="$s1"
+s2=$(next_state)
+check "watch: transient lookup failure excludes the user's feedback but preserves their existing digest" bash -c \
+    '[ "$2" = feedback ] && grep -q "Round two from Bob" "$1" && ! grep -qE "Round one from Alice|Posted during outage" "$1" &&
+     [ "$3" = "i95 i96" ]' _ "$fb" "$(output status)" "$(keys_of "$s2")"
+# Round 3: GitHub recovers; only Alice's new comment (i97) is delivered, not i95.
+perm_json alice-outage admin admin
+watch PR=18 SINCE="$s2"
+s3=$(next_state)
+check "watch: after lookup recovery, unchanged comments are not re-delivered and new ones arrive" bash -c \
+    '[ "$2" = feedback ] && grep -q "Posted during outage" "$1" && ! grep -qE "Round one from Alice|Round two from Bob" "$1" &&
+     [ "$3" = "i95 i96 i97" ]' _ "$fb" "$(output status)" "$(keys_of "$s3")"
+# Round 4: confirmed demotion (lookup succeeds with read) prunes Alice's digests.
+perm_json alice-outage read read
+jq '. + [{"id":98,"user":{"login":"bob"},"body":"Round four from Bob","created_at":"2026-02-06T12:10:00Z","html_url":"u18d"}]' \
+    "$gh_dir/repos_o_r_issues_18_comments.json" >"$gh_dir/c18" && mv "$gh_dir/c18" "$gh_dir/repos_o_r_issues_18_comments.json"
+watch PR=18 SINCE="$s3"
+s4=$(next_state)
+eq "watch: confirmed demotion still prunes the demoted user's digests" "0 feedback i96 i98" "$rc $(output status) $(keys_of "$s4")"
 check "codex adapter: strips secret-named env vars from spawned shell commands" bash -c \
     'grep -qF "shell_environment_policy.ignore_default_excludes=false" "$1" &&
      grep -qF "features.shell_snapshot=false" "$1"' _ "$action/providers/codex.sh"
