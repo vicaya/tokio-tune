@@ -4,8 +4,22 @@ async fn entry_with_profile(profile: tokio_tune::Profile) -> Result<(), tokio_tu
     Ok(())
 }
 
+#[tokio_tune::main(runtime = "main")]
+async fn entry_boxed_error(
+    profile: tokio_tune::Profile,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = profile.explain()?;
+    Ok(())
+}
+
 #[tokio_tune::main]
 async fn entry_defaults() {}
+
+// `impl Trait` return types on entry points (e.g. `impl std::process::Termination`).
+#[tokio_tune::main]
+async fn entry_impl_termination() -> impl std::process::Termination {
+    std::process::ExitCode::SUCCESS
+}
 
 // Receiver-free associated entry points using `Self` inside an `impl` block.
 pub struct Server;
@@ -38,7 +52,9 @@ async fn entry_cfg_unix_only(#[cfg(unix)] _profile: tokio_tune::Profile) {}
 
 fn main() {
     let _ = entry_with_profile as fn() -> Result<(), tokio_tune::Error>;
+    let _ = entry_boxed_error as fn() -> Result<(), Box<dyn std::error::Error>>;
     let _ = entry_defaults as fn();
+    let _ = || -> _ { entry_impl_termination() };
     let _ = Server::start as fn() -> Server;
     let _ = GenericServer::<u32>::start as fn() -> GenericServer<u32>;
     let _ = entry_cfg_windows_only as fn();

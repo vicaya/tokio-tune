@@ -56,6 +56,11 @@ async fn entry_cfg_stripped_param(
     "cfg-ok"
 }
 
+#[tokio_tune::main(runtime = "control", embed = "tests/fixtures/macro_profile.toml")]
+async fn entry_impl_termination() -> impl std::process::Termination {
+    std::process::ExitCode::SUCCESS
+}
+
 #[test]
 fn main_macro_executes_embedded_profile_variants() {
     if std::env::var_os("TOKIO_TUNE_PROFILE").is_none() {
@@ -64,6 +69,7 @@ fn main_macro_executes_embedded_profile_variants() {
         assert_eq!(entry_default_runtime_and_early_return(), Some(61));
         assert_eq!(DemoServer::start(), DemoServer(Some(61)));
         assert_eq!(entry_cfg_stripped_param(), "cfg-ok");
+        let _ = entry_impl_termination();
     }
 }
 

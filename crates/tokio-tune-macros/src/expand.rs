@@ -132,21 +132,16 @@ pub(crate) fn expand_main(
     let output = &func.sig.output;
     let block = &func.block;
 
-    let closure_ret = match output {
-        syn::ReturnType::Default => quote!(-> ()),
-        syn::ReturnType::Type(_, _) => quote!(#output),
-    };
-
     let body_closure = match func.sig.inputs.first() {
         None => quote! {
-            async move || #closure_ret #block
+            async move || #block
         },
         Some(FnArg::Typed(pat_type)) => {
             let param_attrs = &pat_type.attrs;
             let pat = &pat_type.pat;
             let ty = &pat_type.ty;
             quote! {
-                async move || #closure_ret {
+                async move || {
                     #(#param_attrs)*
                     let #pat: #ty = __tokio_tune_profile;
                     #block
@@ -268,7 +263,7 @@ mod tests {
         assert!(text.contains("Profile :: discover"));
         assert!(text.contains("Option :: None"));
         assert!(text.contains("build_runtime (\"main\")"));
-        assert!(text.contains("async move || -> ()"));
+        assert!(text.contains("async move ||"));
         assert!(text.contains("__tokio_tune_body ()"));
 
         // Explicit runtime, relative embed, crate path override, cfg-gated parameter, Self return.
@@ -302,7 +297,8 @@ mod tests {
         assert!(
             text.contains("# [cfg (unix)] let profile : my_tune :: Profile = __tokio_tune_profile")
         );
-        assert!(text.contains("async move || -> Result < Self , String >"));
+        assert!(text.contains("pub fn main () -> Result < Self , String >"));
+        assert!(!text.contains("async move || ->"));
 
         // String-form crate path + absolute embed path.
         let abs_str = prof_abs.to_str().unwrap();
