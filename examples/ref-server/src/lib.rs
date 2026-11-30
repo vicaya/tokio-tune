@@ -29,7 +29,8 @@ use tokio_tune::Profile;
 use tokio_tune_hyper::{TcpAcceptor, http1_server_from_resolved};
 use tokio_tune_probe::{Probe, ProbeServer, SocketKind};
 use tokio_tune_quinn::{
-    endpoint_config_from_resolved_with_warnings, server_config_from_resolved_with_warnings,
+    bind_udp_sockets_verified, endpoint_config_from_resolved_with_warnings,
+    server_config_from_resolved_with_warnings,
 };
 use tokio_tune_tonic::{server_from_resolved_with_warnings, tcp_incoming};
 use tonic::body::Body;
@@ -114,6 +115,10 @@ pub enum Error {
     #[error(transparent)]
     Probe(#[from] tokio_tune_probe::Error),
 
+    /// Conflicting server configuration against the resolved profile.
+    #[error("configuration conflict: {0}")]
+    ConfigConflict(String),
+
     /// TLS certificate generation or parsing error.
     #[error("TLS setup error: {0}")]
     Tls(String),
@@ -159,8 +164,13 @@ pub struct RefServerConfig {
     pub ready_file: Option<PathBuf>,
     /// Optional `[quinn.<name>]` section name (default `"public"`).
     pub quinn_section: String,
-    /// Optional `[socket.<name>]` section name for QUIC UDP (default `"quic_public"`).
-    pub quic_socket_section: String,
+    /// Optional explicit `[socket.<name>]` section override for QUIC UDP.
+    ///
+    /// Defaults to `None`, which uses the socket referenced by
+    /// `[quinn.<quinn_section>].socket`. If set to `Some(sec)` while
+    /// `[quinn.<quinn_section>].socket` names a different section, startup
+    /// fails with [`Error::ConfigConflict`].
+    pub quic_socket_section: Option<String>,
     /// Optional `[h2.<name>]` section name (default `"grpc"`).
     pub grpc_section: String,
     /// Optional `[http1.<name>]` section name (default `"rest"`).
@@ -187,7 +197,7 @@ impl RefServerConfig {
             tls_sans: vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
             ready_file: None,
             quinn_section: "public".to_owned(),
-            quic_socket_section: "quic_public".to_owned(),
+            quic_socket_section: None,
             grpc_section: "grpc".to_owned(),
             http1_section: "rest".to_owned(),
         }
@@ -199,6 +209,8 @@ impl RefServerConfig {
 pub struct ReadyInfo {
     /// Bound QUIC UDP address.
     pub quic_addr: SocketAddr,
+    /// Number of active QUIC UDP endpoint shards (`[quinn.<name>].endpoints`).
+    pub quic_endpoints: usize,
     /// Bound gRPC (HTTP/2) TCP address.
     pub grpc_addr: SocketAddr,
     /// Bound HTTP/1.1 TCP address.
@@ -214,7 +226,7 @@ pub struct RefServerHandle {
     ready: ReadyInfo,
     ca_cert_pem: Vec<u8>,
     probe: Probe,
-    quic_endpoint: quinn::Endpoint,
+    quic_endpoints: Vec<quinn::Endpoint>,
     probe_tcp_server: Option<ProbeServer>,
     probe_unix_server: Option<ProbeServer>,
     shutdown_tx: watch::Sender<bool>,
@@ -241,14 +253,42 @@ impl RefServerHandle {
             })?;
         }
 
-        // 2. QUIC endpoint configured via tokio-tune + tokio-tune-quinn.
-        let (udp_sock, udp_verif) =
-            resolved.udp_socket_verified(&config.quic_socket_section, config.quic_addr)?;
-        let quic_addr = udp_sock.local_addr().map_err(|source| Error::Io {
-            op: "read QUIC local_addr",
-            source,
+        // 2. QUIC endpoint shard(s) configured via tokio-tune + tokio-tune-quinn.
+        let resolved_quinn = resolved.quinn.get(&config.quinn_section).ok_or_else(|| {
+            tokio_tune_quinn::Error::UnknownSection {
+                name: config.quinn_section.clone(),
+            }
         })?;
-        probe.record_verification(SocketKind::Udp, &udp_verif);
+        if let Some(ref requested_sock) = config.quic_socket_section {
+            match resolved_quinn.socket.as_deref() {
+                Some(profile_sock) if profile_sock != requested_sock => {
+                    return Err(Error::ConfigConflict(format!(
+                        "quic_socket_section `{requested_sock}` conflicts with quinn.{}.socket = `{profile_sock}`",
+                        config.quinn_section
+                    )));
+                }
+                None => {
+                    return Err(Error::ConfigConflict(format!(
+                        "quic_socket_section `{requested_sock}` was specified, but quinn.{} has no `socket` field",
+                        config.quinn_section
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+
+        let bound_udp =
+            bind_udp_sockets_verified(&resolved, &config.quinn_section, config.quic_addr)?;
+        let quic_addr = bound_udp
+            .sockets
+            .first()
+            .ok_or_else(|| Error::ConfigConflict("no QUIC UDP sockets bound".to_owned()))?
+            .socket
+            .local_addr()
+            .map_err(|source| Error::Io {
+                op: "read QUIC local_addr",
+                source,
+            })?;
 
         let (quic_srv_cfg, _) =
             server_config_from_resolved_with_warnings(&resolved, &config.quinn_section, quic_tls)?;
@@ -258,13 +298,28 @@ impl RefServerHandle {
             op: "resolve quinn tokio runtime",
             source: std::io::Error::other("no active Tokio runtime"),
         })?;
-        let quic_endpoint =
-            quinn::Endpoint::new(quic_ep_cfg, Some(quic_srv_cfg), udp_sock, quic_runtime).map_err(
-                |source| Error::Io {
-                    op: "create QUIC server endpoint",
-                    source,
-                },
-            )?;
+
+        let mut quic_endpoints = Vec::with_capacity(bound_udp.sockets.len());
+        for (idx, shard) in bound_udp.sockets.into_iter().enumerate() {
+            if idx == 0 {
+                probe.record_verification(SocketKind::Udp, &shard.verification);
+            } else {
+                let mut shard_verif = shard.verification;
+                shard_verif.section = format!("{}#{idx}", shard_verif.section);
+                probe.record_verification(SocketKind::Udp, &shard_verif);
+            }
+            let ep = quinn::Endpoint::new(
+                quic_ep_cfg.clone(),
+                Some(quic_srv_cfg.clone()),
+                shard.socket,
+                Arc::clone(&quic_runtime),
+            )
+            .map_err(|source| Error::Io {
+                op: "create QUIC server endpoint",
+                source,
+            })?;
+            quic_endpoints.push(ep);
+        }
 
         // 3. Tonic gRPC (HTTP/2) server configured via tokio-tune-tonic.
         let grpc_listener = tokio::net::TcpListener::bind(config.grpc_addr)
@@ -326,11 +381,11 @@ impl RefServerHandle {
             (None, None);
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut tasks = Vec::with_capacity(3);
+        let mut tasks = Vec::with_capacity(quic_endpoints.len() + 2);
 
-        // Spawn QUIC accept loop.
-        {
-            let ep = quic_endpoint.clone();
+        // Spawn one QUIC accept loop per bound endpoint shard.
+        for ep in &quic_endpoints {
+            let ep = ep.clone();
             let mut rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
                 loop {
@@ -387,6 +442,7 @@ impl RefServerHandle {
 
         let ready = ReadyInfo {
             quic_addr,
+            quic_endpoints: quic_endpoints.len(),
             grpc_addr,
             http_addr,
             probe_tcp_addr,
@@ -407,7 +463,7 @@ impl RefServerHandle {
             ready,
             ca_cert_pem,
             probe,
-            quic_endpoint,
+            quic_endpoints,
             probe_tcp_server,
             probe_unix_server,
             shutdown_tx,
@@ -437,7 +493,9 @@ impl RefServerHandle {
     /// Gracefully shut down all listeners and background server tasks.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        self.quic_endpoint.close(0u32.into(), b"server shutdown");
+        for ep in &self.quic_endpoints {
+            ep.close(0u32.into(), b"server shutdown");
+        }
         if let Some(srv) = self.probe_tcp_server.take() {
             srv.shutdown().await;
         }

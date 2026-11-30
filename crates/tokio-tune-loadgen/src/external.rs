@@ -187,12 +187,25 @@ pub fn build_command(spec: &ExternalRunSpec) -> Result<ExternalCommand, Error> {
             args.push(spec.target.clone());
         }
         ExternalTool::H2load => {
+            // h2load's `--rps` is per client (`-c`), whereas `ExternalRunSpec::rate_rps`
+            // is the aggregate target rate across all clients.
+            let per_client_rps = spec.rate_rps / (spec.concurrency as f64);
+            if !per_client_rps.is_finite() || per_client_rps < 1e-6 {
+                return Err(Error::InvalidConfig {
+                    field: "external.rate_rps".to_owned(),
+                    reason: format!(
+                        "h2load per-client rate ({} / {} = {per_client_rps}) is below minimum representable positive --rps (0 means unlimited in h2load)",
+                        spec.rate_rps, spec.concurrency
+                    ),
+                });
+            }
+            let rps_arg = format_h2load_rps(per_client_rps);
             args.push("-D".to_owned());
             args.push(dur_secs.to_string());
             args.push("-c".to_owned());
             args.push(spec.concurrency.to_string());
             args.push("--rps".to_owned());
-            args.push(qps_rounded.to_string());
+            args.push(rps_arg);
             args.extend(spec.extra_args.iter().cloned());
             args.push(spec.target.clone());
         }
@@ -203,6 +216,16 @@ pub fn build_command(spec: &ExternalRunSpec) -> Result<ExternalCommand, Error> {
         program: spec.tool.program_name().to_owned(),
         args,
     })
+}
+
+fn format_h2load_rps(per_client_rps: f64) -> String {
+    let rounded = per_client_rps.round();
+    if (per_client_rps - rounded).abs() < 1e-9 && rounded >= 1.0 && rounded <= u64::MAX as f64 {
+        (rounded as u64).to_string()
+    } else {
+        let s = format!("{per_client_rps:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
 }
 
 /// Execute an [`ExternalCommand`] directly without a shell and parse its

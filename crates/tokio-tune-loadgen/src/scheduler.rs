@@ -756,7 +756,21 @@ pub async fn run_load(
     }
 
     let schedule_end = Instant::now();
-    // Wait for all in-flight tasks up to drain_timeout so tail latencies are not truncated.
+    // On normal completion, keep the measurement window open until `measure_end`
+    // before sampling post-measurement CPU and starting the post-window drain
+    // grace period (so low-rate requests are not canceled mid-window, while
+    // early byte-cap stops still drain immediately).
+    if !stopped_by_byte_cap && measure_end > schedule_end {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(measure_end)).await;
+    }
+
+    // Sample loadgen CPU right at the measurement-window boundary (before
+    // draining slow in-flight requests) so idle wait during `drain_timeout`
+    // never dilutes CPU saturation detection.
+    let cpu_after = read_process_cpu();
+    let cpu_after_at = Instant::now();
+
+    // Wait for all in-flight tasks up to `drain_timeout` so tail latencies are not truncated.
     let permits_needed = config.max_in_flight as u32;
     let drained =
         tokio::time::timeout(config.drain_timeout, semaphore.acquire_many(permits_needed)).await;
@@ -768,9 +782,6 @@ pub async fn run_load(
         )
         .await;
     }
-
-    let cpu_after = read_process_cpu();
-    let cpu_after_at = Instant::now();
 
     let active_measure_duration = if !measure_started {
         Duration::ZERO

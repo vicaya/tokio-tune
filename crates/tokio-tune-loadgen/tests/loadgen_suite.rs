@@ -482,7 +482,7 @@ fn external_tool_builders_and_parsers_oha_ghz_h2load() {
     assert_eq!(ghz_sum.failed, 5);
     assert_eq!(ghz_sum.p99_ns, Some(9_500_000));
 
-    // 3. h2load command + text parser.
+    // 3. h2load command + text parser (aggregate rate_rps -> per-client --rps!).
     let h2_cmd = build_command(&ExternalRunSpec {
         tool: ExternalTool::H2load,
         target: "http://127.0.0.1:8080/".to_owned(),
@@ -496,6 +496,44 @@ fn external_tool_builders_and_parsers_oha_ghz_h2load() {
     })
     .unwrap();
     assert_eq!(h2_cmd.program, "h2load");
+    let rps_pos = h2_cmd.args.iter().position(|a| a == "--rps").unwrap();
+    assert_eq!(
+        h2_cmd.args[rps_pos + 1],
+        "125",
+        "1000 aggregate RPS / 8 clients must pass --rps 125 per client"
+    );
+
+    // Fractional per-client rate (100 aggregate / 8 clients = 12.5 per client).
+    let h2_frac = build_command(&ExternalRunSpec {
+        tool: ExternalTool::H2load,
+        target: "http://127.0.0.1:8080/".to_owned(),
+        rate_rps: 100.0,
+        duration: Duration::from_secs(10),
+        concurrency: 8,
+        proto: None,
+        method: None,
+        insecure: false,
+        extra_args: vec![],
+    })
+    .unwrap();
+    let frac_pos = h2_frac.args.iter().position(|a| a == "--rps").unwrap();
+    assert_eq!(h2_frac.args[frac_pos + 1], "12.5");
+
+    // Reject per-client underflow that would turn into `--rps 0` (unlimited in h2load).
+    assert!(
+        build_command(&ExternalRunSpec {
+            tool: ExternalTool::H2load,
+            target: "http://127.0.0.1:8080/".to_owned(),
+            rate_rps: 1.0,
+            duration: Duration::from_secs(10),
+            concurrency: 10_000_000,
+            proto: None,
+            method: None,
+            insecure: false,
+            extra_args: vec![],
+        })
+        .is_err()
+    );
 
     let h2_out = "\
 finished in 10.00s, 999.40 req/s, 1.25MB/s
@@ -935,4 +973,303 @@ async fn drivers_and_external_validation_error_paths() {
     bad_cfg.cpu_saturation_threshold = 0.8;
     bad_cfg.loadgen_cpus = Some(0);
     assert!(bad_cfg.validate().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn low_rate_window_does_not_cancel_early_and_cpu_samples_before_drain() {
+    // 1. Codex 4738572716: 0.5 rps with 350ms measurement window and 50ms drain_timeout.
+    // The sole arrival at t=0 takes 180ms (finishes INSIDE the 350ms window, well after 50ms).
+    // Must complete cleanly instead of being canceled at t=50ms!
+    let low_rate = Arc::new(MockWorkload {
+        name: "low-rate".to_owned(),
+        est_bytes: 64,
+        tx: 32,
+        rx: 32,
+        delay: Duration::from_millis(180),
+        ok: true,
+        calls: Arc::new(AtomicU64::new(0)),
+    });
+    let mut cfg = LoadConfig::new(0.5, Duration::from_millis(350));
+    cfg.request_timeout = Duration::from_secs(2);
+    cfg.drain_timeout = Duration::from_millis(50);
+    let report = run_load(cfg, vec![WeightedWorkload::new(1.0, low_rate)])
+        .await
+        .expect("low-rate run");
+    assert_eq!(report.aggregate.scheduled, 1);
+    assert_eq!(report.aggregate.ok, 1);
+    assert_eq!(report.aggregate.timed_out, 0);
+
+    // 2. Codex 4738572726: CPU is sampled at `measure_end` BEFORE waiting on slow post-window
+    // stragglers during `drain_timeout`, so idle drain does not dilute CPU saturation.
+    struct CpuThenStraggleWorkload;
+    impl Workload for CpuThenStraggleWorkload {
+        fn name(&self) -> &str {
+            "cpu-straggle"
+        }
+        fn execute(&self, seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
+            Box::pin(async move {
+                if seq == 0 {
+                    // Burn ~70ms of real user CPU inside a 150ms measurement window (~0.45 core).
+                    let spin_end = Instant::now() + Duration::from_millis(70);
+                    let mut acc = 0u64;
+                    while Instant::now() < spin_end {
+                        acc = acc.wrapping_add(1);
+                    }
+                    std::hint::black_box(acc);
+                    RequestOutcome::ok(16, 16)
+                } else {
+                    // Straggler finishes 500ms AFTER the 150ms measurement window (during drain).
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    RequestOutcome::ok(16, 16)
+                }
+            })
+        }
+    }
+
+    let mut cfg_cpu = LoadConfig::new(20.0, Duration::from_millis(150));
+    cfg_cpu.drain_timeout = Duration::from_secs(2);
+    cfg_cpu.request_timeout = Duration::from_secs(2);
+    cfg_cpu.loadgen_cpus = Some(1);
+    let cpu_report = run_load(
+        cfg_cpu,
+        vec![WeightedWorkload::new(
+            1.0,
+            Arc::new(CpuThenStraggleWorkload),
+        )],
+    )
+    .await
+    .expect("cpu pre-drain run");
+    assert!(cpu_report.aggregate.ok >= 2);
+    // Straggler was drained and recorded in tail latency.
+    assert!(cpu_report.aggregate.latency.max_ns >= 500_000_000);
+    if cfg!(target_os = "linux") {
+        let cores = cpu_report
+            .telemetry
+            .cpu_utilization_cores
+            .expect("linux CPU cores");
+        // Without sampling before drain, ~70ms / ~750ms would be ~0.09 cores.
+        // Sampled at the 150ms boundary, ~70ms / ~150ms >= 0.25 cores!
+        assert!(
+            cores >= 0.20,
+            "expected pre-drain CPU utilization >= 0.20 cores (undiluted by 600ms drain), got {cores}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http1_long_path_byte_reservation_bounds_actual_transfer() {
+    let server = RefServerHandle::start(RefServerConfig::ephemeral_loopback())
+        .await
+        .expect("start ref-server");
+    let http_addr = server.ready_info().http_addr;
+
+    // 2 KiB `/items/...` path + default 1 KiB response => > 3 KiB actual transfer!
+    let long_path = format!("/items/{}", "a".repeat(2048));
+    let mut cfg = Http1DriverConfig::new(http_addr);
+    cfg.path_template = long_path;
+    cfg.payload = PayloadRange::fixed(1024);
+    cfg.connections = 1;
+    let driver = Arc::new(Http1Driver::connect(cfg).await.expect("connect http1"));
+
+    let est = driver.estimated_request_bytes();
+    assert!(
+        est > 3072,
+        "estimated_request_bytes ({est}) must include 2 KiB path + Host + 1 KiB response"
+    );
+
+    // Cap of 2048 bytes MUST NOT admit a request whose transfer exceeds 2048 bytes!
+    let mut too_small = LoadConfig::new(50.0, Duration::from_millis(100));
+    too_small.max_bytes = Some(2048);
+    let rep_small = run_load(
+        too_small,
+        vec![WeightedWorkload::new(1.0, Arc::clone(&driver) as _)],
+    )
+    .await
+    .expect("run small cap");
+    assert!(rep_small.stopped_by_byte_cap);
+    assert_eq!(rep_small.aggregate.ok, 0);
+    assert_eq!(rep_small.total_bytes_tx + rep_small.total_bytes_rx, 0);
+
+    // Cap equal to `est` admits 1 request and actual bytes stay <= est.
+    let mut exact = LoadConfig::new(50.0, Duration::from_millis(100));
+    exact.max_bytes = Some(est);
+    let rep_exact = run_load(exact, vec![WeightedWorkload::new(1.0, driver)])
+        .await
+        .expect("run exact cap");
+    assert!(rep_exact.stopped_by_byte_cap);
+    assert_eq!(rep_exact.aggregate.ok, 1);
+    assert!(rep_exact.total_bytes_tx + rep_exact.total_bytes_rx <= est);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_rejects_non_http_schemes_without_profile_and_rejects_empty_unary_body() {
+    // 1. Astra 4738609002: identical plaintext scheme validation with AND without profile.
+    let profile = Profile::from_toml_str(DEFAULT_REF_PROFILE_TOML).unwrap();
+    for bad_uri in [
+        "https://127.0.0.1:50051",
+        "grpcs://127.0.0.1:50051",
+        "/relative",
+    ] {
+        let no_profile = GrpcDriverConfig::new(bad_uri, "api.V1/Get");
+        assert!(
+            GrpcDriver::connect(no_profile).await.is_err(),
+            "GrpcDriver without profile must reject `{bad_uri}`"
+        );
+        let mut with_profile = GrpcDriverConfig::new(bad_uri, "api.V1/Get");
+        with_profile.profile = Some((profile.clone(), "grpc".to_owned()));
+        assert!(
+            GrpcDriver::connect(with_profile).await.is_err(),
+            "GrpcDriver with profile must reject `{bad_uri}`"
+        );
+    }
+
+    // 2. Astra 4738609007: HTTP 200 + grpc-status: 0 with an EMPTY body (0 bytes) MUST fail,
+    // while a valid 5-byte google.protobuf.Empty frame (`[0, 0, 0, 0, 0]`) MUST succeed!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let io = hyper_util::rt::TokioIo::new(stream);
+        let svc =
+            hyper::service::service_fn(|req: http::Request<hyper::body::Incoming>| async move {
+                let body_bytes = if req.uri().path() == "/api.V1/EmptyProto" {
+                    // Valid 5-byte google.protobuf.Empty frame (uncompressed, length 0).
+                    bytes::Bytes::from_static(&[0, 0, 0, 0, 0])
+                } else {
+                    // Missing unary response message frame (0 bytes)!
+                    bytes::Bytes::new()
+                };
+                let mut resp = http::Response::new(http_body_util::Full::new(body_bytes));
+                resp.headers_mut().insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/grpc"),
+                );
+                resp.headers_mut()
+                    .insert("grpc-status", http::HeaderValue::from_static("0"));
+                Ok::<_, std::convert::Infallible>(resp)
+            });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(io, svc)
+            .await;
+    });
+
+    let mut missing_cfg = GrpcDriverConfig::new(format!("http://{addr}"), "api.V1/NoBody");
+    missing_cfg.connections = 1;
+    let missing_driver = GrpcDriver::connect(missing_cfg)
+        .await
+        .expect("connect mock h2");
+    let missing_out = missing_driver.execute(0).await;
+    assert!(
+        !missing_out.ok,
+        "empty unary gRPC body with grpc-status=0 must be rejected: {missing_out:?}"
+    );
+    assert!(
+        missing_out
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("expected >= 5 bytes")
+    );
+    drop(missing_driver);
+    let _ = srv_task.await;
+
+    // Now test valid 5-byte google.protobuf.Empty frame on a fresh listener.
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let srv_task2 = tokio::spawn(async move {
+        let (stream, _) = listener2.accept().await.unwrap();
+        let io = hyper_util::rt::TokioIo::new(stream);
+        let svc =
+            hyper::service::service_fn(|_req: http::Request<hyper::body::Incoming>| async move {
+                let mut resp =
+                    http::Response::new(http_body_util::Full::new(bytes::Bytes::from_static(&[
+                        0, 0, 0, 0, 0,
+                    ])));
+                resp.headers_mut().insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/grpc"),
+                );
+                resp.headers_mut()
+                    .insert("grpc-status", http::HeaderValue::from_static("0"));
+                Ok::<_, std::convert::Infallible>(resp)
+            });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(io, svc)
+            .await;
+    });
+    let mut empty_proto_cfg = GrpcDriverConfig::new(format!("http://{addr2}"), "api.V1/EmptyProto");
+    empty_proto_cfg.connections = 1;
+    let empty_proto_driver = GrpcDriver::connect(empty_proto_cfg).await.unwrap();
+    let empty_proto_out = empty_proto_driver.execute(0).await;
+    assert!(
+        empty_proto_out.ok,
+        "valid 5-byte Empty frame must succeed: {empty_proto_out:?}"
+    );
+    drop(empty_proto_driver);
+    let _ = srv_task2.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ref_server_honors_quinn_endpoint_sharding_and_rejects_conflicts() {
+    // 1. Conflicting quic_socket_section override fails explicitly.
+    let mut conflict_cfg = RefServerConfig::ephemeral_loopback();
+    conflict_cfg.quic_socket_section = Some("different_socket".to_owned());
+    assert!(matches!(
+        RefServerHandle::start(conflict_cfg).await,
+        Err(tokio_tune_ref_server::Error::ConfigConflict(_))
+    ));
+
+    // 2. endpoints = 2 without reuse_port = true fails with ReusePortRequired.
+    let bad_shard_toml = DEFAULT_REF_PROFILE_TOML.replace(
+        "endpoints                   = 1",
+        "endpoints                   = 2",
+    );
+    let mut bad_shard_cfg = RefServerConfig::ephemeral_loopback();
+    bad_shard_cfg.profile = Profile::from_toml_str(&bad_shard_toml).unwrap();
+    assert!(matches!(
+        RefServerHandle::start(bad_shard_cfg).await,
+        Err(tokio_tune_ref_server::Error::QuinnAdapter(
+            tokio_tune_quinn::Error::ReusePortRequired { endpoints: 2, .. }
+        ))
+    ));
+
+    // 3. endpoints = 2 WITH reuse_port = true binds and serves 2 QUIC shards on Unix!
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    {
+        let sharded_toml = DEFAULT_REF_PROFILE_TOML
+            .replace("reuse_port  = false", "reuse_port  = true")
+            .replace(
+                "endpoints                   = 1",
+                "endpoints                   = 2",
+            );
+        let mut sharded_cfg = RefServerConfig::ephemeral_loopback();
+        sharded_cfg.profile = Profile::from_toml_str(&sharded_toml).unwrap();
+        let server = RefServerHandle::start(sharded_cfg)
+            .await
+            .expect("start 2-shard ref-server");
+        assert_eq!(server.ready_info().quic_endpoints, 2);
+
+        let snap = server.probe().snapshot();
+        assert!(snap.sockets.iter().any(|s| s.section == "quic_public"));
+        assert!(snap.sockets.iter().any(|s| s.section == "quic_public#1"));
+
+        let mut q_cfg = QuinnDriverConfig::new(
+            server.ready_info().quic_addr,
+            "localhost",
+            server.ca_cert_pem().to_vec(),
+        );
+        q_cfg.connections = 4;
+        q_cfg.payload = PayloadRange::fixed(256);
+        let driver = QuinnDriver::connect(q_cfg)
+            .await
+            .expect("connect sharded quic");
+        for seq in 0..8 {
+            let out = driver.execute(seq).await;
+            assert!(out.ok, "sharded QUIC RPC {seq} failed: {out:?}");
+        }
+        driver.close().await;
+        server.shutdown().await;
+    }
 }

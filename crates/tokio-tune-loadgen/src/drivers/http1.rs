@@ -179,6 +179,18 @@ impl Http1Driver {
             .replace("{rand}", &rand_id.to_string())
             .replace("{seq}", &seq.to_string())
     }
+    fn max_rendered_path_bytes(&self) -> u64 {
+        // `{rand}` expands to 0..=999_999 (at most 6 bytes, same length as `{rand}`).
+        // `{seq}` (5 bytes) expands to at most `u64::MAX` (20 bytes, +15 bytes max).
+        let seq_placeholders = self.path_template.matches("{seq}").count() as u64;
+        (self.path_template.len() as u64).saturating_add(seq_placeholders.saturating_mul(15))
+    }
+
+    fn request_overhead_bytes(&self) -> u64 {
+        self.max_rendered_path_bytes()
+            .saturating_add(self.host_header.as_bytes().len() as u64)
+            .saturating_add(64)
+    }
 }
 
 impl Workload for Http1Driver {
@@ -187,10 +199,12 @@ impl Workload for Http1Driver {
     }
 
     fn estimated_request_bytes(&self) -> u64 {
+        let req_overhead = self.request_overhead_bytes();
+        let resp_header_margin = 512u64;
         match self.method {
-            HttpMethod::Post => (self.payload.max_bytes as u64)
-                .saturating_mul(2)
-                .saturating_add(512),
+            HttpMethod::Post => req_overhead
+                .saturating_add((self.payload.max_bytes as u64).saturating_mul(2))
+                .saturating_add(resp_header_margin),
             HttpMethod::Get => {
                 let query_hint = self
                     .path_template
@@ -200,11 +214,12 @@ impl Workload for Http1Driver {
                             p.strip_prefix("bytes=").and_then(|v| v.parse::<u64>().ok())
                         })
                     })
+                    .map(|n| n.min(MAX_FRAME_PAYLOAD as u64))
                     .unwrap_or(0);
-                (self.payload.max_bytes as u64)
-                    .max(query_hint)
-                    .max(1024)
-                    .saturating_add(512)
+                let resp_body_allowance = (self.payload.max_bytes as u64).max(query_hint).max(1024);
+                req_overhead
+                    .saturating_add(resp_body_allowance)
+                    .saturating_add(resp_header_margin)
             }
         }
     }

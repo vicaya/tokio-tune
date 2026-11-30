@@ -95,6 +95,33 @@ impl GrpcDriver {
                 reason: format!("invalid gRPC method path `{normalized_method}`: {e}"),
             })?;
 
+        let parsed_uri: Uri = config.target_uri.parse().map_err(|e| Error::Driver {
+            driver: "grpc",
+            reason: format!("invalid target URI `{}`: {e}", config.target_uri),
+        })?;
+        match parsed_uri.scheme_str() {
+            Some(scheme)
+                if scheme.eq_ignore_ascii_case("http") && parsed_uri.authority().is_some() => {}
+            Some(scheme) => {
+                return Err(Error::InvalidConfig {
+                    field: "grpc.target_uri".to_owned(),
+                    reason: format!(
+                        "unsupported scheme `{}`: GrpcDriver only supports plaintext `http://<host>` endpoints (TLS transport is not configured on tonic)",
+                        scheme.to_ascii_lowercase()
+                    ),
+                });
+            }
+            None => {
+                return Err(Error::InvalidConfig {
+                    field: "grpc.target_uri".to_owned(),
+                    reason: format!(
+                        "target URI `{}` must specify an explicit `http://<host>` scheme and authority",
+                        config.target_uri
+                    ),
+                });
+            }
+        }
+
         let base_ep = if let Some((ref profile, ref section)) = config.profile {
             let resolved = profile.resolve_for_current_host()?;
             let (ep, _) = tokio_tune_tonic::endpoint_from_resolved_with_warnings(
@@ -236,29 +263,35 @@ impl Workload for GrpcDriver {
                     );
                 }
             }
-            if !body.is_empty() {
-                if body.len() < 5 {
-                    return RequestOutcome::err(
-                        tx_bytes,
-                        rx_bytes,
-                        format!(
-                            "truncated gRPC frame header: expected >= 5 bytes, got {}",
-                            body.len()
-                        ),
-                    );
-                }
-                let resp_msg_len =
-                    u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
-                if body.len() != 5 + resp_msg_len {
-                    return RequestOutcome::err(
-                        tx_bytes,
-                        rx_bytes,
-                        format!(
-                            "truncated gRPC frame: header declared {resp_msg_len} bytes, got {}",
-                            body.len() - 5
-                        ),
-                    );
-                }
+            // A unary gRPC response MUST carry exactly one 5-byte length-prefixed
+            // message frame (even for google.protobuf.Empty: `[0, 0, 0, 0, 0]`).
+            if body.len() < 5 {
+                return RequestOutcome::err(
+                    tx_bytes,
+                    rx_bytes,
+                    format!(
+                        "missing or truncated gRPC unary response frame: expected >= 5 bytes, got {}",
+                        body.len()
+                    ),
+                );
+            }
+            if body[0] > 1 {
+                return RequestOutcome::err(
+                    tx_bytes,
+                    rx_bytes,
+                    format!("invalid gRPC frame compression flag {}", body[0]),
+                );
+            }
+            let resp_msg_len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+            if body.len() != 5 + resp_msg_len {
+                return RequestOutcome::err(
+                    tx_bytes,
+                    rx_bytes,
+                    format!(
+                        "malformed gRPC unary response frame: header declared {resp_msg_len} bytes, got {}",
+                        body.len() - 5
+                    ),
+                );
             }
             RequestOutcome::ok(tx_bytes, rx_bytes)
         })
