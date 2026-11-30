@@ -9,6 +9,7 @@
 use std::fmt;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::time::Duration;
 
 use quinn::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
 use quinn::{
@@ -19,6 +20,12 @@ use tokio_tune::{
     CongestionControl, MAX_QUIC_INITIAL_MTU, MIN_QUIC_INITIAL_MTU, Profile, ResolvedProfile,
     ResolvedQuinn, SocketVerification,
 };
+
+/// Default `MtuDiscoveryConfig::upper_bound` in `quinn` 0.11 (`quinn-proto`).
+const QUINN_DEFAULT_MTU_DISCOVERY_UPPER_BOUND: u16 = 1452;
+
+/// Default local `TransportConfig::max_idle_timeout` in `quinn` 0.11 (30s).
+const QUINN_DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Errors returned by `tokio-tune-quinn`.
 #[derive(Debug, thiserror::Error)]
@@ -184,17 +191,27 @@ pub fn build_transport_config(
         cfg.initial_mtu(mtu);
     }
 
-    if let Some(discovery) = q.mtu_discovery {
-        if discovery {
+    match q.mtu_discovery {
+        Some(true) => {
             let mut mtu_cfg = MtuDiscoveryConfig::default();
             if let Some(mtu) = q.initial_mtu
-                && mtu > 1452
+                && mtu > QUINN_DEFAULT_MTU_DISCOVERY_UPPER_BOUND
             {
                 mtu_cfg.upper_bound(mtu);
             }
             cfg.mtu_discovery_config(Some(mtu_cfg));
-        } else {
+        }
+        Some(false) => {
             cfg.mtu_discovery_config(None);
+        }
+        None => {
+            if let Some(mtu) = q.initial_mtu
+                && mtu > QUINN_DEFAULT_MTU_DISCOVERY_UPPER_BOUND
+            {
+                let mut mtu_cfg = MtuDiscoveryConfig::default();
+                mtu_cfg.upper_bound(mtu);
+                cfg.mtu_discovery_config(Some(mtu_cfg));
+            }
         }
     }
 
@@ -203,18 +220,30 @@ pub fn build_transport_config(
         cfg.keep_alive_interval((!dur.is_zero()).then_some(dur));
     }
 
-    if let Some(idle) = q.max_idle_timeout {
-        let timeout =
-            IdleTimeout::try_from(idle.as_duration()).map_err(|_| Error::InvalidSetting {
+    let effective_idle_timeout = if let Some(idle) = q.max_idle_timeout {
+        let idle_dur = idle.as_duration();
+        if idle_dur < Duration::from_millis(1) {
+            return Err(Error::InvalidSetting {
                 field: format!("quinn.{name}.max_idle_timeout"),
-                reason: format!("{} exceeds QUIC IdleTimeout bounds", idle),
+                reason: format!(
+                    "{idle} is below 1ms and would truncate to 0 (disabling idle timeout)"
+                ),
+            });
+        }
+        let idle_ms =
+            VarInt::try_from(idle_dur.as_millis()).map_err(|_| Error::InvalidSetting {
+                field: format!("quinn.{name}.max_idle_timeout"),
+                reason: format!("{idle} exceeds QUIC IdleTimeout bounds"),
             })?;
-        cfg.max_idle_timeout(Some(timeout));
-    }
+        cfg.max_idle_timeout(Some(IdleTimeout::from(idle_ms)));
+        Duration::from_millis(idle_ms.into_inner())
+    } else {
+        QUINN_DEFAULT_MAX_IDLE_TIMEOUT
+    };
 
-    if let (Some(ka), Some(idle)) = (q.keep_alive_interval, q.max_idle_timeout)
+    if let Some(ka) = q.keep_alive_interval
         && !ka.as_duration().is_zero()
-        && ka.as_duration() >= idle.as_duration()
+        && ka.as_duration() >= effective_idle_timeout
     {
         warnings.push(QuinnWarning::KeepAliveNotBelowIdleTimeout {
             section: name.to_owned(),

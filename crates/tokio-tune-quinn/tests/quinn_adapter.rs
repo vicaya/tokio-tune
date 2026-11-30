@@ -247,6 +247,82 @@ fn maps_all_quinn_fields_warnings_and_validation_errors() {
         build_transport_config("bad", &bad_q),
         Err(Error::InvalidSetting { .. })
     ));
+
+    // Sub-millisecond max_idle_timeout would truncate to 0 in Quinn (disabling idle timeout)
+    // and must be rejected.
+    let sub_ms_profile = Profile::from_toml_str(
+        r#"
+        schema_version = 2
+        [quinn.sub_ms]
+        max_idle_timeout = "500us"
+        "#,
+    )
+    .expect("schema accepts 500us duration");
+    assert!(matches!(
+        transport_config(&sub_ms_profile, "sub_ms"),
+        Err(Error::InvalidSetting { .. })
+    ));
+
+    // Inherited MTU discovery (mtu_discovery omitted) with jumbo initial_mtu raises upper_bound,
+    // while explicit mtu_discovery = false still disables it.
+    let jumbo_profile = Profile::from_toml_str(
+        r#"
+        schema_version = 2
+        [quinn.inherited_jumbo]
+        initial_mtu = 4000
+        [quinn.disabled_jumbo]
+        initial_mtu = 4000
+        mtu_discovery = false
+        "#,
+    )
+    .unwrap();
+    let jumbo_resolved = jumbo_profile.resolve_for_current_host().unwrap();
+    let (inh_tc, inh_warns) =
+        transport_config_from_resolved_with_warnings(&jumbo_resolved, "inherited_jumbo").unwrap();
+    assert!(inh_warns.is_empty());
+    let inh_dbg = format!("{inh_tc:?}");
+    assert!(inh_dbg.contains("initial_mtu: 4000"));
+    assert!(inh_dbg.contains("upper_bound: 4000"));
+
+    let (dis_tc, _) =
+        transport_config_from_resolved_with_warnings(&jumbo_resolved, "disabled_jumbo").unwrap();
+    assert!(format!("{dis_tc:?}").contains("mtu_discovery_config: None"));
+
+    // keep_alive_interval >= Quinn's default 30s idle timeout (when max_idle_timeout omitted)
+    // AND keep_alive_interval >= converted/truncated idle timeout both emit warnings.
+    let ka_profile = Profile::from_toml_str(
+        r#"
+        schema_version = 2
+        [quinn.ka_vs_default]
+        keep_alive_interval = "60s"
+        [quinn.ka_vs_truncated]
+        keep_alive_interval = "10ms"
+        max_idle_timeout    = "10500us"
+        [quinn.ka_safe_default]
+        keep_alive_interval = "15s"
+        "#,
+    )
+    .unwrap();
+    let ka_resolved = ka_profile.resolve_for_current_host().unwrap();
+    let (_, w_def) =
+        transport_config_from_resolved_with_warnings(&ka_resolved, "ka_vs_default").unwrap();
+    assert_eq!(
+        w_def,
+        vec![QuinnWarning::KeepAliveNotBelowIdleTimeout {
+            section: "ka_vs_default".to_owned(),
+        }]
+    );
+    let (_, w_trunc) =
+        transport_config_from_resolved_with_warnings(&ka_resolved, "ka_vs_truncated").unwrap();
+    assert_eq!(
+        w_trunc,
+        vec![QuinnWarning::KeepAliveNotBelowIdleTimeout {
+            section: "ka_vs_truncated".to_owned(),
+        }]
+    );
+    let (_, w_ok) =
+        transport_config_from_resolved_with_warnings(&ka_resolved, "ka_safe_default").unwrap();
+    assert!(w_ok.is_empty());
 }
 
 #[tokio::test]
