@@ -128,6 +128,7 @@ fn http1_head_bytes(headers: &HeaderMap) -> u64 {
 struct Http1IoState {
     abort_on_excess_1xx: AtomicBool,
     head_done: AtomicBool,
+    req_raw_tx: AtomicU64,
     req_raw_rx: AtomicU64,
 }
 
@@ -136,6 +137,7 @@ impl Http1IoState {
         Self {
             abort_on_excess_1xx: AtomicBool::new(false),
             head_done: AtomicBool::new(false),
+            req_raw_tx: AtomicU64::new(0),
             req_raw_rx: AtomicU64::new(0),
         }
     }
@@ -143,6 +145,7 @@ impl Http1IoState {
     fn reset_for_request(&self) {
         self.abort_on_excess_1xx.store(false, Ordering::Release);
         self.head_done.store(false, Ordering::Release);
+        self.req_raw_tx.store(0, Ordering::Release);
         self.req_raw_rx.store(0, Ordering::Release);
     }
 }
@@ -152,10 +155,10 @@ impl Http1IoState {
 ///   `max_head_bytes`,
 /// - caps per-read chunk size while parsing response headers to `max_head_bytes`,
 /// - enforces the per-request reserved raw RX ceiling `max_req_rx_bytes`, and
-/// - records the exact raw HTTP/1.1 response bytes read per request (including
-///   status lines, arbitrary reason phrases, raw whitespace, `1xx` heads,
-///   chunk framing/trailers, and body) so untrusted HTTP/1.1 targets cannot
-///   bypass `--max-bytes`.
+/// - records the exact raw HTTP/1.1 request TX and response RX bytes on the
+///   socket (including status lines, arbitrary reason phrases, `Content-Length`,
+///   raw whitespace, `1xx` heads, chunk framing/trailers, and bodies) so
+///   accounting matches serialized HTTP/1.1 transfer against `--max-bytes`.
 struct BoundedHttp1Io {
     inner: TcpStream,
     max_head_bytes: usize,
@@ -219,7 +222,15 @@ impl AsyncWrite for BoundedHttp1Io {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    self.state.req_raw_tx.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -460,11 +471,17 @@ impl Workload for Http1Driver {
                 HttpMethod::Get => (Method::GET, Bytes::new()),
                 HttpMethod::Post => (Method::POST, self.payload.generate(self.seed, seq)),
             };
-            // Approximate serialized HTTP/1.1 request line + Host header + body.
-            let tx_bytes = (path.len() as u64)
+            let body_len = body_bytes.len() as u64;
+            let est_tx_bytes = (path.len() as u64)
                 .saturating_add(self.host_header.as_bytes().len() as u64)
                 .saturating_add(32)
-                .saturating_add(body_bytes.len() as u64);
+                .saturating_add(body_len);
+            let tx_max = self
+                .request_overhead_bytes()
+                .saturating_add(match self.method {
+                    HttpMethod::Post => self.payload.max_bytes as u64,
+                    HttpMethod::Get => 0,
+                });
 
             let mut req = match Request::builder()
                 .method(http_method)
@@ -529,6 +546,11 @@ impl Workload for Http1Driver {
                 }
                 Err(e) => {
                     *guard = None;
+                    let tx_bytes = io_state
+                        .req_raw_tx
+                        .load(Ordering::Relaxed)
+                        .max(est_tx_bytes)
+                        .min(tx_max);
                     let info_bytes = info_rx_bytes.load(Ordering::Relaxed);
                     let raw_rx = io_state.req_raw_rx.load(Ordering::Relaxed);
                     // Conservatively charge observed 1xx/raw bytes (and at least
@@ -542,6 +564,14 @@ impl Workload for Http1Driver {
                     );
                 }
             };
+
+            // Use the exact serialized request bytes written on the socket (capturing
+            // Hyper's `Content-Length` header on POST as well as request line, Host, and CRLFs).
+            let tx_bytes = io_state
+                .req_raw_tx
+                .load(Ordering::Relaxed)
+                .max(est_tx_bytes)
+                .min(tx_max);
 
             let status = resp.status();
             let resp_header_bytes = http1_head_bytes(resp.headers());
@@ -576,6 +606,11 @@ impl Workload for Http1Driver {
                 Ok(c) => c.to_bytes(),
                 Err(e) => {
                     *guard = None;
+                    let tx_bytes = io_state
+                        .req_raw_tx
+                        .load(Ordering::Relaxed)
+                        .max(tx_bytes)
+                        .min(tx_max);
                     let raw_rx = io_state.req_raw_rx.load(Ordering::Relaxed);
                     let charged_rx = total_header_bytes
                         .saturating_add(self.max_response_bytes as u64)
@@ -591,9 +626,14 @@ impl Workload for Http1Driver {
                     );
                 }
             };
-            // Charge the complete raw HTTP/1.1 response read on the socket (capturing
-            // arbitrary status-line reason phrases, raw whitespace, 1xx heads, chunk
-            // framing/trailers, and body), bounded by `rx_max` via `BoundedHttp1Io`.
+            // Charge the complete raw HTTP/1.1 request TX and response RX bytes on
+            // the socket (capturing POST `Content-Length`, arbitrary status-line
+            // reason phrases, raw whitespace, 1xx heads, chunk framing/trailers, and body).
+            let tx_bytes = io_state
+                .req_raw_tx
+                .load(Ordering::Relaxed)
+                .max(tx_bytes)
+                .min(tx_max);
             let raw_rx = io_state.req_raw_rx.load(Ordering::Relaxed);
             let rx_bytes = total_header_bytes
                 .saturating_add(body.len() as u64)

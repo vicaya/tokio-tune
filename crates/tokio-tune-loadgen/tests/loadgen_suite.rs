@@ -2055,4 +2055,239 @@ async fn http1_1xx_informational_allowance_and_flood_protection() {
         reason_out.bytes_rx
     );
     let _ = reason_srv.await;
+
+    // Case E (Codex 4739729633): HTTP/1.1 POST MUST charge the exact complete
+    // serialized request bytes written on the socket (including Hyper's
+    // `Content-Length`, request line, `Host`, and CRLFs), matching server reads.
+    let post_raw_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let post_rx_clone = Arc::clone(&post_raw_received);
+    let post_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let post_addr = post_listener.local_addr().unwrap();
+    let post_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = post_listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            // Read until we have the full headers + 256-byte body.
+            while let Ok(n) = stream.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    && buf.len() >= pos + 4 + 256
+                {
+                    break;
+                }
+            }
+            post_rx_clone.store(buf.len(), Ordering::Release);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    let mut post_cfg = Http1DriverConfig::new(post_addr);
+    post_cfg.method = HttpMethod::Post;
+    post_cfg.path_template = "/echo".to_owned();
+    post_cfg.payload = PayloadRange::fixed(256);
+    post_cfg.connections = 1;
+    let post_driver = Http1Driver::connect(post_cfg)
+        .await
+        .expect("connect post raw srv");
+    let post_bound = post_driver.max_request_bytes().unwrap();
+    let post_out = post_driver.execute(1).await;
+    assert!(post_out.ok, "POST echo must succeed: {post_out:?}");
+    let observed_raw_tx = post_raw_received.load(Ordering::Acquire) as u64;
+    assert_eq!(
+        post_out.bytes_tx, observed_raw_tx,
+        "HTTP/1.1 POST bytes_tx ({}) must equal exact serialized bytes received by server ({observed_raw_tx})",
+        post_out.bytes_tx
+    );
+    assert!(post_out.bytes_tx + post_out.bytes_rx <= post_bound);
+    let _ = post_srv.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_1xx_informational_frames_are_charged_and_bounded() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn hpack_push_str(out: &mut Vec<u8>, bytes: &[u8]) {
+        let len = bytes.len();
+        if len < 127 {
+            out.push(len as u8);
+        } else {
+            out.push(127);
+            let mut rem = len - 127;
+            while rem >= 128 {
+                out.push(((rem & 0x7f) as u8) | 0x80);
+                rem >>= 7;
+            }
+            out.push(rem as u8);
+        }
+        out.extend_from_slice(bytes);
+    }
+
+    fn hpack_literal(out: &mut Vec<u8>, name: &[u8], val: &[u8]) {
+        out.push(0x00); // Literal header field without indexing, new name
+        hpack_push_str(out, name);
+        hpack_push_str(out, val);
+    }
+
+    fn write_h2_frame(
+        out: &mut Vec<u8>,
+        frame_type: u8,
+        flags: u8,
+        stream_id: u32,
+        payload: &[u8],
+    ) {
+        let len = payload.len();
+        out.push(((len >> 16) & 0xff) as u8);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+        out.push(frame_type);
+        out.push(flags);
+        out.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+
+    async fn spawn_raw_h2_103_server(
+        num_103_blocks: usize,
+        hint_val_len: usize,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                // 1. Read client 24-byte HTTP/2 connection preface.
+                let mut preface = [0u8; 24];
+                if stream.read_exact(&mut preface).await.is_err() {
+                    return;
+                }
+                // 2. Send server SETTINGS + SETTINGS ACK so handshake finishes.
+                let mut init = Vec::new();
+                write_h2_frame(&mut init, 0x04, 0x00, 0, &[]);
+                if stream.write_all(&init).await.is_err() {
+                    return;
+                }
+                let _ = stream.flush().await;
+
+                // 3. Read client frames until a request stream sees END_STREAM (flag 0x01 on DATA or HEADERS).
+                let stream_id = loop {
+                    let mut hdr = [0u8; 9];
+                    if stream.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let len =
+                        ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                    let ftype = hdr[3];
+                    let flags = hdr[4];
+                    let sid = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) & 0x7fff_ffff;
+                    let mut body = vec![0u8; len];
+                    if len > 0 && stream.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    if ftype == 0x04 && (flags & 0x01) == 0 {
+                        // ACK client SETTINGS.
+                        let mut ack = Vec::new();
+                        write_h2_frame(&mut ack, 0x04, 0x01, 0, &[]);
+                        let _ = stream.write_all(&ack).await;
+                        let _ = stream.flush().await;
+                    }
+                    if sid != 0 && (ftype == 0x00 || ftype == 0x01) && (flags & 0x01) != 0 {
+                        break sid;
+                    }
+                };
+
+                // 4. Send `num_103_blocks` interim `103 Early Hints` HEADERS frames
+                //    (each < 8 KiB SETTINGS_MAX_HEADER_LIST_SIZE).
+                let hint_val = vec![b'h'; hint_val_len];
+                for _ in 0..num_103_blocks {
+                    let mut hpack = Vec::with_capacity(hint_val_len + 32);
+                    hpack.extend_from_slice(&[0x08, 0x03, b'1', b'0', b'3']); // :status: 103
+                    hpack_literal(&mut hpack, b"x-hint", &hint_val);
+                    let mut frame = Vec::with_capacity(hpack.len() + 9);
+                    write_h2_frame(&mut frame, 0x01, 0x04, stream_id, &hpack);
+                    if stream.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                }
+
+                // 5. Send final 200 OK gRPC HEADERS + empty 5-byte DATA + grpc-status: 0 trailers.
+                let mut reply = Vec::new();
+                let mut ok_hdrs = Vec::new();
+                ok_hdrs.push(0x88); // :status: 200
+                hpack_literal(&mut ok_hdrs, b"content-type", b"application/grpc");
+                write_h2_frame(&mut reply, 0x01, 0x04, stream_id, &ok_hdrs);
+                write_h2_frame(&mut reply, 0x00, 0x00, stream_id, &[0, 0, 0, 0, 0]);
+                let mut trailers = Vec::new();
+                hpack_literal(&mut trailers, b"grpc-status", b"0");
+                write_h2_frame(&mut reply, 0x01, 0x05, stream_id, &trailers);
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.flush().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        (addr, handle)
+    }
+
+    // 1. Codex Security 4739831420 (sub-limit 1xx burst):
+    //    5 x 4 KiB `103 Early Hints` frames (20 KiB total, < rx_max) followed by a tiny
+    //    gRPC `200 OK` response. `h2` silently skips 1xx frames, so `BoundedGrpcIo` MUST
+    //    account for all >= 20,000 raw bytes read in `out.bytes_rx` and stay <= bound.
+    let (burst_addr, burst_srv) = spawn_raw_h2_103_server(5, 4096).await;
+    let mut g_cfg = GrpcDriverConfig::new(format!("http://{burst_addr}"), "api.V1/Get");
+    g_cfg.payload = PayloadRange::fixed(16);
+    g_cfg.connections = 1;
+    let g_driver = GrpcDriver::connect(g_cfg).await.expect("connect 103 h2");
+    let g_bound = g_driver.max_request_bytes().unwrap();
+    let burst_out = g_driver.execute(1).await;
+    assert!(
+        burst_out.ok,
+        "sub-limit 103 burst + valid gRPC reply should succeed: {burst_out:?}"
+    );
+    assert!(
+        burst_out.bytes_rx >= 5 * 4096,
+        "skipped HTTP/2 103 Early Hints frames must be charged in rx_bytes (>= 20480), got {}",
+        burst_out.bytes_rx
+    );
+    assert!(
+        burst_out.bytes_tx + burst_out.bytes_rx <= g_bound,
+        "103 burst bytes ({} + {}) must not exceed bound ({g_bound})",
+        burst_out.bytes_tx,
+        burst_out.bytes_rx
+    );
+    burst_srv.abort();
+
+    // 2. Codex Security 4739831420 (over-limit 1xx flood):
+    //    30 x 4 KiB `103 Early Hints` frames (120 KiB > ~65 KiB rx_max) MUST exhaust
+    //    `BoundedGrpcIo`'s RX credit gate, abort the RPC (`!out.ok`), charge conservatively
+    //    up to rx_max, and stay <= max_request_bytes().
+    let (flood_addr, flood_srv) = spawn_raw_h2_103_server(30, 4096).await;
+    let mut f_cfg = GrpcDriverConfig::new(format!("http://{flood_addr}"), "api.V1/Get");
+    f_cfg.payload = PayloadRange::fixed(16);
+    f_cfg.connections = 1;
+    let f_driver = GrpcDriver::connect(f_cfg)
+        .await
+        .expect("connect 103 flood h2");
+    let f_bound = f_driver.max_request_bytes().unwrap();
+    let flood_out = f_driver.execute(1).await;
+    assert!(
+        !flood_out.ok,
+        "over-limit HTTP/2 103 Early Hints flood must abort via BoundedGrpcIo credit gate: {flood_out:?}"
+    );
+    assert!(
+        flood_out.bytes_rx >= u64::from(tokio_tune_loadgen::DEFAULT_MAX_GRPC_HEADER_LIST_BYTES) * 8,
+        "aborted 103 flood must charge full rx_max credit, got {}",
+        flood_out.bytes_rx
+    );
+    assert!(
+        flood_out.bytes_tx + flood_out.bytes_rx <= f_bound,
+        "aborted 103 flood bytes ({} + {}) must not exceed bound ({f_bound})",
+        flood_out.bytes_tx,
+        flood_out.bytes_rx
+    );
+    flood_srv.abort();
 }
