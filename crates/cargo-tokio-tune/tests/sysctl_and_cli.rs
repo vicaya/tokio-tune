@@ -1629,8 +1629,147 @@ fn cli_target_kernel_controls_k8s_classification_and_rejects_invalid_values() {
             .any(|s| s.name == "net.ipv4.tcp_rmem")
     );
 
+    // --target-kernel supports 4-component Linux release strings such as WSL2.
+    let out_wsl = dir.path().join("out-wsl");
+    out.clear();
+    err.clear();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "sysctl",
+            "--profile",
+            prof_path.to_str().unwrap(),
+            "--service",
+            "wsl-svc",
+            "--k8s-version",
+            "1.32",
+            "--target-kernel",
+            "6.6.87.2-microsoft-standard-WSL2",
+            "--out-dir",
+            out_wsl.to_str().unwrap(),
+        ],
+        &mut out,
+        &mut err,
+    )
+    .expect("sysctl --target-kernel 6.6.87.2-microsoft-standard-WSL2");
+    let pod_wsl: K8sPodPatch =
+        serde_yaml_ng::from_str(&fs::read_to_string(out_wsl.join("k8s-sysctls.yaml")).unwrap())
+            .unwrap();
+    assert!(
+        pod_wsl
+            .spec
+            .security_context
+            .sysctls
+            .iter()
+            .any(|s| s.name == "net.ipv4.tcp_rmem")
+    );
+    // Live sysroot osrelease probe also parses 4-component WSL2 releases.
+    let wsl_root = dir.path().join("wsl-sysroot");
+    fs::create_dir_all(wsl_root.join("proc/sys/kernel")).unwrap();
+    fs::write(
+        wsl_root.join("proc/sys/kernel/osrelease"),
+        "6.6.87.2-microsoft-standard-WSL2\n",
+    )
+    .unwrap();
+    assert_eq!(
+        HostKernelCaps::detect_from_sysroot(&wsl_root).kernel,
+        Some(Version::new(6, 6, 87))
+    );
+
+    // --target-kernel applies BEFORE profile `when` clause evaluation in both `check` and `sysctl`.
+    let when_prof_path = dir.path().join("when-kernel.toml");
+    fs::write(
+        &when_prof_path,
+        r#"
+schema_version = 2
+
+[socket.quic]
+recv_buffer = "1MiB"
+
+[[socket.quic.when]]
+match = { kernel = "<5.0" }
+recv_buffer = "8MiB"
+"#,
+    )
+    .unwrap();
+
+    let mut sysctl_414 = Vec::new();
+    let mut sysctl_err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "sysctl",
+            "--profile",
+            when_prof_path.to_str().unwrap(),
+            "--service",
+            "when-svc",
+            "--target-kernel",
+            "4.14",
+        ],
+        &mut sysctl_414,
+        &mut sysctl_err,
+    )
+    .expect("sysctl --target-kernel 4.14 with kernel when clause");
+    let conf_414 = String::from_utf8(sysctl_414).unwrap();
+    assert!(
+        conf_414.contains("net.core.rmem_max = 8388608"),
+        "expected 8 MiB rmem_max from kernel <5.0 when clause, got:\n{conf_414}"
+    );
+
+    let mut check_414 = Vec::new();
+    let mut check_err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "check",
+            "--profile",
+            when_prof_path.to_str().unwrap(),
+            "--service",
+            "when-svc",
+            "--target-kernel",
+            "4.14",
+            "--json",
+        ],
+        &mut check_414,
+        &mut check_err,
+    )
+    .expect("check --target-kernel 4.14 --json");
+    let plan_414: serde_json::Value = serde_json::from_slice(&check_414).unwrap();
+    let rmem_val = plan_414["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == "net.core.rmem_max")
+        .unwrap()["value"]
+        .as_str()
+        .unwrap();
+    assert_eq!(rmem_val, "8388608");
+
+    // On --target-kernel 6.8, the `<5.0` override does NOT match so rmem_max stays 1 MiB.
+    let mut sysctl_68 = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "sysctl",
+            "--profile",
+            when_prof_path.to_str().unwrap(),
+            "--service",
+            "when-svc",
+            "--target-kernel",
+            "6.8",
+        ],
+        &mut sysctl_68,
+        &mut sysctl_err,
+    )
+    .expect("sysctl --target-kernel 6.8");
+    assert!(
+        String::from_utf8(sysctl_68)
+            .unwrap()
+            .contains("net.core.rmem_max = 1048576")
+    );
+
     // Invalid --target-kernel values fail argument parsing cleanly.
-    for bad in ["abc", "0.1", "6", "6.8.0.1", "6.8foo"] {
+    for bad in ["abc", "0.1", "6", "6..8", "6.8foo"] {
         let mut o = Vec::new();
         let mut e = Vec::new();
         assert!(

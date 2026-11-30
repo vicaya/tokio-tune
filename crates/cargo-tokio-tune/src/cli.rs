@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use tokio_tune::{ByteSize, Profile, ProfileSource};
+use tokio_tune::{ByteSize, HostFingerprint, Profile, ProfileSource, ResolvedProfile};
 
 use crate::sysctl::{
     DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError, HostKernelCaps, K8sVersion,
@@ -287,13 +287,25 @@ fn run_explain<W: Write>(args: ExplainArgs, stdout: &mut W) -> Result<(), CliErr
     Ok(())
 }
 
+fn resolve_for_target(
+    profile: &Profile,
+    target_kernel: Option<&Version>,
+) -> Result<ResolvedProfile, CliError> {
+    let mut host = HostFingerprint::detect();
+    if let Some(kernel) = target_kernel {
+        host.kernel = Some(kernel.clone());
+        host.kernel_release = Some(kernel.to_string());
+    }
+    Ok(profile.resolve(&host)?)
+}
+
 fn run_check<W1: Write, W2: Write>(
     args: CheckArgs,
     stdout: &mut W1,
     stderr: &mut W2,
 ) -> Result<(), CliError> {
     let (profile, _source) = load_profile(args.profile.as_deref())?;
-    let resolved = profile.resolve_for_current_host()?;
+    let resolved = resolve_for_target(&profile, args.target_kernel.as_ref())?;
     let searched = load_searched(args.searched_json.as_deref())?;
 
     let mut host_caps = if args.check_host {
@@ -384,7 +396,7 @@ fn run_sysctl<W1: Write, W2: Write>(
     stderr: &mut W2,
 ) -> Result<(), CliError> {
     let (profile, _source) = load_profile(args.profile.as_deref())?;
-    let resolved = profile.resolve_for_current_host()?;
+    let resolved = resolve_for_target(&profile, args.target_kernel.as_ref())?;
     let searched = load_searched(args.searched_json.as_deref())?;
 
     let mut host_caps = if args.check_host {

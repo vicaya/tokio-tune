@@ -467,8 +467,10 @@ fn read_u64(path: PathBuf) -> Option<u64> {
     read_trimmed(path)?.parse::<u64>().ok()
 }
 
-/// Parse a target Linux kernel version string (e.g. `"6.8"`, `"6.8.0"`,
-/// `"5.15.0-100-generic"`) for off-host CLI targeting.
+/// Parse a target Linux kernel version or `/proc/sys/kernel/osrelease` string
+/// (e.g. `"6.8"`, `"6.8.0"`, `"5.15.0-100-generic"`, or four-component releases
+/// like `"6.6.87.2-microsoft-standard-WSL2"`), using the leading
+/// `major.minor[.patch]` components for semver and kernel-version gates.
 pub fn parse_target_kernel(raw: &str) -> Result<Version, Error> {
     let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
     let prefix: String = trimmed
@@ -478,7 +480,7 @@ pub fn parse_target_kernel(raw: &str) -> Result<Version, Error> {
     if prefix.is_empty() {
         return Err(Error::InvalidOption {
             field: "target_kernel".to_owned(),
-            reason: format!("expected `<major>.<minor>[.<patch>]`, got `{raw}`"),
+            reason: format!("expected `<major>.<minor>[.<patch>...]`, got `{raw}`"),
         });
     }
     let remainder = &trimmed[prefix.len()..];
@@ -489,10 +491,10 @@ pub fn parse_target_kernel(raw: &str) -> Result<Version, Error> {
         });
     }
     let parts: Vec<&str> = prefix.split('.').collect();
-    if parts.len() < 2 || parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
         return Err(Error::InvalidOption {
             field: "target_kernel".to_owned(),
-            reason: format!("expected `<major>.<minor>[.<patch>]`, got `{raw}`"),
+            reason: format!("expected `<major>.<minor>[.<patch>...]`, got `{raw}`"),
         });
     }
     let major: u64 = parts[0].parse().map_err(|_| Error::InvalidOption {
@@ -503,14 +505,20 @@ pub fn parse_target_kernel(raw: &str) -> Result<Version, Error> {
         field: "target_kernel".to_owned(),
         reason: format!("invalid kernel minor version in `{raw}`"),
     })?;
-    let patch: u64 = if parts.len() == 3 {
-        parts[2].parse().map_err(|_| Error::InvalidOption {
+    let patch: u64 = if let Some(patch_str) = parts.get(2) {
+        patch_str.parse().map_err(|_| Error::InvalidOption {
             field: "target_kernel".to_owned(),
             reason: format!("invalid kernel patch version in `{raw}`"),
         })?
     } else {
         0
     };
+    for extra in parts.iter().skip(3) {
+        extra.parse::<u64>().map_err(|_| Error::InvalidOption {
+            field: "target_kernel".to_owned(),
+            reason: format!("invalid trailing numeric version component in `{raw}`"),
+        })?;
+    }
     if major == 0 {
         return Err(Error::InvalidOption {
             field: "target_kernel".to_owned(),
