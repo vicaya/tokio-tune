@@ -118,7 +118,10 @@ global_queue_interval  = "auto"     # "auto" = Tokio's adaptive tuning (unset)
 max_io_events_per_tick = 1024
 
 [[runtime.main.when]]               # per-CPU-class overrides from CI fan-out
-match = { cpu_vendor = "AuthenticAMD" }
+# Emitted with the full host class that passed confirmation (§9.2), never a
+# broader group unless that group was confirmed too. Unseen classes use the
+# common values above.
+match = { cpu_vendor = "AuthenticAMD", cpu_model = "EPYC 7763", arch = "x86_64", cpus = 4 }
 event_interval = 31
 
 # ---------------- Sockets ----------------
@@ -338,7 +341,7 @@ flowchart LR
         end
         LG <-->|"veth, MTU 1500<br/>candidate qdisc (tc)"| RT
         RT <-->|"veth, MTU 1500<br/>candidate qdisc (tc)"| SVC
-        H["harness (root ns)<br/>host sysctls · nstat · /proc/stat steal"]
+        H["harness (root ns)<br/>host sysctls · /proc/stat steal<br/>nstat via ip netns exec (client, server)"]
     end
 ```
 
@@ -355,6 +358,7 @@ flowchart LR
   ⚠ netem's default `limit` (1000 packets) is far below BDP at 1 Gbit × 80 ms (~7k packets), so the harness computes and sets it automatically.
 - **Qdisc candidates**: veth devices ignore `net.core.default_qdisc` and default to `noqueue` ([kernel docs](https://docs.kernel.org/admin-guide/sysctl/net.html#default-qdisc)), so the harness never relies on that sysctl in trials. It maps the searched `default_qdisc` value to an explicit `tc qdisc replace dev <veth> root <qdisc>` on the server and client endpoint veths. These are the sender-side egress queues where `fq` pacing matters. The harness verifies each trial with `tc -s qdisc show`: the candidate must be installed before the run and show non-zero packet counters after it. A trial that fails this check is discarded rather than scored.
 - **Sysctls**: snapshot → apply candidate → run → restore. Netns-scoped knobs are set inside the server namespace. Host-scoped knobs are applied globally (the runner is ephemeral anyway).
+- **Transport counters are per network namespace.** `nstat` and `/proc/net/snmp` in the root namespace don't see the endpoints' UDP `RcvbufErrors`, retransmits or drops. The harness takes before/after snapshots inside each endpoint namespace (`ip netns exec server nstat -az`, and likewise for `client`) and cross-checks them against the deltas the in-process `tokio-tune-probe` reports. The §6.2 guards use the server and client namespace deltas. A trial with missing counters is discarded rather than scored as "no drops".
 - **Contamination detection**: sample `/proc/stat` steal time and the load generator's own CPU saturation during each trial. If either exceeds its threshold, the trial is discarded and re-queued.
 
 ---
@@ -581,7 +585,8 @@ RTTs are illustrative; the harness measures them. Several hub topologies (for ex
 [lightsail]
 enabled        = false
 role_arn       = "arn:aws:iam::123456789012:role/tokio-tune-lightsail"
-budget_usd     = 25            # hard cap per run; plan step aborts if estimate exceeds it
+budget_usd     = 25            # hard cap for the whole run: the plan job sums every topology's estimate
+                               # and aborts if the total exceeds it; each job gets an allocation (§10.6)
 ttl            = "4h"          # janitor deletes anything older
 blueprint      = "ubuntu_24_04"
 ip_address_type = "dualstack"
@@ -607,7 +612,7 @@ clients = [
 | **No cross-region private networking** | Clients reach the server over public IPv4/IPv6. That's realistic for cross-region callers. Same-region clients use the private IP |
 | **Firewall** | `put-instance-public-ports`: UDP 4433 (QUIC), TCP 50051/8080 open **only to client node IPs**. SSH 22 open **only to the GHA runner's current egress IP** |
 | **Stopped instances still bill** | Nodes are never just stopped, always **deleted** (teardown + janitor) |
-| **Egress** | `estimate_cost` adds expected bytes (rate × payload × duration × trials) against the bundle transfer allowance. The plan aborts if the run would exceed `budget_usd` |
+| **Egress** | `estimate_cost` adds expected bytes (rate × payload × duration × trials) against the bundle transfer allowance. The plan aborts if the **sum over all topologies** would exceed `budget_usd` (§10.7) |
 | **Pricing** | Read from `get-bundles` at plan time (monthly price → hourly), never hard-coded |
 
 ### 10.5 Auth (OIDC "WIF") and least privilege
@@ -655,7 +660,7 @@ sequenceDiagram
     participant N as Nodes (server + clients)
 
     J->>A: OIDC → AssumeRole (env: aws-lightsail)
-    J->>A: get-bundles → cost estimate ≤ budget_usd ?
+    J->>A: get-bundles → re-estimate ≤ this job's allocation (from lightsail-plan) ?
     J->>A: create-instances (per region, tagged, user-data: keys + bootstrap)
     J->>A: put-instance-public-ports (scoped CIDRs)
     J->>N: wait SSH ready · push binaries · fingerprint
@@ -678,7 +683,9 @@ sequenceDiagram
 flowchart TD
     FREE["Free tier<br/>build → plan → explore → fit → confirm"] --> G{"lightsail requested<br/>and free tier passed?"}
     G -- no --> EMIT
-    G -- yes --> APP["environment: aws-lightsail<br/>(required reviewers · cost estimate shown)"]
+    G -- yes --> LP["lightsail-plan<br/>sum all topology estimates ≤ budget_usd ?<br/>→ per-job allocations"]
+    LP -- over budget --> EMIT
+    LP -- ok --> APP["environment: aws-lightsail<br/>(required reviewers · total estimate + allocations shown)"]
     APP --> RP["realpath (matrix: topologies)<br/>provision → probe → paired confirm → teardown"]
     RP --> CAL["calibrate<br/>measured path stats → updated netem scenarios"]
     RP --> EMIT["emit + summary + PR"]
@@ -686,6 +693,7 @@ flowchart TD
     JAN["janitor.yml (cron hourly)<br/>delete tokio-tune=true where expires_at < now"] -.-> RP
 ```
 
+- **Spend is capped for the whole matrix, before anything is provisioned.** Parallel topology jobs can each fit under `budget_usd` while together exceeding it. So a `lightsail-plan` job sums the estimates of **all** topologies (instances × hours + egress beyond allowance, with a safety margin) and skips the tier if the total exceeds `budget_usd`. It writes the total and each job's allocation to the job summary, which is what the `aws-lightsail` approver sees. Each topology job re-estimates with live `get-bundles` prices and aborts before `create-instances` if it would exceed **its allocation**. Allocations sum to at most the approved total. `lightsail-plan` only needs read-only pricing (`GetBundles`, `GetRegions`), through a separate role that isn't bound to the protected environment and has no create or delete rights.
 - **Teardown runs three ways:** a teardown step in each job (`if: always()`, which also runs on cancel), the hourly **janitor** workflow, and an AWS Budgets alert on the `tokio-tune` cost-allocation tag.
 - **Decision rule in `emit`:** a candidate that regresses on **any** real path (by the same TOST/CPU/health guards) is downgraded, even if it won in the free tier. Real paths have veto power.
 - **Netem calibration:** `emit` proposes updated `[[scenario]]` values (delay, jitter, loss distribution, rate) from measured paths and adds them to the same PR. Future free-tier runs then get more realistic.
@@ -728,8 +736,8 @@ A low Kendall τ is itself a finding: it means the free tier's emulation needs w
 
 ```toml
 [target]
-run   = "./api --quic 0.0.0.0:4433 --grpc 0.0.0.0:50051 --http 0.0.0.0:8080"
-ready = { tcp = "127.0.0.1:8080" }
+run   = "./bin/api --quic 0.0.0.0:4433 --grpc 0.0.0.0:50051 --http 0.0.0.0:8080"   # path inside the extracted bin.tar (§9.4)
+ready = { tcp = "127.0.0.1:8080" }   # probed inside the server netns
 server_cpus = "half"                 # rest go to loadgen
 
 # mixed traffic, weights by request share
