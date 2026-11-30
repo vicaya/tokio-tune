@@ -1,0 +1,25 @@
+[package]
+name = "tokio-tune-hyper"
+description = "Version-pinned hyper 1 adapter for tokio-tune profiles"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tune = { workspace = true, default-features = false }
+
+[dev-dependencies]
+bytes = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
+tower-service = { workspace = true }

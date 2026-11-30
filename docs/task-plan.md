@@ -21,7 +21,7 @@
 |---|---|---:|---|
 | **Foundation** | Repo bootstrap, design doc, task plan | 3 / 3 | ✅ Merged |
 | **Phase 0 – Core** | Workspace, schema v2, host detect, Tokio builder, `#[tokio_tune::main]` | 0 / 5 | 🔄 PRs #4–#8 ready |
-| **Phase 1 – Adapters + sysctl** | quinn/tonic/hyper adapters, derived/baseline sysctl emitter, coherence checks | 0 / 3 | 🔄 In Progress (`P1.1`) |
+| **Phase 1 – Adapters + sysctl** | quinn/tonic/hyper adapters, derived/baseline sysctl emitter, coherence checks | 0 / 3 | 🔄 In Progress (`P1.1` ready, `P1.2`) |
 | **Phase 2 – Local harness** | Probe, open-loop loadgen, stats/TOST, 3-netns `LocalNetns` runner | 0 / 4 | ⬜ Planned |
 | **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | ⬜ Planned |
 | **Phase 4 – Smarter search** | Surrogate model + successive halving, sensitivity, searched sysctls, per-class `when` | 0 / 2 | ⬜ Planned |
@@ -155,8 +155,8 @@ Every implementation PR should satisfy the following before merge:
 
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
-| **P1.1** | `tokio-tune-quinn` adapter (quinn 0.11) | `antigravity/adapter-quinn` | P0.4 | 🔄 In Progress | — |
-| **P1.2** | `tokio-tune-tonic` and `tokio-tune-hyper` adapters | `*/adapters-tonic-hyper` | P0.4 | ⬜ Planned | — |
+| **P1.1** | `tokio-tune-quinn` adapter (quinn 0.11) | `antigravity/adapter-quinn` | P0.4 | 🔄 In Progress | [#9](https://github.com/vicaya/tokio-tune/pull/9) |
+| **P1.2** | `tokio-tune-tonic` and `tokio-tune-hyper` adapters | `antigravity/adapters-tonic-hyper` | P0.4 | 🔄 In Progress | — |
 | **P1.3** | Sysctl emitter, coherence checks, k8s split, and initial `cargo-tokio-tune` CLI | `*/sysctl-emitter-cli` | P0.4 | ⬜ Planned | — |
 
 #### P1.1 — Quinn adapter (`tokio-tune-quinn`)
