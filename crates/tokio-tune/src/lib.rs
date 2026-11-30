@@ -33,6 +33,8 @@ pub use socket::{
     BufferDirection, DEFAULT_TCP_BACKLOG, SocketClampWarning, SocketVerification,
     evaluate_buffer_clamping,
 };
+#[cfg(feature = "macros")]
+pub use tokio_tune_macros::main;
 pub use units::{Bandwidth, ByteSize, DurationSpec, MAX_BDP_BYTES, MIN_BDP_BYTES, Percent};
 
 #[cfg(test)]

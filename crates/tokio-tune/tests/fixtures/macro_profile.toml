@@ -1,0 +1,18 @@
+schema_version = 2
+
+[network]
+target_rtt       = "80ms"
+target_bandwidth = "1Gbit"
+
+[runtime.main]
+flavor         = "multi_thread"
+worker_threads = "cgroup"
+event_interval = 61
+
+[runtime.control]
+flavor         = "current_thread"
+event_interval = 31
+
+[socket.quic_public]
+recv_buffer = "64KiB"
+send_buffer = "64KiB"

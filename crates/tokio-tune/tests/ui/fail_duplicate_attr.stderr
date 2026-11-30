@@ -1,0 +1,5 @@
+error: duplicate `runtime` attribute
+ --> tests/ui/fail_duplicate_attr.rs:1:38
+  |
+1 | #[tokio_tune::main(runtime = "main", runtime = "other")]
+  |                                      ^^^^^^^
