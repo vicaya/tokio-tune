@@ -268,14 +268,15 @@ flowchart LR
 
 | Kind | Examples | How it's chosen |
 |---|---|---|
-| **Derived** | `net.core.rmem_max`, `wmem_max`, `tcp_rmem`/`tcp_wmem` max, `udp_mem`, `optmem_max` | From the app profile: `rmem_max ≥ max(socket.*.recv_buffer)`, `tcp_rmem.max ≥ max(h2 conn window, bdp)`, `udp_mem` sized for expected connections × windows |
-| **Searched** | `default_qdisc` + `tcp_congestion_control`, `tcp_notsent_lowat`, `tcp_slow_start_after_idle`, `tcp_autocorking`, `busy_poll`/`busy_read`, `netdev_max_backlog`, `netdev_budget` | Part of the search space, scope `host` or `netns` |
+| **Derived** | `net.core.rmem_max`, `wmem_max`, `tcp_rmem`/`tcp_wmem` max, `udp_mem`, `optmem_max` | From the app profile: `rmem_max ≥ max(socket.*.recv_buffer)`, `tcp_rmem.max ≈ 2 × bdp` (kernel buffer accounting includes skb overhead, so the advertised window is a fraction of the buffer), `udp_mem` sized for expected connections × windows. HTTP/2 windows are **not** an input to `tcp_rmem`: h2 flow control counts data already read into userspace but not yet released by the application, so each layer is sized against its own throughput and memory needs |
+| **Searched** | `default_qdisc` + `tcp_congestion_control`, `tcp_notsent_lowat`, `tcp_slow_start_after_idle`, `tcp_autocorking`, `busy_poll`/`busy_read`, `netdev_max_backlog`, `netdev_budget` | Part of the search space, scope `host` or `netns`. In trials, the qdisc candidate is attached explicitly with `tc` rather than through `default_qdisc` (§8) |
 | **Baseline** | `somaxconn`, `tcp_max_syn_backlog`, `ip_local_port_range`, `tcp_fastopen`, `tcp_mtu_probing` | Curated defaults; overridable |
 
-### 7.2 Coherence checks (fail the emit step)
+### 7.2 Coherence checks (fail the emit step unless marked as a warning)
 - Every `socket.*.recv_buffer`/`send_buffer` ≤ `rmem_max`/`wmem_max`. Otherwise the kernel silently clamps.
 - `tcp_congestion_control = bbr` requires the module to be available, and `fq` is recommended.
-- h2 windows ≤ `tcp_rmem.max`, or the window is never reached.
+- A searched `default_qdisc` value is emitted only if the trials that selected it verified that the qdisc was active in the measured path (§8).
+- *Warning:* an h2 connection or stream window below `bdp` caps per-connection or per-stream throughput at the design envelope. The report also lists worst-case userspace buffering (expected connections × `initial_connection_window`) so it can be checked against the service's memory budget. h2 windows are deliberately **not** compared with `tcp_rmem.max`.
 - `busy_poll > 0` only if the CPU guard passed.
 - Kernel version supports UDP GSO (≥ 4.18) / GRO (≥ 5.0) if the profile assumes quinn-udp offloads.
 
@@ -291,12 +292,16 @@ flowchart LR
 # quinn.public socket recv/send_buffer = bdp (10 MB) → needs rmem/wmem_max ≥ 10 MB
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
-# h2.grpc initial_connection_window = 40 MB → tcp_rmem max raised
-net.ipv4.tcp_rmem = 4096 131072 41943040
+# TCP autotuning ceiling ≈ 2 × bdp (buffer accounting includes skb overhead).
+# h2.grpc windows (stream = bdp, connection = 4 × bdp) live in userspace and don't raise this.
+net.ipv4.tcp_rmem = 4096 131072 20971520
 net.ipv4.tcp_wmem = 4096 16384 16777216
 
 # --- searched ---
 # cross_region peak p99 −31% [−36, −25], lan idle equivalent (TOST p=0.01)
+# fq was attached explicitly to the server egress in trials (verified active, §8).
+# default_qdisc only affects qdiscs created after it's set, and virtual devices (veth)
+# ignore it. Apply before NIC init (sysctl.d + reboot) or run `tc qdisc replace ... fq`.
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 # limits unsent data in socket → low-load latency neutral with large buffers
@@ -317,7 +322,7 @@ net.ipv4.tcp_mtu_probing = 1
 
 ## 8. Trial environment (single VM)
 
-Running client and server on loopback is unrealistic (MTU 65536, no delay), so each trial uses **network namespaces + veth + netem** on one VM:
+Running client and server on loopback is unrealistic (MTU 65536, no delay), so each trial uses **network namespaces + veth + netem** on one VM. Path emulation is kept separate from the endpoints, so the endpoint qdisc under test and netem are both active in the measured path:
 
 ```mermaid
 flowchart LR
@@ -325,16 +330,20 @@ flowchart LR
         subgraph NS1["netns: client · cpus 2-3"]
             LG["tokio-tune-loadgen<br/>open-loop QUIC / gRPC / HTTP"]
         end
+        subgraph NSR["netns: path (router)"]
+            RT["ip_forward=1<br/>netem on both egress ifaces:<br/>delay/jitter/loss/rate"]
+        end
         subgraph NS2["netns: server · cpus 0-1"]
             SVC["service under test<br/>TOKIO_TUNE_PROFILE=candidate.toml<br/>+ netns-scoped sysctls"]
         end
-        LG <-->|"veth pair, MTU 1500<br/>netem: delay/jitter/loss/rate"| SVC
+        LG <-->|"veth, MTU 1500<br/>candidate qdisc (tc)"| RT
+        RT <-->|"veth, MTU 1500<br/>candidate qdisc (tc)"| SVC
         H["harness (root ns)<br/>host sysctls · nstat · /proc/stat steal"]
     end
 ```
 
 - **CPU isolation**: the server is pinned with `taskset`/cgroup `AllowedCPUs`. `std::thread::available_parallelism` respects affinity, so `worker_threads = "cgroup"` resolves correctly.
-- **Scenarios** (netem on both veth ends):
+- **Scenarios** (netem on the router namespace's two egress interfaces, so each direction gets half the RTT, and the rate bottleneck queue sits in the path as it would on a real link):
   ```toml
   [[scenario]]
   name  = "lan"
@@ -344,6 +353,7 @@ flowchart LR
   netem = { delay = "40ms", jitter = "2ms", loss = "0.05%", rate = "1gbit", limit = 20000 }
   ```
   ⚠ netem's default `limit` (1000 packets) is far below BDP at 1 Gbit × 80 ms (~7k packets), so the harness computes and sets it automatically.
+- **Qdisc candidates**: veth devices ignore `net.core.default_qdisc` and default to `noqueue` ([kernel docs](https://docs.kernel.org/admin-guide/sysctl/net.html#default-qdisc)), so the harness never relies on that sysctl in trials. It maps the searched `default_qdisc` value to an explicit `tc qdisc replace dev <veth> root <qdisc>` on the server and client endpoint veths. These are the sender-side egress queues where `fq` pacing matters. The harness verifies each trial with `tc -s qdisc show`: the candidate must be installed before the run and show non-zero packet counters after it. A trial that fails this check is discarded rather than scored.
 - **Sysctls**: snapshot → apply candidate → run → restore. Netns-scoped knobs are set inside the server namespace. Host-scoped knobs are applied globally (the runner is ephemeral anyway).
 - **Contamination detection**: sample `/proc/stat` steal time and the load generator's own CPU saturation during each trial. If either exceeds its threshold, the trial is discarded and re-queued.
 
