@@ -1,0 +1,289 @@
+//! Tonic / HTTP/2 unary gRPC workload driver.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use bytes::{BufMut, BytesMut};
+use http::{HeaderValue, Method, Request, StatusCode, Uri};
+use http_body_util::{BodyExt, Full, Limited};
+use tokio_tune::Profile;
+use tonic::body::Body;
+use tonic::transport::{Channel, Endpoint};
+use tower::{Service, ServiceExt};
+
+use crate::Error;
+use crate::drivers::MAX_FRAME_PAYLOAD;
+use crate::payload::PayloadRange;
+use crate::scheduler::{RequestOutcome, Workload};
+
+/// Configuration for [`GrpcDriver`].
+#[derive(Debug, Clone)]
+pub struct GrpcDriverConfig {
+    /// Workload identifier (default `"grpc-unary"`).
+    pub name: String,
+    /// Target gRPC endpoint URI (e.g. `"http://127.0.0.1:50051"`).
+    pub target_uri: String,
+    /// gRPC method path (e.g. `"api.V1/Get"` or `"/api.V1/Get"`, §11).
+    pub method: String,
+    /// Request message payload size range.
+    pub payload: PayloadRange,
+    /// Number of independent HTTP/2 channels in the client pool.
+    pub connections: usize,
+    /// Deterministic payload PRNG seed.
+    pub seed: u64,
+    /// Optional `tokio-tune` [`Profile`] and `[h2.<section>]` name used via
+    /// `tokio-tune-tonic`.
+    pub profile: Option<(Profile, String)>,
+}
+
+impl GrpcDriverConfig {
+    /// Create a [`GrpcDriverConfig`] with sensible defaults.
+    #[must_use]
+    pub fn new(target_uri: impl Into<String>, method: impl Into<String>) -> Self {
+        Self {
+            name: "grpc-unary".to_owned(),
+            target_uri: target_uri.into(),
+            method: method.into(),
+            payload: PayloadRange::new(256, 4096).expect("valid default range"),
+            connections: 4,
+            seed: 0x4752_5043_5F55_4E41,
+            profile: None,
+        }
+    }
+}
+
+/// Open-loop unary gRPC (HTTP/2) workload driver using `tonic` /
+/// `tokio-tune-tonic`.
+pub struct GrpcDriver {
+    name: String,
+    method_uri: Uri,
+    payload: PayloadRange,
+    seed: u64,
+    channels: Vec<Channel>,
+}
+
+impl GrpcDriver {
+    /// Validate configuration and pre-connect `connections` HTTP/2 channels.
+    pub async fn connect(config: GrpcDriverConfig) -> Result<Self, Error> {
+        if config.name.trim().is_empty() {
+            return Err(Error::InvalidConfig {
+                field: "grpc.name".to_owned(),
+                reason: "name cannot be empty".to_owned(),
+            });
+        }
+        if config.connections == 0 {
+            return Err(Error::InvalidConfig {
+                field: "grpc.connections".to_owned(),
+                reason: "must be >= 1".to_owned(),
+            });
+        }
+        if config.payload.max_bytes > MAX_FRAME_PAYLOAD {
+            return Err(Error::InvalidConfig {
+                field: "grpc.payload".to_owned(),
+                reason: format!(
+                    "max payload {} exceeds limit {}",
+                    config.payload.max_bytes, MAX_FRAME_PAYLOAD
+                ),
+            });
+        }
+
+        let normalized_method = normalize_grpc_method(&config.method)?;
+        let method_uri: Uri = normalized_method
+            .parse()
+            .map_err(|e| Error::InvalidConfig {
+                field: "grpc.method".to_owned(),
+                reason: format!("invalid gRPC method path `{normalized_method}`: {e}"),
+            })?;
+
+        let base_ep = if let Some((ref profile, ref section)) = config.profile {
+            let resolved = profile.resolve_for_current_host()?;
+            let (ep, _) = tokio_tune_tonic::endpoint_from_resolved_with_warnings(
+                &resolved,
+                section,
+                config.target_uri.clone(),
+            )?;
+            ep
+        } else {
+            Endpoint::from_shared(config.target_uri.clone())
+                .map_err(|e| Error::Driver {
+                    driver: "grpc",
+                    reason: format!("invalid target URI `{}`: {e}", config.target_uri),
+                })?
+                .tcp_nodelay(true)
+        };
+
+        let mut channels = Vec::with_capacity(config.connections);
+        for _ in 0..config.connections {
+            let ch = base_ep.connect().await.map_err(|e| Error::Driver {
+                driver: "grpc",
+                reason: format!("connect to `{}`: {e}", config.target_uri),
+            })?;
+            channels.push(ch);
+        }
+
+        Ok(Self {
+            name: config.name,
+            method_uri,
+            payload: config.payload,
+            seed: config.seed,
+            channels,
+        })
+    }
+}
+
+impl Workload for GrpcDriver {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn estimated_request_bytes(&self) -> u64 {
+        (self.payload.max_bytes as u64)
+            .saturating_mul(2)
+            .saturating_add(512)
+    }
+
+    fn execute(&self, seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
+        Box::pin(async move {
+            let mut channel = self.channels[(seq as usize) % self.channels.len()].clone();
+            let payload = self.payload.generate(self.seed, seq);
+            let msg_len = match u32::try_from(payload.len()) {
+                Ok(v) => v,
+                Err(_) => return RequestOutcome::err(0, 0, "gRPC payload exceeds u32"),
+            };
+
+            let mut framed = BytesMut::with_capacity(5 + payload.len());
+            framed.put_u8(0); // uncompressed flag
+            framed.put_u32(msg_len);
+            framed.put_slice(&payload);
+            let framed_bytes = framed.freeze();
+            let tx_bytes = framed_bytes.len() as u64;
+
+            let req = match Request::builder()
+                .method(Method::POST)
+                .uri(self.method_uri.clone())
+                .header(
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/grpc"),
+                )
+                .header(http::header::TE, HeaderValue::from_static("trailers"))
+                .body(Body::new(Full::new(framed_bytes)))
+            {
+                Ok(r) => r,
+                Err(e) => return RequestOutcome::err(0, 0, format!("build gRPC request: {e}")),
+            };
+
+            if let Err(e) = channel.ready().await {
+                return RequestOutcome::err(0, 0, format!("gRPC channel not ready: {e}"));
+            }
+            let resp = match channel.call(req).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return RequestOutcome::err(tx_bytes, 0, format!("gRPC call failed: {e}"));
+                }
+            };
+
+            let http_status = resp.status();
+            let header_grpc_status = resp
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+
+            let collected = match Limited::new(resp.into_body(), MAX_FRAME_PAYLOAD + 5)
+                .collect()
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return RequestOutcome::err(
+                        tx_bytes,
+                        0,
+                        format!("read gRPC response body: {e}"),
+                    );
+                }
+            };
+            let trailer_grpc_status = collected
+                .trailers()
+                .and_then(|t| t.get("grpc-status"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+
+            let body = collected.to_bytes();
+            let rx_bytes = body.len() as u64;
+
+            if http_status != StatusCode::OK {
+                return RequestOutcome::err(
+                    tx_bytes,
+                    rx_bytes,
+                    format!("unexpected HTTP status {http_status}"),
+                );
+            }
+            let effective_grpc_status = trailer_grpc_status.or(header_grpc_status);
+            match effective_grpc_status.as_deref() {
+                Some("0") => {}
+                Some(code) => {
+                    return RequestOutcome::err(
+                        tx_bytes,
+                        rx_bytes,
+                        format!("non-OK grpc-status={code}"),
+                    );
+                }
+                None => {
+                    return RequestOutcome::err(
+                        tx_bytes,
+                        rx_bytes,
+                        "missing grpc-status header/trailer",
+                    );
+                }
+            }
+            if !body.is_empty() {
+                if body.len() < 5 {
+                    return RequestOutcome::err(
+                        tx_bytes,
+                        rx_bytes,
+                        format!(
+                            "truncated gRPC frame header: expected >= 5 bytes, got {}",
+                            body.len()
+                        ),
+                    );
+                }
+                let resp_msg_len =
+                    u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+                if body.len() != 5 + resp_msg_len {
+                    return RequestOutcome::err(
+                        tx_bytes,
+                        rx_bytes,
+                        format!(
+                            "truncated gRPC frame: header declared {resp_msg_len} bytes, got {}",
+                            body.len() - 5
+                        ),
+                    );
+                }
+            }
+            RequestOutcome::ok(tx_bytes, rx_bytes)
+        })
+    }
+}
+
+fn normalize_grpc_method(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(Error::InvalidConfig {
+            field: "grpc.method".to_owned(),
+            reason: format!("invalid gRPC method `{raw}`"),
+        });
+    }
+    let with_slash = if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    };
+    let parts: Vec<&str> = with_slash.trim_start_matches('/').split('/').collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return Err(Error::InvalidConfig {
+            field: "grpc.method".to_owned(),
+            reason: format!("expected `<Service>/<Method>`, got `{raw}`"),
+        });
+    }
+    Ok(with_slash)
+}

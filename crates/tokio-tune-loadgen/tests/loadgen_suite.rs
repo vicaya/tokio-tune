@@ -1,0 +1,938 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use tokio_tune::Profile;
+use tokio_tune_loadgen::{
+    ArrivalMode, Error, ExternalRunSpec, ExternalTool, GrpcDriver, GrpcDriverConfig, HdrHistogram,
+    Http1Driver, Http1DriverConfig, HttpMethod, LoadConfig, PayloadRange, QuinnDriver,
+    QuinnDriverConfig, RequestOutcome, WeightedWorkload, Workload, build_command, parse_ghz_json,
+    parse_h2load_output, parse_oha_json, run_load,
+};
+use tokio_tune_probe::{ProbeClient, ProbeDelta};
+use tokio_tune_ref_server::{
+    DEFAULT_REF_PROFILE_TOML, ReadyInfo, RefServerConfig, RefServerHandle,
+};
+
+struct MockWorkload {
+    name: String,
+    est_bytes: u64,
+    tx: u64,
+    rx: u64,
+    delay: Duration,
+    ok: bool,
+    calls: Arc<AtomicU64>,
+}
+
+impl Workload for MockWorkload {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn estimated_request_bytes(&self) -> u64 {
+        self.est_bytes
+    }
+
+    fn execute(&self, _seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if self.ok {
+                RequestOutcome::ok(self.tx, self.rx)
+            } else {
+                RequestOutcome::err(self.tx, self.rx, "simulated failure")
+            }
+        })
+    }
+}
+
+/// Simulates a server that stalls all incoming requests arriving inside a wall
+/// window `[stall_start, stall_end]` until `stall_end`, while serving other
+/// requests quickly.
+struct StallingWorkload {
+    start: Instant,
+    stall_start: Duration,
+    stall_end: Duration,
+}
+
+impl Workload for StallingWorkload {
+    fn name(&self) -> &str {
+        "stalling"
+    }
+
+    fn estimated_request_bytes(&self) -> u64 {
+        128
+    }
+
+    fn execute(&self, _seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
+        Box::pin(async move {
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(self.start);
+            if elapsed >= self.stall_start && elapsed < self.stall_end {
+                let release_at = self.start + self.stall_end;
+                tokio::time::sleep_until(tokio::time::Instant::from_std(release_at)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            RequestOutcome::ok(64, 64)
+        })
+    }
+}
+
+#[test]
+fn hdr_histogram_accuracy_bounds_merge_and_clamping() {
+    let mut h1 = HdrHistogram::new_default();
+    let mut h2 = HdrHistogram::new_default();
+    let mut all_samples = Vec::with_capacity(10_000);
+
+    // Multi-modal distribution spanning 1ns .. 5s (7+ orders of magnitude).
+    for i in 0u64..10_000 {
+        let sample = if i < 2048 {
+            i // exact single-unit region
+        } else if i < 7000 {
+            10_000 + (i - 2048) * 37 // tens of us
+        } else if i < 9500 {
+            2_000_000 + (i - 7000) * 1_111 // single-digit ms
+        } else if i < 9950 {
+            250_000_000 + (i - 9500) * 500_000 // hundreds of ms
+        } else {
+            4_000_000_000 + (i - 9950) * 20_000_000 // multi-second tail
+        };
+        all_samples.push(sample);
+        if i % 2 == 0 {
+            assert!(h1.record(sample));
+        } else {
+            assert!(h2.record(sample));
+        }
+    }
+
+    h1.merge(&h2).expect("merge compatible histograms");
+    all_samples.sort_unstable();
+
+    assert_eq!(h1.count(), 10_000);
+    assert_eq!(h1.clamped_count(), 0);
+    assert_eq!(h1.min(), *all_samples.first().unwrap());
+    assert_eq!(h1.max(), *all_samples.last().unwrap());
+    let exact_mean = all_samples.iter().map(|&v| v as f64).sum::<f64>() / all_samples.len() as f64;
+    assert!((h1.mean() - exact_mean).abs() < 1e-3);
+
+    // Every quantile must agree within 0.1% relative error (3 sig digits => < 1/1024).
+    for q in [0.0, 0.10, 0.50, 0.90, 0.95, 0.99, 0.999, 1.0] {
+        let est = h1.value_at_quantile(q).unwrap();
+        let rank = if q == 0.0 {
+            0
+        } else {
+            ((q * all_samples.len() as f64).ceil() as usize).clamp(1, all_samples.len()) - 1
+        };
+        let exact = all_samples[rank];
+        if exact <= 2047 {
+            assert_eq!(est, exact, "exact single-unit quantile mismatch at q={q}");
+        } else {
+            let rel_err = est.abs_diff(exact) as f64 / exact as f64;
+            assert!(
+                rel_err <= 0.001,
+                "quantile q={q} error too high: est={est}, exact={exact}, rel_err={rel_err}"
+            );
+        }
+    }
+
+    let summary = h1.summary();
+    assert_eq!(summary.count, 10_000);
+    assert_eq!(summary.min_ns, h1.min());
+    assert_eq!(summary.max_ns, h1.max());
+    assert!(summary.p50_ns <= summary.p90_ns);
+    assert!(summary.p90_ns <= summary.p95_ns);
+    assert!(summary.p95_ns <= summary.p99_ns);
+    assert!(summary.p99_ns <= summary.p999_ns);
+    assert!(!h1.non_zero_bins().is_empty());
+
+    // Clamping & incompatible merge & validation errors.
+    let mut small = HdrHistogram::new(100_000, 2).unwrap();
+    assert!(small.is_empty());
+    assert_eq!(small.min(), 0);
+    assert_eq!(small.max(), 0);
+    assert_eq!(small.mean(), 0.0);
+    assert_eq!(small.summary().count, 0);
+    assert!(small.record(50_000));
+    assert!(!small.record(500_000)); // clamped to 100_000
+    assert_eq!(small.clamped_count(), 1);
+    assert_eq!(small.max(), 100_000);
+
+    assert!(matches!(h1.merge(&small), Err(Error::Histogram(_))));
+    assert!(HdrHistogram::new(1000, 0).is_err());
+    assert!(HdrHistogram::new(1000, 5).is_err());
+    assert!(HdrHistogram::new(1, 3).is_err());
+    assert!(h1.value_at_quantile(-0.01).is_err());
+    assert!(h1.value_at_quantile(1.01).is_err());
+    assert!(h1.value_at_quantile(f64::NAN).is_err());
+}
+
+#[test]
+fn payload_range_parsing_and_deterministic_generation() {
+    let range: PayloadRange = "1KiB..64KiB".parse().unwrap();
+    assert_eq!(range.min_bytes, 1024);
+    assert_eq!(range.max_bytes, 65_536);
+    assert_eq!(range.to_string(), "1024B..65536B");
+
+    let inclusive: PayloadRange = "512B..=2KiB".parse().unwrap();
+    assert_eq!(inclusive.min_bytes, 512);
+    assert_eq!(inclusive.max_bytes, 2048);
+
+    let fixed: PayloadRange = "4KiB".parse().unwrap();
+    assert_eq!(fixed.min_bytes, 4096);
+    assert_eq!(fixed.max_bytes, 4096);
+    assert_eq!(fixed.to_string(), "4096B");
+
+    let a1 = range.generate(42, 7);
+    let a2 = range.generate(42, 7);
+    let b = range.generate(42, 8);
+    assert_eq!(a1, a2);
+    assert_ne!(a1, b);
+    assert!((1024..=65_536).contains(&a1.len()));
+
+    assert!("64KiB..1KiB".parse::<PayloadRange>().is_err());
+    assert!("".parse::<PayloadRange>().is_err());
+    assert!("bogus".parse::<PayloadRange>().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_loop_scheduler_avoids_coordinated_omission_under_stalled_responses() {
+    // Offer 100 rps (every 10ms) for 400ms (~40 requests).
+    // Server stalls from t=60ms until t=260ms (200ms freeze).
+    // An open-loop generator keeps dispatching every 10ms during the freeze,
+    // so ~20 requests accumulate queueing delay of 10ms..200ms!
+    let workload = Arc::new(StallingWorkload {
+        start: Instant::now(),
+        stall_start: Duration::from_millis(60),
+        stall_end: Duration::from_millis(260),
+    });
+
+    let mut cfg = LoadConfig::new(100.0, Duration::from_millis(400));
+    cfg.max_in_flight = 512;
+    cfg.request_timeout = Duration::from_secs(2);
+    cfg.drain_timeout = Duration::from_secs(2);
+
+    let report = run_load(cfg, vec![WeightedWorkload::new(1.0, workload)])
+        .await
+        .expect("run_load");
+
+    assert!(!report.stopped_by_byte_cap);
+    assert!(
+        report.aggregate.scheduled >= 35,
+        "expected ~40 open-loop arrivals, got {}",
+        report.aggregate.scheduled
+    );
+    assert_eq!(report.aggregate.ok, report.aggregate.scheduled);
+    assert_eq!(report.aggregate.errors, 0);
+    assert_eq!(report.aggregate.timed_out, 0);
+    // Coordinated-omission check: p90 and p99 MUST reflect the 200ms stall queue!
+    assert!(
+        report.aggregate.latency.p90_ns >= 100_000_000,
+        "expected p90 >= 100ms under 200ms stall, got {}ns",
+        report.aggregate.latency.p90_ns
+    );
+    assert!(
+        report.aggregate.latency.p99_ns >= 160_000_000,
+        "expected p99 >= 160ms under 200ms stall, got {}ns",
+        report.aggregate.latency.p99_ns
+    );
+
+    // Also verify Poisson arrivals, warmup exclusion, max_in_flight rejection, and error accounting.
+    let slow_calls = Arc::new(AtomicU64::new(0));
+    let slow = Arc::new(MockWorkload {
+        name: "slow".to_owned(),
+        est_bytes: 64,
+        tx: 32,
+        rx: 32,
+        delay: Duration::from_millis(80),
+        ok: false,
+        calls: Arc::clone(&slow_calls),
+    });
+    let mut cfg2 = LoadConfig::new(200.0, Duration::from_millis(120));
+    cfg2.warmup = Duration::from_millis(40);
+    cfg2.arrival = ArrivalMode::Poisson;
+    cfg2.max_in_flight = 2; // intentionally tiny so arrivals reject instead of stalling clock
+    cfg2.request_timeout = Duration::from_millis(200);
+    cfg2.drain_timeout = Duration::from_millis(200);
+    let report2 = run_load(cfg2, vec![WeightedWorkload::new(1.0, slow)])
+        .await
+        .expect("poisson run");
+    assert!(report2.warmup_requests > 0);
+    assert!(
+        report2.aggregate.rejected_in_flight > 0,
+        "expected in-flight rejections without blocking schedule"
+    );
+    assert!(report2.aggregate.errors > 0);
+    assert!(report2.aggregate.error_rate > 0.99);
+
+    // Config validation errors.
+    let dummy = Arc::new(MockWorkload {
+        name: "a".to_owned(),
+        est_bytes: 10,
+        tx: 5,
+        rx: 5,
+        delay: Duration::ZERO,
+        ok: true,
+        calls: Arc::new(AtomicU64::new(0)),
+    });
+    assert!(
+        run_load(
+            LoadConfig::new(0.0, Duration::from_secs(1)),
+            vec![WeightedWorkload::new(1.0, Arc::clone(&dummy) as _)]
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        run_load(
+            LoadConfig::new(10.0, Duration::ZERO),
+            vec![WeightedWorkload::new(1.0, Arc::clone(&dummy) as _)]
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        run_load(
+            LoadConfig::new(10.0, Duration::from_secs(1)),
+            vec![
+                WeightedWorkload::new(1.0, Arc::clone(&dummy) as _),
+                WeightedWorkload::new(1.0, Arc::clone(&dummy) as _),
+            ]
+        )
+        .await
+        .is_err(),
+        "duplicate workload names must be rejected"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_bytes_hard_cap_stops_early_including_warmup_and_timeouts() {
+    // 1. Normal completion cap: 2000 bytes/req, cap = 10_000 -> at most 5 requests.
+    let calls = Arc::new(AtomicU64::new(0));
+    let w = Arc::new(MockWorkload {
+        name: "bulk".to_owned(),
+        est_bytes: 2000,
+        tx: 1000,
+        rx: 1000,
+        delay: Duration::from_millis(2),
+        ok: true,
+        calls: Arc::clone(&calls),
+    });
+    let mut cfg = LoadConfig::new(500.0, Duration::from_secs(5));
+    cfg.max_bytes = Some(10_000);
+    let started = Instant::now();
+    let report = run_load(cfg, vec![WeightedWorkload::new(1.0, w)])
+        .await
+        .expect("max_bytes run");
+    assert!(report.stopped_by_byte_cap);
+    assert!(report.total_bytes_tx + report.total_bytes_rx <= 10_000);
+    assert_eq!(report.aggregate.ok, 5);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "must stop immediately upon reaching max_bytes rather than running full 5s"
+    );
+
+    // 2. Warmup bytes count toward max_bytes.
+    let w2 = Arc::new(MockWorkload {
+        name: "warm".to_owned(),
+        est_bytes: 2000,
+        tx: 1000,
+        rx: 1000,
+        delay: Duration::ZERO,
+        ok: true,
+        calls: Arc::new(AtomicU64::new(0)),
+    });
+    let mut cfg_warm = LoadConfig::new(500.0, Duration::from_secs(2));
+    cfg_warm.warmup = Duration::from_millis(100);
+    cfg_warm.max_bytes = Some(6_000);
+    let report_warm = run_load(cfg_warm, vec![WeightedWorkload::new(1.0, w2)])
+        .await
+        .expect("warmup byte cap");
+    assert!(report_warm.stopped_by_byte_cap);
+    assert!(report_warm.total_bytes_tx + report_warm.total_bytes_rx <= 6_000);
+    assert!(report_warm.warmup_requests <= 3);
+
+    // 3. Timed-out requests MUST still be charged against max_bytes (prevents egress cap bypass).
+    let timeout_calls = Arc::new(AtomicU64::new(0));
+    let hanging = Arc::new(MockWorkload {
+        name: "hanging".to_owned(),
+        est_bytes: 4000,
+        tx: 2000,
+        rx: 2000,
+        delay: Duration::from_secs(2),
+        ok: true,
+        calls: Arc::clone(&timeout_calls),
+    });
+    let mut cfg_to = LoadConfig::new(500.0, Duration::from_secs(2));
+    cfg_to.request_timeout = Duration::from_millis(25);
+    cfg_to.drain_timeout = Duration::from_millis(200);
+    cfg_to.max_bytes = Some(12_000);
+    let report_to = run_load(cfg_to, vec![WeightedWorkload::new(1.0, hanging)])
+        .await
+        .expect("timeout byte cap");
+    assert!(report_to.stopped_by_byte_cap);
+    assert_eq!(report_to.aggregate.timed_out, 3);
+    assert_eq!(report_to.estimated_timeout_bytes, 12_000);
+    assert_eq!(timeout_calls.load(Ordering::Relaxed), 3);
+
+    // 4. Zero byte cap dispatches zero requests cleanly.
+    let zero_calls = Arc::new(AtomicU64::new(0));
+    let w_zero = Arc::new(MockWorkload {
+        name: "zero".to_owned(),
+        est_bytes: 100,
+        tx: 50,
+        rx: 50,
+        delay: Duration::ZERO,
+        ok: true,
+        calls: Arc::clone(&zero_calls),
+    });
+    let mut cfg_zero = LoadConfig::new(100.0, Duration::from_millis(100));
+    cfg_zero.max_bytes = Some(0);
+    let report_zero = run_load(cfg_zero, vec![WeightedWorkload::new(1.0, w_zero)])
+        .await
+        .expect("zero byte cap");
+    assert!(report_zero.stopped_by_byte_cap);
+    assert_eq!(zero_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn external_tool_builders_and_parsers_oha_ghz_h2load() {
+    // 1. oha command + JSON parser.
+    let oha_cmd = build_command(&ExternalRunSpec {
+        tool: ExternalTool::Oha,
+        target: "http://127.0.0.1:8080/items/1".to_owned(),
+        rate_rps: 500.0,
+        duration: Duration::from_secs(10),
+        concurrency: 32,
+        proto: None,
+        method: None,
+        insecure: false,
+        extra_args: vec!["--latency-correction".to_owned()],
+    })
+    .unwrap();
+    assert_eq!(oha_cmd.program, "oha");
+    assert!(oha_cmd.args.contains(&"json".to_owned()));
+    assert!(oha_cmd.args.contains(&"500".to_owned()));
+
+    let oha_json = r#"{
+        "summary": {
+            "successRate": 0.99,
+            "requestsPerSec": 498.5,
+            "average": 0.0021,
+            "fastest": 0.0003,
+            "slowest": 0.025
+        },
+        "latencyPercentiles": {
+            "p50": 0.0018,
+            "p90": 0.0042,
+            "p95": 0.0061,
+            "p99": 0.0125,
+            "p99.9": 0.021
+        },
+        "statusCodeDistribution": { "200": 990 },
+        "errorDistribution": { "timeout": 10 }
+    }"#;
+    let oha_sum = parse_oha_json(oha_json).unwrap();
+    assert_eq!(oha_sum.total_requests, 1000);
+    assert_eq!(oha_sum.succeeded, 990);
+    assert_eq!(oha_sum.failed, 10);
+    assert_eq!(oha_sum.p99_ns, Some(12_500_000));
+    assert_eq!(oha_sum.p999_ns, Some(21_000_000));
+
+    // 2. ghz command + JSON parser.
+    let ghz_cmd = build_command(&ExternalRunSpec {
+        tool: ExternalTool::Ghz,
+        target: "127.0.0.1:50051".to_owned(),
+        rate_rps: 300.0,
+        duration: Duration::from_secs(15),
+        concurrency: 16,
+        proto: Some("proto/api.proto".to_owned()),
+        method: Some("api.V1/Get".to_owned()),
+        insecure: true,
+        extra_args: vec![],
+    })
+    .unwrap();
+    assert_eq!(ghz_cmd.program, "ghz");
+    assert!(ghz_cmd.args.contains(&"--insecure".to_owned()));
+    assert!(ghz_cmd.args.contains(&"api.V1/Get".to_owned()));
+
+    let ghz_json = r#"{
+        "count": 5000,
+        "rps": 300.2,
+        "average": 1400000,
+        "fastest": 200000,
+        "slowest": 19000000,
+        "statusCodeDistribution": { "OK": 4995, "Unavailable": 5 },
+        "latencyDistribution": [
+            { "percentage": 50, "latency": 1200000 },
+            { "percentage": 90, "latency": 2800000 },
+            { "percentage": 95, "latency": 4100000 },
+            { "percentage": 99, "latency": 9500000 },
+            { "percentage": 99.9, "latency": 17000000 }
+        ]
+    }"#;
+    let ghz_sum = parse_ghz_json(ghz_json).unwrap();
+    assert_eq!(ghz_sum.total_requests, 5000);
+    assert_eq!(ghz_sum.succeeded, 4995);
+    assert_eq!(ghz_sum.failed, 5);
+    assert_eq!(ghz_sum.p99_ns, Some(9_500_000));
+
+    // 3. h2load command + text parser.
+    let h2_cmd = build_command(&ExternalRunSpec {
+        tool: ExternalTool::H2load,
+        target: "http://127.0.0.1:8080/".to_owned(),
+        rate_rps: 1000.0,
+        duration: Duration::from_secs(10),
+        concurrency: 8,
+        proto: None,
+        method: None,
+        insecure: false,
+        extra_args: vec!["-m".to_owned(), "16".to_owned()],
+    })
+    .unwrap();
+    assert_eq!(h2_cmd.program, "h2load");
+
+    let h2_out = "\
+finished in 10.00s, 999.40 req/s, 1.25MB/s
+requests: 10000 total, 10000 started, 10000 done, 9998 succeeded, 2 failed, 0 errored, 0 timeout
+status codes: 9998 2xx, 0 3xx, 0 4xx, 2 5xx
+time for request:      120us     18.42ms      1.45ms       890us    91.20%
+";
+    let h2_sum = parse_h2load_output(h2_out).unwrap();
+    assert_eq!(h2_sum.total_requests, 10_000);
+    assert_eq!(h2_sum.succeeded, 9998);
+    assert_eq!(h2_sum.failed, 2);
+    assert_eq!(h2_sum.min_ns, Some(120_000));
+    assert_eq!(h2_sum.max_ns, Some(18_420_000));
+    assert_eq!(h2_sum.mean_ns, Some(1_450_000));
+    assert_eq!(h2_sum.status_codes.get("2xx"), Some(&9998));
+
+    // Validation & parse error paths.
+    assert!(
+        build_command(&ExternalRunSpec {
+            tool: ExternalTool::Ghz,
+            target: "127.0.0.1:50051".to_owned(),
+            rate_rps: 10.0,
+            duration: Duration::from_secs(1),
+            concurrency: 1,
+            proto: None,
+            method: None,
+            insecure: true,
+            extra_args: vec![],
+        })
+        .is_err()
+    );
+    assert!(
+        build_command(&ExternalRunSpec {
+            tool: ExternalTool::Oha,
+            target: "http://127.0.0.1\nmalicious".to_owned(),
+            rate_rps: 10.0,
+            duration: Duration::from_secs(1),
+            concurrency: 1,
+            proto: None,
+            method: None,
+            insecure: false,
+            extra_args: vec![],
+        })
+        .is_err()
+    );
+    assert!(parse_oha_json("{}").is_err());
+    assert!(parse_ghz_json("{}").is_err());
+    assert!(parse_h2load_output("no summary here").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loopback_ref_server_all_protocols_mixed_weights_and_probe() {
+    let dir = TempDir::new().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let ready_path = dir.path().join("ready.json");
+
+    let mut srv_cfg = RefServerConfig::ephemeral_loopback();
+    srv_cfg.write_ca_cert = Some(ca_path.clone());
+    srv_cfg.ready_file = Some(ready_path.clone());
+    let server = RefServerHandle::start(srv_cfg)
+        .await
+        .expect("start ref-server");
+
+    let ready: ReadyInfo =
+        serde_json::from_str(&std::fs::read_to_string(&ready_path).unwrap()).unwrap();
+    assert_eq!(ready, *server.ready_info());
+    let ca_pem = std::fs::read(&ca_path).unwrap();
+    assert_eq!(ca_pem, server.ca_cert_pem());
+
+    let probe_addr = ready.probe_tcp_addr.expect("probe tcp bound");
+    let probe_before = ProbeClient::fetch_tcp(probe_addr)
+        .await
+        .expect("fetch probe before");
+    assert!(
+        probe_before
+            .sockets
+            .iter()
+            .any(|s| s.section == "quic_public")
+    );
+    assert!(probe_before.sockets.iter().any(|s| s.section == "grpc"));
+    assert!(probe_before.sockets.iter().any(|s| s.section == "rest"));
+
+    let profile = Profile::from_toml_str(DEFAULT_REF_PROFILE_TOML).unwrap();
+
+    // 1. Quinn driver (bidirectional QUIC stream RPC configured via tokio-tune-quinn).
+    let mut q_cfg = QuinnDriverConfig::new(ready.quic_addr, "localhost", ca_pem.clone());
+    q_cfg.payload = PayloadRange::new(512, 4096).unwrap();
+    q_cfg.connections = 2;
+    q_cfg.streams_per_conn = 4;
+    q_cfg.profile = Some((profile.clone(), "public".to_owned()));
+    let quinn_driver = Arc::new(QuinnDriver::connect(q_cfg).await.expect("connect quinn"));
+
+    // 2. gRPC driver (Tonic HTTP/2 unary RPC to /api.V1/Get configured via tokio-tune-tonic).
+    let mut g_cfg = GrpcDriverConfig::new(format!("http://{}", ready.grpc_addr), "api.V1/Get");
+    g_cfg.payload = PayloadRange::new(128, 1024).unwrap();
+    g_cfg.connections = 2;
+    g_cfg.profile = Some((profile.clone(), "grpc".to_owned()));
+    let grpc_driver = Arc::new(GrpcDriver::connect(g_cfg).await.expect("connect grpc"));
+
+    // 3. HTTP/1.1 driver (Hyper keep-alive GET /items/{rand}?bytes=512 via tokio-tune-hyper).
+    let mut h_cfg = Http1DriverConfig::new(ready.http_addr);
+    h_cfg.path_template = "/items/{rand}?bytes=512".to_owned();
+    h_cfg.connections = 4;
+    h_cfg.profile = Some((profile.clone(), "rest".to_owned()));
+    let http1_driver = Arc::new(Http1Driver::connect(h_cfg).await.expect("connect http1"));
+
+    // Run §11 weighted mixed-traffic workload (50% QUIC, 30% gRPC, 20% HTTP/1.1).
+    let mut load_cfg = LoadConfig::new(200.0, Duration::from_millis(500));
+    load_cfg.warmup = Duration::from_millis(100);
+    load_cfg.drain_timeout = Duration::from_secs(2);
+    let report = run_load(
+        load_cfg,
+        vec![
+            WeightedWorkload::new(0.5, Arc::clone(&quinn_driver) as _),
+            WeightedWorkload::new(0.3, Arc::clone(&grpc_driver) as _),
+            WeightedWorkload::new(0.2, Arc::clone(&http1_driver) as _),
+        ],
+    )
+    .await
+    .expect("mixed load run");
+
+    assert!(!report.stopped_by_byte_cap);
+    assert!(report.warmup_requests > 0);
+    assert!(
+        report.aggregate.ok >= 60,
+        "expected >= 60 successful mixed requests, got {:?}",
+        report.aggregate
+    );
+    assert_eq!(report.aggregate.errors, 0);
+    assert_eq!(report.aggregate.timed_out, 0);
+    assert!(report.aggregate.goodput_rps > 50.0);
+    assert!(report.total_bytes_tx > 0 && report.total_bytes_rx > 0);
+
+    let q_metrics = report.per_workload.get("quic-rpc").unwrap();
+    let g_metrics = report.per_workload.get("grpc-unary").unwrap();
+    let h_metrics = report.per_workload.get("rest-get").unwrap();
+    assert!(q_metrics.ok > 0 && g_metrics.ok > 0 && h_metrics.ok > 0);
+    assert!(
+        q_metrics.scheduled > h_metrics.scheduled,
+        "50% weight quic-rpc ({}) should exceed 20% weight rest-get ({})",
+        q_metrics.scheduled,
+        h_metrics.scheduled
+    );
+
+    assert!(report.telemetry.available_cpus >= 1);
+    if cfg!(target_os = "linux") {
+        assert!(report.telemetry.cpu_available);
+    }
+
+    // Exercise HTTP/1.1 POST echo and gRPC /tokio_tune.Ref/Echo and 404 error path.
+    let mut post_cfg = Http1DriverConfig::new(ready.http_addr);
+    post_cfg.name = "rest-post".to_owned();
+    post_cfg.method = HttpMethod::Post;
+    post_cfg.path_template = "/echo".to_owned();
+    post_cfg.payload = PayloadRange::fixed(256);
+    post_cfg.connections = 2;
+    let post_driver = Arc::new(Http1Driver::connect(post_cfg).await.expect("connect post"));
+    let post_out = post_driver.execute(1).await;
+    assert!(post_out.ok, "POST echo failed: {post_out:?}");
+    assert_eq!(post_out.bytes_rx, 256);
+
+    let mut ref_grpc_cfg = GrpcDriverConfig::new(
+        format!("http://{}", ready.grpc_addr),
+        "/tokio_tune.Ref/Echo",
+    );
+    ref_grpc_cfg.connections = 1;
+    let ref_grpc = GrpcDriver::connect(ref_grpc_cfg).await.unwrap();
+    let g_out = ref_grpc.execute(1).await;
+    assert!(g_out.ok, "gRPC Ref/Echo failed: {g_out:?}");
+
+    let mut not_found_cfg = Http1DriverConfig::new(ready.http_addr);
+    not_found_cfg.path_template = "/nonexistent".to_owned();
+    not_found_cfg.connections = 1;
+    let nf_driver = Http1Driver::connect(not_found_cfg).await.unwrap();
+    let nf_out = nf_driver.execute(1).await;
+    assert!(!nf_out.ok);
+
+    // Fetch after-load probe snapshot and compute a valid ProbeDelta.
+    let probe_after = ProbeClient::fetch_tcp(probe_addr)
+        .await
+        .expect("fetch probe after");
+    let delta = ProbeDelta::between(&probe_before, &probe_after).expect("valid ProbeDelta");
+    assert!(delta.elapsed_ns > 0);
+
+    quinn_driver.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_runs_all_three_drivers_against_ref_server_and_validates_errors() {
+    let dir = TempDir::new().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let profile_path = dir.path().join("profile.toml");
+    std::fs::write(&profile_path, DEFAULT_REF_PROFILE_TOML).unwrap();
+
+    let mut srv_cfg = RefServerConfig::ephemeral_loopback();
+    srv_cfg.write_ca_cert = Some(ca_path.clone());
+    let server = RefServerHandle::start(srv_cfg).await.expect("start ref");
+    let ready = server.ready_info().clone();
+
+    // 1. CLI --driver quinn with --profile, --ca-cert, --max-bytes, --out
+    let quinn_out = dir.path().join("quinn.json");
+    let q_report = tokio_tune_loadgen::cli::run_with_args([
+        "tokio-tune-loadgen",
+        "--driver",
+        "quinn",
+        "--target",
+        &ready.quic_addr.to_string(),
+        "--ca-cert",
+        ca_path.to_str().unwrap(),
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--rate",
+        "80",
+        "--duration",
+        "150ms",
+        "--payload",
+        "512B..1KiB",
+        "--connections",
+        "2",
+        "--streams-per-conn",
+        "4",
+        "--max-bytes",
+        "1MiB",
+        "--out",
+        quinn_out.to_str().unwrap(),
+    ])
+    .await
+    .expect("cli quinn");
+    assert!(q_report.aggregate.ok > 0);
+    assert!(quinn_out.exists());
+
+    // 2. CLI --driver grpc with --profile and --arrival poisson
+    let g_report = tokio_tune_loadgen::cli::run_with_args([
+        "tokio-tune-loadgen",
+        "--driver",
+        "grpc",
+        "--target",
+        &format!("http://{}", ready.grpc_addr),
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--arrival",
+        "poisson",
+        "--rate",
+        "80",
+        "--duration",
+        "150ms",
+        "--connections",
+        "2",
+    ])
+    .await
+    .expect("cli grpc");
+    assert!(g_report.aggregate.ok > 0);
+
+    // 3. CLI --driver http1 (POST) with --profile and --out
+    let h_out = dir.path().join("http1.json");
+    let h_report = tokio_tune_loadgen::cli::run_with_args([
+        "tokio-tune-loadgen",
+        "--driver",
+        "http1",
+        "--target",
+        &ready.http_addr.to_string(),
+        "--http-method",
+        "post",
+        "--path",
+        "/echo",
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--rate",
+        "80",
+        "--duration",
+        "150ms",
+        "--payload",
+        "256B",
+        "--connections",
+        "2",
+        "--out",
+        h_out.to_str().unwrap(),
+    ])
+    .await
+    .expect("cli http1");
+    assert!(h_report.aggregate.ok > 0);
+    assert!(h_out.exists());
+
+    // 4. Real compiled binary invocation via CARGO_BIN_EXE_tokio-tune-loadgen
+    let bin_out = dir.path().join("bin_http1.json");
+    let status = tokio::process::Command::new(env!("CARGO_BIN_EXE_tokio-tune-loadgen"))
+        .args([
+            "--driver",
+            "http1",
+            "--target",
+            &ready.http_addr.to_string(),
+            "--rate",
+            "50",
+            "--duration",
+            "100ms",
+            "--connections",
+            "2",
+            "--out",
+            bin_out.to_str().unwrap(),
+        ])
+        .status()
+        .await
+        .expect("spawn loadgen binary");
+    assert!(status.success());
+    assert!(bin_out.exists());
+
+    // 5. CLI validation error paths
+    assert!(
+        tokio_tune_loadgen::cli::run_with_args([
+            "tokio-tune-loadgen",
+            "--driver",
+            "quinn",
+            "--target",
+            &ready.quic_addr.to_string(),
+            "--duration",
+            "100ms",
+        ])
+        .await
+        .is_err(),
+        "quinn without --ca-cert must error"
+    );
+    assert!(
+        tokio_tune_loadgen::cli::run_with_args([
+            "tokio-tune-loadgen",
+            "--driver",
+            "http1",
+            "--target",
+            "not-a-socket-addr",
+            "--duration",
+            "100ms",
+        ])
+        .await
+        .is_err()
+    );
+    assert!(
+        tokio_tune_loadgen::cli::run_with_args([
+            "tokio-tune-loadgen",
+            "--driver",
+            "http1",
+            "--target",
+            &ready.http_addr.to_string(),
+            "--duration",
+            "bogus",
+        ])
+        .await
+        .is_err()
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drivers_and_external_validation_error_paths() {
+    let lo: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+    // Quinn validation errors.
+    let mut bad_q = QuinnDriverConfig::new(lo, "localhost", b"not-a-pem".to_vec());
+    bad_q.name = " ".to_owned();
+    assert!(QuinnDriver::connect(bad_q.clone()).await.is_err());
+    bad_q.name = "q".to_owned();
+    bad_q.connections = 0;
+    assert!(QuinnDriver::connect(bad_q.clone()).await.is_err());
+    bad_q.connections = 1;
+    bad_q.streams_per_conn = 0;
+    assert!(QuinnDriver::connect(bad_q.clone()).await.is_err());
+    bad_q.streams_per_conn = 1;
+    bad_q.server_name = "".to_owned();
+    assert!(QuinnDriver::connect(bad_q.clone()).await.is_err());
+    bad_q.server_name = "localhost".to_owned();
+    assert!(QuinnDriver::connect(bad_q).await.is_err()); // invalid PEM
+
+    // gRPC validation errors.
+    let mut bad_g = GrpcDriverConfig::new("http://127.0.0.1:1", "api.V1/Get");
+    bad_g.name = "".to_owned();
+    assert!(GrpcDriver::connect(bad_g.clone()).await.is_err());
+    bad_g.name = "g".to_owned();
+    bad_g.connections = 0;
+    assert!(GrpcDriver::connect(bad_g.clone()).await.is_err());
+    bad_g.connections = 1;
+    bad_g.method = "no-slash".to_owned();
+    assert!(GrpcDriver::connect(bad_g.clone()).await.is_err());
+    bad_g.method = "api.V1/Get".to_owned();
+    bad_g.target_uri = "not a valid uri :::".to_owned();
+    assert!(GrpcDriver::connect(bad_g).await.is_err());
+
+    // HTTP/1.1 validation errors.
+    let mut bad_h = Http1DriverConfig::new(lo);
+    bad_h.name = "".to_owned();
+    assert!(Http1Driver::connect(bad_h.clone()).await.is_err());
+    bad_h.name = "h".to_owned();
+    bad_h.connections = 0;
+    assert!(Http1Driver::connect(bad_h.clone()).await.is_err());
+    bad_h.connections = 1;
+    bad_h.path_template = "relative-no-slash".to_owned();
+    assert!(Http1Driver::connect(bad_h.clone()).await.is_err());
+    bad_h.path_template = "/ok".to_owned();
+    bad_h.host_header = Some("bad\r\nheader".to_owned());
+    assert!(Http1Driver::connect(bad_h).await.is_err());
+
+    // External runner error paths (missing binary + failing command).
+    let missing = tokio_tune_loadgen::ExternalCommand {
+        tool: ExternalTool::Oha,
+        program: "tokio-tune-definitely-not-installed-binary-xyz".to_owned(),
+        args: vec![],
+    };
+    assert!(
+        tokio_tune_loadgen::run_external_command(&missing)
+            .await
+            .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        let failing = tokio_tune_loadgen::ExternalCommand {
+            tool: ExternalTool::H2load,
+            program: "/bin/false".to_owned(),
+            args: vec![],
+        };
+        assert!(
+            tokio_tune_loadgen::run_external_command(&failing)
+                .await
+                .is_err()
+        );
+    }
+
+    // LoadConfig edge validation errors.
+    let mut bad_cfg = LoadConfig::new(10.0, Duration::from_secs(1));
+    bad_cfg.max_in_flight = 0;
+    assert!(bad_cfg.validate().is_err());
+    bad_cfg.max_in_flight = 1;
+    bad_cfg.request_timeout = Duration::ZERO;
+    assert!(bad_cfg.validate().is_err());
+    bad_cfg.request_timeout = Duration::from_secs(1);
+    bad_cfg.cpu_saturation_threshold = 0.0;
+    assert!(bad_cfg.validate().is_err());
+    bad_cfg.cpu_saturation_threshold = 0.8;
+    bad_cfg.loadgen_cpus = Some(0);
+    assert!(bad_cfg.validate().is_err());
+}

@@ -1,0 +1,311 @@
+//! Hyper HTTP/1.1 persistent keep-alive workload driver.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http::{HeaderValue, Method, Request};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::client::conn::http1::{Builder as Http1ClientBuilder, SendRequest};
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use tokio_tune::Profile;
+use tokio_tune_hyper::TcpConnector;
+
+use crate::Error;
+use crate::drivers::MAX_FRAME_PAYLOAD;
+use crate::payload::{PayloadRange, splitmix64};
+use crate::scheduler::{RequestOutcome, Workload};
+
+/// HTTP method issued by [`Http1Driver`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    /// HTTP `GET` (no request body; supports `/items/{rand}` templates, §11).
+    #[default]
+    Get,
+    /// HTTP `POST` with generated request payload echoed by the server.
+    Post,
+}
+
+/// Configuration for [`Http1Driver`].
+#[derive(Debug, Clone)]
+pub struct Http1DriverConfig {
+    /// Workload identifier (default `"rest-get"`).
+    pub name: String,
+    /// Remote HTTP/1.1 server socket address.
+    pub target: SocketAddr,
+    /// Value for HTTP `Host` header (defaults to `target.to_string()`).
+    pub host_header: Option<String>,
+    /// HTTP verb (`GET` or `POST`).
+    pub method: HttpMethod,
+    /// Request path template (supports `{rand}` and `{seq}`, default
+    /// `"/items/{rand}"`, §11).
+    pub path_template: String,
+    /// Request payload range (used for `POST`, or conservative sizing estimate).
+    pub payload: PayloadRange,
+    /// Number of persistent keep-alive HTTP/1.1 connections in the pool.
+    pub connections: usize,
+    /// `TCP_NODELAY` applied on client sockets when no `Profile` overrides it.
+    pub tcp_nodelay: bool,
+    /// Deterministic PRNG seed for `{rand}` substitution and `POST` payloads.
+    pub seed: u64,
+    /// Optional `tokio-tune` [`Profile`] and `[http1.<section>]` name used via
+    /// `tokio-tune-hyper`.
+    pub profile: Option<(Profile, String)>,
+}
+
+impl Http1DriverConfig {
+    /// Create an [`Http1DriverConfig`] targeting `target` with `GET /items/{rand}`.
+    #[must_use]
+    pub fn new(target: SocketAddr) -> Self {
+        Self {
+            name: "rest-get".to_owned(),
+            target,
+            host_header: None,
+            method: HttpMethod::Get,
+            path_template: "/items/{rand}".to_owned(),
+            payload: PayloadRange::fixed(1024),
+            connections: 16,
+            tcp_nodelay: true,
+            seed: 0x4854_5450_315F_4745,
+            profile: None,
+        }
+    }
+}
+
+type Http1ConnSlot = Arc<Mutex<Option<SendRequest<Full<Bytes>>>>>;
+
+/// Open-loop HTTP/1.1 workload driver using `hyper` / `tokio-tune-hyper`.
+pub struct Http1Driver {
+    name: String,
+    target: SocketAddr,
+    host_header: HeaderValue,
+    method: HttpMethod,
+    path_template: String,
+    payload: PayloadRange,
+    seed: u64,
+    connector: TcpConnector,
+    builder: Http1ClientBuilder,
+    pool: Vec<Http1ConnSlot>,
+}
+
+impl Http1Driver {
+    /// Validate configuration and pre-open `connections` persistent HTTP/1.1
+    /// keep-alive connections.
+    pub async fn connect(config: Http1DriverConfig) -> Result<Self, Error> {
+        if config.name.trim().is_empty() {
+            return Err(Error::InvalidConfig {
+                field: "http1.name".to_owned(),
+                reason: "name cannot be empty".to_owned(),
+            });
+        }
+        if config.connections == 0 {
+            return Err(Error::InvalidConfig {
+                field: "http1.connections".to_owned(),
+                reason: "must be >= 1".to_owned(),
+            });
+        }
+        if !config.path_template.starts_with('/')
+            || config
+                .path_template
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(Error::InvalidConfig {
+                field: "http1.path_template".to_owned(),
+                reason: format!("invalid HTTP path template `{}`", config.path_template),
+            });
+        }
+        if config.payload.max_bytes > MAX_FRAME_PAYLOAD {
+            return Err(Error::InvalidConfig {
+                field: "http1.payload".to_owned(),
+                reason: format!(
+                    "max payload {} exceeds limit {}",
+                    config.payload.max_bytes, MAX_FRAME_PAYLOAD
+                ),
+            });
+        }
+
+        let host_str = config
+            .host_header
+            .unwrap_or_else(|| config.target.to_string());
+        let host_header = HeaderValue::from_str(&host_str).map_err(|e| Error::InvalidConfig {
+            field: "http1.host_header".to_owned(),
+            reason: format!("invalid Host header `{host_str}`: {e}"),
+        })?;
+
+        let (builder, connector) = if let Some((ref profile, ref section)) = config.profile {
+            let resolved = profile.resolve_for_current_host()?;
+            let b = tokio_tune_hyper::http1_client_from_resolved(&resolved, section)?;
+            let c = TcpConnector::from_http1_resolved(&resolved, section)?;
+            (b, c)
+        } else {
+            (
+                Http1ClientBuilder::new(),
+                TcpConnector::new(Some(config.tcp_nodelay)),
+            )
+        };
+
+        let mut pool = Vec::with_capacity(config.connections);
+        for _ in 0..config.connections {
+            let sender = open_http1_connection(&connector, &builder, config.target).await?;
+            pool.push(Arc::new(Mutex::new(Some(sender))));
+        }
+
+        Ok(Self {
+            name: config.name,
+            target: config.target,
+            host_header,
+            method: config.method,
+            path_template: config.path_template,
+            payload: config.payload,
+            seed: config.seed,
+            connector,
+            builder,
+            pool,
+        })
+    }
+
+    fn render_path(&self, seq: u64) -> String {
+        if !self.path_template.contains('{') {
+            return self.path_template.clone();
+        }
+        let rand_id = splitmix64(self.seed ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)) % 1_000_000;
+        self.path_template
+            .replace("{rand}", &rand_id.to_string())
+            .replace("{seq}", &seq.to_string())
+    }
+}
+
+impl Workload for Http1Driver {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn estimated_request_bytes(&self) -> u64 {
+        match self.method {
+            HttpMethod::Post => (self.payload.max_bytes as u64)
+                .saturating_mul(2)
+                .saturating_add(512),
+            HttpMethod::Get => {
+                let query_hint = self
+                    .path_template
+                    .split_once('?')
+                    .and_then(|(_, q)| {
+                        q.split('&').find_map(|p| {
+                            p.strip_prefix("bytes=").and_then(|v| v.parse::<u64>().ok())
+                        })
+                    })
+                    .unwrap_or(0);
+                (self.payload.max_bytes as u64)
+                    .max(query_hint)
+                    .max(1024)
+                    .saturating_add(512)
+            }
+        }
+    }
+
+    fn execute(&self, seq: u64) -> Pin<Box<dyn Future<Output = RequestOutcome> + Send + '_>> {
+        Box::pin(async move {
+            let path = self.render_path(seq);
+            let (http_method, body_bytes) = match self.method {
+                HttpMethod::Get => (Method::GET, Bytes::new()),
+                HttpMethod::Post => (Method::POST, self.payload.generate(self.seed, seq)),
+            };
+            // Approximate serialized HTTP/1.1 request line + Host header + body.
+            let tx_bytes = (path.len() as u64)
+                .saturating_add(self.host_header.as_bytes().len() as u64)
+                .saturating_add(32)
+                .saturating_add(body_bytes.len() as u64);
+
+            let req = match Request::builder()
+                .method(http_method)
+                .uri(&path)
+                .header(http::header::HOST, self.host_header.clone())
+                .body(Full::new(body_bytes))
+            {
+                Ok(r) => r,
+                Err(e) => return RequestOutcome::err(0, 0, format!("build HTTP/1.1 request: {e}")),
+            };
+
+            let slot = &self.pool[(seq as usize) % self.pool.len()];
+            let mut guard = slot.lock().await;
+            let needs_connect = guard.as_ref().is_none_or(SendRequest::is_closed);
+            if needs_connect {
+                match open_http1_connection(&self.connector, &self.builder, self.target).await {
+                    Ok(s) => *guard = Some(s),
+                    Err(e) => return RequestOutcome::err(0, 0, e.to_string()),
+                }
+            }
+
+            let sender = guard.as_mut().expect("connection slot initialized");
+            if let Err(e) = sender.ready().await {
+                *guard = None;
+                return RequestOutcome::err(0, 0, format!("HTTP/1.1 connection not ready: {e}"));
+            }
+            let resp = match sender.send_request(req).await {
+                Ok(r) => r,
+                Err(e) => {
+                    *guard = None;
+                    return RequestOutcome::err(
+                        tx_bytes,
+                        0,
+                        format!("HTTP/1.1 send_request failed: {e}"),
+                    );
+                }
+            };
+            let status = resp.status();
+            let body = match Limited::new(resp.into_body(), MAX_FRAME_PAYLOAD)
+                .collect()
+                .await
+            {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    *guard = None;
+                    return RequestOutcome::err(
+                        tx_bytes,
+                        0,
+                        format!("HTTP/1.1 read response body failed: {e}"),
+                    );
+                }
+            };
+            let rx_bytes = body.len() as u64;
+            if !status.is_success() {
+                return RequestOutcome::err(
+                    tx_bytes,
+                    rx_bytes,
+                    format!("HTTP/1.1 non-2xx status {status}"),
+                );
+            }
+            RequestOutcome::ok(tx_bytes, rx_bytes)
+        })
+    }
+}
+
+async fn open_http1_connection(
+    connector: &TcpConnector,
+    builder: &Http1ClientBuilder,
+    target: SocketAddr,
+) -> Result<SendRequest<Full<Bytes>>, Error> {
+    let stream = connector.connect(target).await.map_err(|e| Error::Driver {
+        driver: "http1",
+        reason: format!("TCP connect to {target}: {e}"),
+    })?;
+    let io = TokioIo::new(stream);
+    let (sender, conn) =
+        builder
+            .handshake::<_, Full<Bytes>>(io)
+            .await
+            .map_err(|e| Error::Driver {
+                driver: "http1",
+                reason: format!("HTTP/1.1 handshake with {target}: {e}"),
+            })?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(sender)
+}
