@@ -7,9 +7,13 @@
 //!   avoiding coordinated omission when the target stalls.
 //! - High-Dynamic-Range (HDR) log-linear latency histograms with exact min,
 //!   max, mean, sub-0.1% relative precision across 1 ns–1 h, and lossless merge.
-//! - Hard byte-transfer budget (`--max-bytes`) that reserves estimated bytes
-//!   before dispatch and stops scheduling before exceeding `max_egress_gb`
-//!   (§10.5).
+//! - Application-layer byte-transfer cap (`--max-bytes`) that reserves
+//!   bounded request/response application bytes before dispatch and stops
+//!   scheduling once reached. TLS/QUIC framing, TCP/IP headers,
+//!   retransmissions, and lower-layer transport overhead sit beneath the
+//!   application layer; hard cloud egress enforcement (§10.5 `max_egress_gb`)
+//!   additionally requires transport/interface-level accounting in the harness
+//!   and provider layers.
 //! - Loadgen self-CPU saturation telemetry via `tokio-tune-probe` and
 //!   schedule-lag monitoring to flag contaminated trials (§8).
 //! - Pluggable [`Workload`] trait plus built-in [`drivers::QuinnDriver`],
@@ -38,8 +42,8 @@ pub use external::{
 pub use histogram::{DEFAULT_MAX_LATENCY_NS, DEFAULT_SIG_DIGITS, HdrHistogram, LatencySummary};
 pub use payload::PayloadRange;
 pub use scheduler::{
-    ArrivalMode, LoadConfig, LoadReport, LoadgenTelemetry, RequestOutcome, WeightedWorkload,
-    Workload, WorkloadMetrics, run_load,
+    ArrivalMode, ByteAccountingScope, LoadConfig, LoadReport, LoadgenTelemetry, RequestOutcome,
+    WeightedWorkload, Workload, WorkloadMetrics, run_load,
 };
 
 /// Errors returned by `tokio-tune-loadgen`.

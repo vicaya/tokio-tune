@@ -693,7 +693,7 @@ async fn loopback_ref_server_all_protocols_mixed_weights_and_probe() {
     let post_driver = Arc::new(Http1Driver::connect(post_cfg).await.expect("connect post"));
     let post_out = post_driver.execute(1).await;
     assert!(post_out.ok, "POST echo failed: {post_out:?}");
-    assert_eq!(post_out.bytes_rx, 256);
+    assert!(post_out.bytes_rx >= 256);
 
     let mut ref_grpc_cfg = GrpcDriverConfig::new(
         format!("http://{}", ready.grpc_addr),
@@ -1399,4 +1399,113 @@ async fn enforced_max_response_bytes_and_unbounded_workload_rejection_in_capped_
 
     q_driver.close().await;
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quinn_partial_write_charges_transmitted_bytes_and_http_204_counts_headers() {
+    // 1. Astra 4738829202: HTTP 204 No Content with a 2 KiB response header MUST record
+    //    >= 2048 application rx_bytes (not 0), and LoadReport explicitly scopes byte
+    //    accounting to `ByteAccountingScope::ApplicationLayer`.
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = http_listener.accept().await {
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let svc = hyper::service::service_fn(
+                |_req: http::Request<hyper::body::Incoming>| async move {
+                    let mut resp =
+                        http::Response::new(http_body_util::Full::new(bytes::Bytes::new()));
+                    *resp.status_mut() = http::StatusCode::NO_CONTENT;
+                    resp.headers_mut().insert(
+                        "x-large-meta",
+                        http::HeaderValue::from_str(&"h".repeat(2048)).unwrap(),
+                    );
+                    Ok::<_, std::convert::Infallible>(resp)
+                },
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await;
+        }
+    });
+
+    let mut h_cfg = Http1DriverConfig::new(http_addr);
+    h_cfg.connections = 1;
+    let h_driver = Arc::new(Http1Driver::connect(h_cfg).await.expect("connect 204 srv"));
+    let mut cfg_204 = LoadConfig::new(20.0, Duration::from_millis(80));
+    cfg_204.max_bytes = Some(100_000);
+    let rep_204 = run_load(cfg_204, vec![WeightedWorkload::new(1.0, h_driver)])
+        .await
+        .expect("run 204 load");
+    assert_eq!(
+        rep_204.byte_accounting_scope,
+        tokio_tune_loadgen::ByteAccountingScope::ApplicationLayer
+    );
+    assert!(rep_204.aggregate.ok >= 1);
+    assert!(
+        rep_204.total_bytes_rx >= 2048 * rep_204.aggregate.ok,
+        "204 response with 2 KiB header must charge >= 2048 rx_bytes per request, got {} across {} ok",
+        rep_204.total_bytes_rx,
+        rep_204.aggregate.ok
+    );
+    let _ = http_srv.await;
+
+    // 2. Codex 4738843120: QUIC peer reads part of a large payload and sends STOP_SENDING.
+    //    QuinnDriver MUST charge the partially written payload bytes (not just the 4-byte header!).
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .unwrap();
+    let ca_pem = certified.cert.pem().into_bytes();
+    let cert_der = certified.cert.der().clone();
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
+    );
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    srv_tls.alpn_protocols = vec![tokio_tune_loadgen::REF_QUIC_ALPN.to_vec()];
+    let mut quic_srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls).unwrap(),
+    ));
+    // Small stream receive window (16 KiB) forces client `send.write` of a 512 KiB payload to block
+    // after the first chunks so STOP_SENDING triggers mid-write!
+    let mut tc = quinn::TransportConfig::default();
+    tc.stream_receive_window(quinn::VarInt::from_u32(16 * 1024));
+    quic_srv_cfg.transport_config(Arc::new(tc));
+
+    let srv_ep = quinn::Endpoint::server(quic_srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let quic_addr = srv_ep.local_addr().unwrap();
+    let ep_clone = srv_ep.clone();
+    let q_srv = tokio::spawn(async move {
+        if let Some(incoming) = ep_clone.accept().await
+            && let Ok(conn) = incoming.await
+            && let Ok((_send, mut recv)) = conn.accept_bi().await
+        {
+            let mut prefix = vec![0u8; 4 + 4096];
+            let _ = recv.read_exact(&mut prefix).await;
+            let _ = recv.stop(1u32.into());
+            // Keep connection alive briefly so STOP_SENDING reaches the client cleanly.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+
+    let mut q_cfg = QuinnDriverConfig::new(quic_addr, "localhost", ca_pem);
+    q_cfg.payload = PayloadRange::fixed(512 * 1024);
+    q_cfg.connections = 1;
+    let q_driver = QuinnDriver::connect(q_cfg).await.expect("connect quic");
+    let out = q_driver.execute(1).await;
+    assert!(!out.ok, "stopped QUIC stream must fail: {out:?}");
+    assert!(
+        out.bytes_tx >= 4 + 4096,
+        "partial QUIC write failure must charge transmitted payload bytes (>= 4100), got {}",
+        out.bytes_tx
+    );
+
+    q_driver.close().await;
+    srv_ep.close(0u32.into(), b"done");
+    let _ = q_srv.await;
 }

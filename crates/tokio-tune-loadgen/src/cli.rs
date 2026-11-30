@@ -89,7 +89,10 @@ struct Cli {
     #[arg(long, default_value = "5s")]
     drain_timeout: String,
 
-    /// Hard cap on total bytes transferred (`bytes_tx + bytes_rx`, e.g. `50MiB`).
+    /// Application-layer cap on total bytes transferred (`bytes_tx + bytes_rx`,
+    /// e.g. `50MiB`); excludes TLS/QUIC framing, TCP/IP headers, and
+    /// retransmissions (hard cloud egress limits in §10.5 additionally require
+    /// OS/interface-level accounting).
     #[arg(long)]
     max_bytes: Option<String>,
 

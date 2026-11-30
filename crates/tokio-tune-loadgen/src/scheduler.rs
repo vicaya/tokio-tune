@@ -290,6 +290,19 @@ pub struct LoadgenTelemetry {
     pub saturation_reasons: Vec<String>,
 }
 
+/// Layer at which [`LoadReport`] byte counters and `--max-bytes` are enforced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByteAccountingScope {
+    /// Application-layer request/response payloads and HTTP/gRPC framing
+    /// observed by the loadgen drivers. Excludes TLS/QUIC framing, TCP/IP
+    /// headers, retransmissions, and any transport bytes discarded below the
+    /// application reader; hard cloud egress enforcement (§10.5) additionally
+    /// requires a transport/interface-level accounting or enforcement layer.
+    #[default]
+    ApplicationLayer,
+}
+
 /// Complete report emitted by [`run_load`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadReport {
@@ -310,14 +323,17 @@ pub struct LoadReport {
     pub aggregate: WorkloadMetrics,
     /// Per-workload metrics keyed by [`Workload::name`].
     pub per_workload: BTreeMap<String, WorkloadMetrics>,
-    /// Total bytes transmitted across BOTH warmup and measurement.
+    /// Accounting scope for `total_bytes_tx`, `total_bytes_rx`, and `max_bytes`
+    /// (explicitly [`ByteAccountingScope::ApplicationLayer`]).
+    pub byte_accounting_scope: ByteAccountingScope,
+    /// Total application-layer bytes transmitted across BOTH warmup and measurement.
     pub total_bytes_tx: u64,
-    /// Total bytes received across BOTH warmup and measurement.
+    /// Total application-layer bytes received across BOTH warmup and measurement.
     pub total_bytes_rx: u64,
-    /// Conservatively charged bytes for timed-out or canceled requests whose
-    /// actual wire bytes could not be observed (counted toward `max_bytes`).
+    /// Conservatively charged application-layer bytes for timed-out or canceled
+    /// requests whose actual bytes could not be observed (counted toward `max_bytes`).
     pub estimated_timeout_bytes: u64,
-    /// Configured `--max-bytes` cap, if any.
+    /// Configured application-layer `--max-bytes` cap, if any.
     pub max_bytes: Option<u64>,
     /// `true` if scheduling stopped because `max_bytes` was reached.
     pub stopped_by_byte_cap: bool,
@@ -896,6 +912,7 @@ pub async fn run_load(
         warmup_requests,
         aggregate,
         per_workload,
+        byte_accounting_scope: ByteAccountingScope::ApplicationLayer,
         total_bytes_tx,
         total_bytes_rx,
         estimated_timeout_bytes,

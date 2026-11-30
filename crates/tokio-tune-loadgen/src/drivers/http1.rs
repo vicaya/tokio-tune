@@ -295,8 +295,17 @@ impl Workload for Http1Driver {
                 }
             };
             let status = resp.status();
-            // Enforce `max_response_bytes` directly while reading so a large response
-            // aborts immediately without exceeding the pre-dispatch `--max-bytes` reservation.
+            // Approximate serialized HTTP/1.1 status line + headers so header-only
+            // (e.g. `204 No Content`) responses are not recorded as zero application RX bytes.
+            let resp_header_bytes: u64 = 16u64.saturating_add(
+                resp.headers()
+                    .iter()
+                    .map(|(k, v)| (k.as_str().len() + v.as_bytes().len() + 4) as u64)
+                    .sum::<u64>(),
+            );
+            // Enforce `max_response_bytes` directly while reading the body so an oversized
+            // application payload aborts promptly. Transport-level TCP/IP/TLS bytes sit below
+            // Hyper and require OS/interface-level accounting for hard cloud egress (§10.5).
             let body = match Limited::new(resp.into_body(), self.max_response_bytes)
                 .collect()
                 .await
@@ -306,7 +315,7 @@ impl Workload for Http1Driver {
                     *guard = None;
                     return RequestOutcome::err(
                         tx_bytes,
-                        self.max_response_bytes as u64,
+                        resp_header_bytes.saturating_add(self.max_response_bytes as u64),
                         format!(
                             "HTTP/1.1 response body exceeded max_response_bytes ({}) or read failed: {e}",
                             self.max_response_bytes
@@ -314,7 +323,7 @@ impl Workload for Http1Driver {
                     );
                 }
             };
-            let rx_bytes = body.len() as u64;
+            let rx_bytes = resp_header_bytes.saturating_add(body.len() as u64);
             if !status.is_success() {
                 return RequestOutcome::err(
                     tx_bytes,

@@ -254,18 +254,28 @@ impl Workload for QuinnDriver {
             };
 
             let mut tx_bytes = 0u64;
-            if let Err(e) = send.write_all(&len_hdr).await {
-                return RequestOutcome::err(
-                    tx_bytes,
-                    0,
-                    format!("write length header failed: {e}"),
-                );
+            match write_tracked(&mut send, &len_hdr).await {
+                Ok(n) => tx_bytes = tx_bytes.saturating_add(n),
+                Err((n, e)) => {
+                    tx_bytes = tx_bytes.saturating_add(n);
+                    return RequestOutcome::err(
+                        tx_bytes,
+                        0,
+                        format!("write length header failed after {tx_bytes}B: {e}"),
+                    );
+                }
             }
-            tx_bytes += 4;
-            if let Err(e) = send.write_all(&payload).await {
-                return RequestOutcome::err(tx_bytes, 0, format!("write payload failed: {e}"));
+            match write_tracked(&mut send, &payload).await {
+                Ok(n) => tx_bytes = tx_bytes.saturating_add(n),
+                Err((n, e)) => {
+                    tx_bytes = tx_bytes.saturating_add(n);
+                    return RequestOutcome::err(
+                        tx_bytes,
+                        0,
+                        format!("write payload failed after {tx_bytes}B: {e}"),
+                    );
+                }
             }
-            tx_bytes += req_len as u64;
             if let Err(e) = send.finish() {
                 return RequestOutcome::err(tx_bytes, 0, format!("finish stream failed: {e}"));
             }
@@ -274,7 +284,7 @@ impl Workload for QuinnDriver {
             if let Err(e) = recv.read_exact(&mut resp_hdr).await {
                 return RequestOutcome::err(
                     tx_bytes,
-                    0,
+                    4,
                     format!("read response header failed: {e}"),
                 );
             }
@@ -309,6 +319,24 @@ impl Workload for QuinnDriver {
             RequestOutcome::ok(tx_bytes, rx_bytes)
         })
     }
+}
+
+async fn write_tracked(
+    send: &mut quinn::SendStream,
+    mut data: &[u8],
+) -> Result<u64, (u64, quinn::WriteError)> {
+    let mut written = 0u64;
+    while !data.is_empty() {
+        match send.write(data).await {
+            Ok(0) => return Err((written, quinn::WriteError::ClosedStream)),
+            Ok(n) => {
+                written = written.saturating_add(n as u64);
+                data = &data[n..];
+            }
+            Err(e) => return Err((written, e)),
+        }
+    }
+    Ok(written)
 }
 
 async fn establish_connection(
