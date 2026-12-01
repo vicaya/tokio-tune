@@ -43,8 +43,8 @@ use crate::stats::{
 };
 use crate::sysctl::{
     BaselineSysctls, DEFAULT_EXPECTED_CONNECTIONS, DEFAULT_PAGE_SIZE_BYTES, DerivedOverrides,
-    HostKernelCaps, K8sVersion, SearchedSysctls, SysctlEmitOptions, SysctlPlan, SysctlTier,
-    VerifiedQdisc, emit_bundle, plan_sysctls, validate_service_name,
+    EmittedSysctlBundle, HostKernelCaps, K8sVersion, SearchedSysctls, SysctlEmitOptions,
+    SysctlPlan, SysctlTier, VerifiedQdisc, emit_bundle, plan_sysctls, validate_service_name,
 };
 
 // ============================================================================
@@ -4107,8 +4107,12 @@ pub fn run_emit(
                 report.written_files.push(profile_path);
 
                 // Write base companion sysctl/99-<svc>.conf, 3-bucket k8s YAML,
-                // host-notes.md, and any class-specific companions using
-                // symlink-safe `write_regular_file_nofollow`.
+                // host-notes.md (including class-specific companion deployment
+                // and live qdisc replacement instructions whenever class
+                // companions are emitted), and any class-specific companions
+                // using symlink-safe `write_regular_file_nofollow`.
+                let host_notes_md =
+                    render_bundle_host_notes_md(&bundle, &opts.service, &class_bundles);
                 let mut sysctl_files: Vec<(PathBuf, &[u8])> = vec![
                     (
                         out_dir.join(format!("sysctl/99-{}.conf", opts.service)),
@@ -4118,10 +4122,7 @@ pub fn run_emit(
                         out_dir.join("k8s-sysctls.yaml"),
                         bundle.k8s_sysctls_yaml.as_bytes(),
                     ),
-                    (
-                        out_dir.join("host-notes.md"),
-                        bundle.host_notes_md.as_bytes(),
-                    ),
+                    (out_dir.join("host-notes.md"), host_notes_md.as_bytes()),
                 ];
                 if let Some(ref unsafe_yaml) = bundle.k8s_unsafe_sysctls_yaml {
                     sysctl_files.push((
@@ -6400,5 +6401,100 @@ pub fn render_emit_report_md(report: &EmitReport) -> String {
          - CPU-vendor deltas apply within the same micro-architecture family only.\n\
          - Topology knobs (`worker_threads`, `endpoints`, separate runtimes) learned at small runner core counts must be re-confirmed on prod-shaped hardware."
     );
+    out
+}
+
+fn render_bundle_host_notes_md(
+    base_bundle: &EmittedSysctlBundle,
+    service: &str,
+    class_bundles: &[(String, EmittedSysctlBundle)],
+) -> String {
+    use std::fmt::Write as _;
+
+    if class_bundles.is_empty() {
+        return base_bundle.host_notes_md.clone();
+    }
+
+    let note_banner = if base_bundle.plan.entries.is_empty() {
+        format!(
+            "> **Class-specific companions required:** The base `sysctl/99-{service}.conf` preserves untouched OS kernel defaults for non-adopting or unmeasured host classes. For any adopting host class listed in **Host-class companion deployment** below, follow that class's install and live-qdisc commands **instead of** the base commands.\n\n"
+        )
+    } else {
+        format!(
+            "> **Class-specific companions present:** On hosts matching any class listed in **Host-class companion deployment** below, follow that class's install and live-qdisc commands **instead of** the base `sysctl/99-{service}.conf` commands.\n\n"
+        )
+    };
+
+    let heading = "## 1. Applying `sysctl/99-<svc>.conf` and live qdisc\n\n";
+    let mut out = if let Some(idx) = base_bundle.host_notes_md.find(heading) {
+        let insert_at = idx + heading.len();
+        let mut s =
+            String::with_capacity(base_bundle.host_notes_md.len() + note_banner.len() + 512);
+        s.push_str(&base_bundle.host_notes_md[..insert_at]);
+        s.push_str(&note_banner);
+        s.push_str(&base_bundle.host_notes_md[insert_at..]);
+        s
+    } else {
+        let mut s = base_bundle.host_notes_md.clone();
+        s.push('\n');
+        s.push_str(&note_banner);
+        s
+    };
+
+    out.push_str("\n## Host-class companion deployment\n\n");
+    out.push_str(
+        "Identify the target host's class with `cargo tokio-tune explain` (or match the class ID below), then install and load the matching class companion instead of the base file:\n\n",
+    );
+    for (host_class, cls_bundle) in class_bundles {
+        let _ = writeln!(out, "### Host class `{host_class}`\n");
+        out.push_str("```bash\n");
+        let _ = writeln!(
+            out,
+            "sudo install -m 0644 sysctl/99-{service}.{host_class}.conf /etc/sysctl.d/99-{service}.conf"
+        );
+        let _ = writeln!(out, "sudo sysctl --load=/etc/sysctl.d/99-{service}.conf");
+        if let Some(qdisc_entry) = cls_bundle
+            .plan
+            .entries
+            .iter()
+            .find(|e| e.key == "net.core.default_qdisc")
+        {
+            out.push_str(
+                "# `default_qdisc` only takes effect on newly initialized interfaces; replace on live NICs:\n",
+            );
+            let _ = writeln!(
+                out,
+                "sudo tc qdisc replace dev <nic> root {}",
+                qdisc_entry.value
+            );
+            out.push_str("tc -s qdisc show dev <nic>\n");
+        }
+        out.push_str("```\n\n");
+
+        let mut k8s_overrides = Vec::new();
+        if cls_bundle.k8s_sysctls_yaml != base_bundle.k8s_sysctls_yaml {
+            k8s_overrides.push(format!("`k8s-sysctls.{host_class}.yaml`"));
+        }
+        if cls_bundle.k8s_unsafe_sysctls_yaml.as_deref()
+            != base_bundle.k8s_unsafe_sysctls_yaml.as_deref()
+            && cls_bundle.k8s_unsafe_sysctls_yaml.is_some()
+        {
+            k8s_overrides.push(format!("`k8s-unsafe-sysctls.{host_class}.yaml`"));
+        }
+        if cls_bundle.k8s_node_sysctls_yaml.as_deref()
+            != base_bundle.k8s_node_sysctls_yaml.as_deref()
+            && cls_bundle.k8s_node_sysctls_yaml.is_some()
+        {
+            k8s_overrides.push(format!("`k8s-node-sysctls.{host_class}.yaml`"));
+        }
+        if !k8s_overrides.is_empty() {
+            let _ = writeln!(
+                out,
+                "- **Kubernetes manifests for `{host_class}`:** {}\n",
+                k8s_overrides.join(", ")
+            );
+        }
+    }
+
     out
 }

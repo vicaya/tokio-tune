@@ -11881,3 +11881,190 @@ fn round17_generated_base_profile_pinning_rejects_harness_drift_across_stages() 
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round18_host_notes_emit_class_specific_companion_and_live_qdisc_instructions() {
+    let dir = temp_dir("round18-host-notes-companions");
+    let intel = fp_intel();
+    let amd = fp_amd();
+    let arm = fp_arm();
+    let intel_class = intel.class_id();
+    let amd_class = amd.class_id();
+    let arm_class = arm.class_id();
+
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+
+    // Case 1: Divergent qdiscs across two adopting classes (Intel -> fq_codel, AMD -> fq).
+    let mut div_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r18-divergent-qdisc".to_owned(),
+            service: Some("api-r18-div".to_owned()),
+            shards: 1,
+            confirm_shards: Some(2),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            min_shards_per_class: 1,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let intel_knobs = BTreeMap::from([(
+        "sysctl.net.core.default_qdisc".to_owned(),
+        KnobValue::String("fq_codel".to_owned()),
+    )]);
+    let amd_knobs = BTreeMap::from([(
+        "sysctl.net.core.default_qdisc".to_owned(),
+        KnobValue::String("fq".to_owned()),
+    )]);
+    let div_fit_path = dir.join("div-fit.json");
+    authorize_synthetic_candidates(
+        &mut div_plan,
+        &div_fit_path,
+        &[
+            (&intel, "cand-intel-qdisc", &intel_knobs),
+            (&amd, "cand-amd-qdisc", &amd_knobs),
+        ],
+    );
+    let div_fit = FitResult::from_file(&div_fit_path).unwrap();
+
+    let div_confirm = dir.join("div-confirm");
+    fs::create_dir_all(&div_confirm).unwrap();
+    for (shard, fp) in [(0usize, &intel), (1usize, &amd)] {
+        let mut ex = SyntheticExecutor::new(fp.clone(), SyntheticProfile::TuneAlwaysImprove)
+            .with_page_size(4096);
+        run_confirm(
+            &harness,
+            &div_plan,
+            Some(&div_fit),
+            &ConfirmOptions {
+                shard,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(div_confirm.join(format!("confirm-{shard}-X64.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+
+    let div_out = dir.join("div-bundle");
+    let mut div_emit = EmitOptions::new(PipelineMode::Tune, "api-r18-div");
+    div_emit.confirm_dir = Some(div_confirm);
+    div_emit.fit_path = Some(div_fit_path);
+    div_emit.out_dir = Some(div_out.clone());
+    let div_res = run_emit(&harness, &div_plan, &div_emit).unwrap();
+    assert_eq!(
+        div_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::Adopt
+    );
+    assert_eq!(
+        div_res.report.per_class[&amd_class].verdict,
+        ClassVerdict::Adopt
+    );
+
+    let div_notes = fs::read_to_string(div_out.join("host-notes.md")).unwrap();
+    assert!(div_notes.contains("Class-specific companions present"));
+    assert!(div_notes.contains("## Host-class companion deployment"));
+    assert!(div_notes.contains(&format!(
+        "sudo install -m 0644 sysctl/99-api-r18-div.{intel_class}.conf /etc/sysctl.d/99-api-r18-div.conf"
+    )));
+    assert!(div_notes.contains("sudo tc qdisc replace dev <nic> root fq_codel"));
+    assert!(div_notes.contains(&format!(
+        "sudo install -m 0644 sysctl/99-api-r18-div.{amd_class}.conf /etc/sysctl.d/99-api-r18-div.conf"
+    )));
+    assert!(div_notes.contains("sudo tc qdisc replace dev <nic> root fq\n"));
+
+    // Case 2: Mixed Adopt (Intel -> fq_codel) + KeepDefaults (ARM -> untouched OS defaults).
+    let mut mix_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r18-mixed-qdisc".to_owned(),
+            service: Some("api-r18-mix".to_owned()),
+            shards: 1,
+            confirm_shards: Some(1),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned(), "ubuntu-24.04-arm".to_owned()],
+            min_shards_per_class: 1,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let mix_fit_path = dir.join("mix-fit.json");
+    authorize_synthetic_candidates(
+        &mut mix_plan,
+        &mix_fit_path,
+        &[
+            (&intel, "cand-mix-qdisc", &intel_knobs),
+            (&arm, "cand-mix-qdisc", &intel_knobs),
+        ],
+    );
+    let mix_fit = FitResult::from_file(&mix_fit_path).unwrap();
+
+    let mix_confirm = dir.join("mix-confirm");
+    fs::create_dir_all(&mix_confirm).unwrap();
+    for (fp, arch, syn) in [
+        (&intel, "X64", SyntheticProfile::TuneAlwaysImprove),
+        (&arm, "ARM64", SyntheticProfile::TuneNoImprovement),
+    ] {
+        let mut ex = SyntheticExecutor::new(fp.clone(), syn).with_page_size(4096);
+        run_confirm(
+            &harness,
+            &mix_plan,
+            Some(&mix_fit),
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: arch.to_owned(),
+                replicates: 4,
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(mix_confirm.join(format!("confirm-0-{arch}.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+
+    let mix_out = dir.join("mix-bundle");
+    let mut mix_emit = EmitOptions::new(PipelineMode::Tune, "api-r18-mix");
+    mix_emit.confirm_dir = Some(mix_confirm);
+    mix_emit.fit_path = Some(mix_fit_path);
+    mix_emit.out_dir = Some(mix_out.clone());
+    let mix_res = run_emit(&harness, &mix_plan, &mix_emit).unwrap();
+    assert_eq!(
+        mix_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::Adopt
+    );
+    assert_eq!(
+        mix_res.report.per_class[&arm_class].verdict,
+        ClassVerdict::KeepDefaults
+    );
+
+    let mix_notes = fs::read_to_string(mix_out.join("host-notes.md")).unwrap();
+    assert!(mix_notes.contains("Class-specific companions required"));
+    assert!(mix_notes.contains("preserves untouched OS kernel defaults"));
+    assert!(mix_notes.contains(&format!(
+        "sudo install -m 0644 sysctl/99-api-r18-mix.{intel_class}.conf /etc/sysctl.d/99-api-r18-mix.conf"
+    )));
+    assert!(mix_notes.contains("sudo tc qdisc replace dev <nic> root fq_codel"));
+    assert!(mix_notes.contains(&format!("`k8s-node-sysctls.{intel_class}.yaml`")));
+    assert!(!mix_notes.contains(&format!("99-api-r18-mix.{arm_class}.conf")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
