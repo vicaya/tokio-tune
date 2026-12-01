@@ -11749,3 +11749,135 @@ initial_stream_window = ["64KiB", "256KiB"]
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round17_generated_base_profile_pinning_rejects_harness_drift_across_stages() {
+    let dir = temp_dir("round17-generated-base-pinning");
+    let intel = fp_intel();
+
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+
+    // Plan in tune mode WITHOUT `--profile` -> must pin `generated_base_profile_sha256`.
+    let mut plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r17-gen-pin".to_owned(),
+            service: Some("api-r17".to_owned()),
+            shards: 1,
+            confirm_shards: Some(1),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            min_shards_per_class: 1,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(plan.committed_profile_sha256.is_none());
+    assert!(plan.generated_base_profile_sha256.is_some());
+
+    let cand_knobs = BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]);
+    let fit_path = dir.join("fit.json");
+    authorize_synthetic_candidates(&mut plan, &fit_path, &[(&intel, "cand-r17", &cand_knobs)]);
+    let fit = FitResult::from_file(&fit_path).unwrap();
+
+    // Matching harness succeeds across explore, confirm, and emit.
+    let confirm_dir = dir.join("confirm");
+    fs::create_dir_all(&confirm_dir).unwrap();
+    let mut exec_ok = SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneAlwaysImprove)
+        .with_page_size(4096);
+    run_confirm(
+        &harness,
+        &plan,
+        Some(&fit),
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(confirm_dir.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut exec_ok,
+    )
+    .unwrap();
+
+    let mut emit_ok = EmitOptions::new(PipelineMode::Tune, "api-r17");
+    emit_ok.confirm_dir = Some(confirm_dir.clone());
+    emit_ok.fit_path = Some(fit_path.clone());
+    let ok_res = run_emit(&harness, &plan, &emit_ok).unwrap();
+    assert_eq!(
+        ok_res.report.per_class[&intel.class_id()].verdict,
+        ClassVerdict::Adopt
+    );
+
+    // Mutate scenario RTT (`40ms` -> `120ms`) and bandwidth (`1gbit` -> `10gbit`)
+    // while keeping scenario names identical (`lan`, `cross_region`).
+    let drifted_rtt_toml = SAMPLE_TUNE_HARNESS.replace("delay = \"40ms\"", "delay = \"120ms\"");
+    let drifted_rtt_harness = HarnessConfig::from_toml_str(&drifted_rtt_toml).unwrap();
+    let drifted_bw_toml = SAMPLE_TUNE_HARNESS.replace("rate = \"1gbit\"", "rate = \"10gbit\"");
+    let drifted_bw_harness = HarnessConfig::from_toml_str(&drifted_bw_toml).unwrap();
+
+    for drifted in [&drifted_rtt_harness, &drifted_bw_harness] {
+        let mut ex = SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneAlwaysImprove);
+        let exp_err = run_explore(
+            drifted,
+            &plan,
+            &ExploreOptions {
+                shard: 0,
+                runner_arch: "X64".to_owned(),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                ..ExploreOptions::default()
+            },
+            &mut ex,
+        );
+        assert!(
+            matches!(exp_err, Err(PipelineError::Integrity { ref reason }) if reason.contains("generated base profile")),
+            "explore must reject drifted generated base profile: {exp_err:?}"
+        );
+
+        let conf_err = run_confirm(
+            drifted,
+            &plan,
+            Some(&fit),
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        );
+        assert!(
+            matches!(conf_err, Err(PipelineError::Integrity { ref reason }) if reason.contains("generated base profile")),
+            "confirm must reject drifted generated base profile: {conf_err:?}"
+        );
+
+        let emit_err = run_emit(drifted, &plan, &emit_ok);
+        assert!(
+            matches!(emit_err, Err(PipelineError::Integrity { ref reason }) if reason.contains("generated base profile")),
+            "emit must reject drifted generated base profile: {emit_err:?}"
+        );
+    }
+
+    // Stripping `generated_base_profile_sha256` from a no-profile tune plan fails validation.
+    let mut unpinned_plan = plan.clone();
+    unpinned_plan.generated_base_profile_sha256 = None;
+    assert!(unpinned_plan.validate().is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

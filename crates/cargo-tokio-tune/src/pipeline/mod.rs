@@ -375,6 +375,12 @@ pub struct PlanManifest {
     /// `committed_profile_path` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_profile_sha256: Option<String>,
+    /// SHA-256 hex digest of the canonical TOML of the generated base profile
+    /// ([`default_base_profile_for_harness`]) when `tune` mode is planned
+    /// without `--profile`. Verified in `explore`, `confirm`, and `emit` so
+    /// harness scenario RTT/bandwidth drift between stages fails closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_base_profile_sha256: Option<String>,
     /// SHA-256 hex digests of committed companion `sysctl/99-*.conf` files
     /// alongside `committed_profile_path` (keyed by filename, `verify` mode).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -461,12 +467,44 @@ impl PlanManifest {
                         .to_owned(),
             });
         }
+        if let Some(ref sha) = self.committed_profile_sha256
+            && sha.trim().is_empty()
+        {
+            return Err(PipelineError::InvalidInput {
+                field: "plan.committed_profile_sha256".to_owned(),
+                reason: "committed_profile_sha256 must not be empty".to_owned(),
+            });
+        }
+        if let Some(ref sha) = self.generated_base_profile_sha256 {
+            if sha.trim().is_empty() {
+                return Err(PipelineError::InvalidInput {
+                    field: "plan.generated_base_profile_sha256".to_owned(),
+                    reason: "generated_base_profile_sha256 must not be empty".to_owned(),
+                });
+            }
+            if self.committed_profile_sha256.is_some() {
+                return Err(PipelineError::InvalidInput {
+                    field: "plan.generated_base_profile_sha256".to_owned(),
+                    reason: "plan cannot pin both committed_profile_sha256 and generated_base_profile_sha256"
+                        .to_owned(),
+                });
+            }
+        }
         match self.mode {
             PipelineMode::Tune => {
                 if self.explore_shard_count == 0 || self.explore_shards.is_empty() {
                     return Err(PipelineError::InvalidInput {
                         field: "plan.explore_shards".to_owned(),
                         reason: "tune plan must contain at least one explore shard".to_owned(),
+                    });
+                }
+                if self.committed_profile_sha256.is_none()
+                    && self.generated_base_profile_sha256.is_none()
+                {
+                    return Err(PipelineError::InvalidInput {
+                        field: "plan.generated_base_profile_sha256".to_owned(),
+                        reason: "tune plan must pin either committed_profile_sha256 or generated_base_profile_sha256"
+                            .to_owned(),
                     });
                 }
             }
@@ -481,6 +519,11 @@ impl PlanManifest {
                     return Err(PipelineError::InvalidInput {
                         field: "plan.committed_profile_sha256".to_owned(),
                         reason: "verify plan must pin committed profile.toml SHA-256".to_owned(),
+                    });
+                }
+                if self.generated_base_profile_sha256.is_some() {
+                    return Err(PipelineError::ModeViolation {
+                        reason: "verify plan must not set generated_base_profile_sha256".to_owned(),
                     });
                 }
             }
@@ -1338,6 +1381,7 @@ mod tests {
             }],
             committed_profile_path: None,
             committed_profile_sha256: None,
+            generated_base_profile_sha256: Some("def".to_owned()),
             committed_sysctl_sha256: BTreeMap::new(),
             expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
             min_shards_per_class: DEFAULT_MIN_SHARDS_PER_CLASS,
@@ -1417,6 +1461,18 @@ mod tests {
         unpinned_profile.committed_profile_sha256 = None;
         assert!(unpinned_profile.validate().is_err());
 
+        let mut neither_sha = sample_valid_tune_plan();
+        neither_sha.generated_base_profile_sha256 = None;
+        assert!(neither_sha.validate().is_err());
+
+        let mut both_sha = sample_valid_tune_plan();
+        both_sha.committed_profile_sha256 = Some("abc".to_owned());
+        assert!(both_sha.validate().is_err());
+
+        let mut empty_gen_sha = sample_valid_tune_plan();
+        empty_gen_sha.generated_base_profile_sha256 = Some("   ".to_owned());
+        assert!(empty_gen_sha.validate().is_err());
+
         let mut no_explore = sample_valid_tune_plan();
         no_explore.explore_shard_count = 0;
         assert!(no_explore.validate().is_err());
@@ -1437,10 +1493,14 @@ mod tests {
         verify_missing_sha.explore_shard_count = 0;
         verify_missing_sha.explore_shards.clear();
         verify_missing_sha.expected_explore_shards.clear();
+        verify_missing_sha.generated_base_profile_sha256 = None;
         assert!(verify_missing_sha.validate().is_err());
 
         verify_missing_sha.committed_profile_sha256 = Some("abc".to_owned());
         assert!(verify_missing_sha.validate().is_ok());
+
+        verify_missing_sha.generated_base_profile_sha256 = Some("def".to_owned());
+        assert!(verify_missing_sha.validate().is_err());
 
         // File error paths for PlanManifest, FitResult, and EmitReport.
         let dir = std::env::temp_dir().join(format!("tokio-tune-mod-unit-{}", std::process::id()));

@@ -246,6 +246,7 @@ pub fn build_plan(
                 expected_confirm_shards,
                 committed_profile_path: opts.profile_path.clone(),
                 committed_profile_sha256,
+                generated_base_profile_sha256: None,
                 committed_sysctl_sha256,
                 expected_connections: opts.expected_connections,
                 min_shards_per_class: opts.min_shards_per_class,
@@ -261,8 +262,14 @@ pub fn build_plan(
 
             // Validate every generated Sobol candidate against the base profile
             // upfront so bad `[space.*]` values fail fast during `plan`.
-            let base_profile =
-                loaded_profile.unwrap_or_else(|| default_base_profile_for_harness(harness));
+            let (base_profile, generated_base_profile_sha256) = match loaded_profile {
+                Some(prof) => (prof, None),
+                None => {
+                    let generated = default_base_profile_for_harness(harness);
+                    let digest = canonical_profile_sha256(&generated)?;
+                    (generated, Some(digest))
+                }
+            };
             let mut candidates = Vec::with_capacity(design_points.len());
             for (idx, knobs) in design_points.into_iter().enumerate() {
                 let _ = apply_knobs_to_profile(&base_profile, &knobs)?;
@@ -312,6 +319,7 @@ pub fn build_plan(
                 expected_confirm_shards,
                 committed_profile_path: opts.profile_path.clone(),
                 committed_profile_sha256,
+                generated_base_profile_sha256,
                 committed_sysctl_sha256: BTreeMap::new(),
                 expected_connections: opts.expected_connections,
                 min_shards_per_class: opts.min_shards_per_class,
@@ -921,8 +929,32 @@ fn load_base_profile_optional(
             ),
         })
     } else {
-        Ok(default_base_profile_for_harness(harness))
+        let expected_sha = plan
+            .generated_base_profile_sha256
+            .as_deref()
+            .ok_or_else(|| PipelineError::Integrity {
+                reason: "plan.json pins neither committed_profile_sha256 nor generated_base_profile_sha256"
+                    .to_owned(),
+            })?;
+        let generated = default_base_profile_for_harness(harness);
+        let actual_sha = canonical_profile_sha256(&generated)?;
+        if actual_sha != expected_sha {
+            return Err(PipelineError::Integrity {
+                reason: format!(
+                    "generated base profile from harness configuration drifted from plan.json (expected {expected_sha}, got {actual_sha}); re-run `plan` or supply matching tokio-tune.toml"
+                ),
+            });
+        }
+        Ok(generated)
     }
+}
+
+fn canonical_profile_sha256(profile: &Profile) -> Result<String, PipelineError> {
+    let toml = toml::to_string(profile).map_err(|e| PipelineError::InvalidInput {
+        field: "profile".to_owned(),
+        reason: format!("failed to serialize generated base profile for pinning: {e}"),
+    })?;
+    Ok(sha256_hex(toml.as_bytes()))
 }
 
 fn load_and_verify_committed_profile(
