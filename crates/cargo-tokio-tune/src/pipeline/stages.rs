@@ -1629,6 +1629,7 @@ struct PairedCandidateEvaluation {
     candidate_id: String,
     knobs: BTreeMap<String, KnobValue>,
     min_valid_pairs: usize,
+    complete_shards: BTreeSet<String>,
     all_guards_passed: bool,
     any_significant_regression: bool,
     any_significant_improvement: bool,
@@ -1776,19 +1777,6 @@ pub fn run_emit(
             }
         }
 
-        if shards_observed.len() < plan.min_shards_per_class {
-            coverage_gaps.push(CoverageGap {
-                host_class: host_class.clone(),
-                observed: shards_observed.len(),
-                required: plan.min_shards_per_class,
-                message: format!(
-                    "{host_class}: only {} confirm run(s) (< {} required)",
-                    shards_observed.len(),
-                    plan.min_shards_per_class
-                ),
-            });
-        }
-
         // Index baseline records strictly by `(scenario, regime, shard_id, pair_index)`,
         // rejecting duplicate `(shard_id, pair_index)` within the same shard.
         let mut baseline_index: BTreeMap<(&str, Regime, &str, usize), &TrialRecord> =
@@ -1866,13 +1854,22 @@ pub fn run_emit(
                     SearchedSysctls::default(),
                 )?;
 
+                let complete_shards = eval.complete_shards;
                 let shard_gap_reason =
-                    (shards_observed.len() < plan.min_shards_per_class).then(|| {
-                        format!(
-                            "insufficient confirm shard coverage ({} < {} required)",
+                    (complete_shards.len() < plan.min_shards_per_class).then(|| {
+                        let msg = format!(
+                            "insufficient complete confirm shard coverage ({} complete < {} required; {} shard artifact(s) present)",
+                            complete_shards.len(),
+                            plan.min_shards_per_class,
                             shards_observed.len(),
-                            plan.min_shards_per_class
-                        )
+                        );
+                        coverage_gaps.push(CoverageGap {
+                            host_class: host_class.clone(),
+                            observed: complete_shards.len(),
+                            required: plan.min_shards_per_class,
+                            message: format!("{host_class}: {msg}"),
+                        });
+                        msg
                     });
                 let verdict = if !coh_errors.is_empty() {
                     ClassVerdict::CoherenceFailed
@@ -1909,6 +1906,7 @@ pub fn run_emit(
                         host_class: host_class.clone(),
                         host_fingerprint: representative_fp,
                         shards_observed: shards_observed.into_iter().collect(),
+                        shards_with_complete_pairs: complete_shards.into_iter().collect(),
                         valid_pairs: eval.min_valid_pairs,
                         discarded_trials,
                         verdict,
@@ -2020,6 +2018,28 @@ pub fn run_emit(
                     });
                 }
 
+                let complete_shards: BTreeSet<String> = if let Some(win) = chosen {
+                    win.complete_shards.clone()
+                } else {
+                    evaluated
+                        .values()
+                        .flat_map(|e| e.complete_shards.iter().cloned())
+                        .collect()
+                };
+                if complete_shards.len() < plan.min_shards_per_class {
+                    coverage_gaps.push(CoverageGap {
+                        host_class: host_class.clone(),
+                        observed: complete_shards.len(),
+                        required: plan.min_shards_per_class,
+                        message: format!(
+                            "{host_class}: only {} confirm shard(s) supplied complete paired coverage (< {} required; {} shard artifact(s) present)",
+                            complete_shards.len(),
+                            plan.min_shards_per_class,
+                            shards_observed.len(),
+                        ),
+                    });
+                }
+
                 let (verdict, selected_id, selected_knobs, scenarios_summary, valid_pairs) =
                     if let Some(win) = chosen {
                         adopted_by_class.insert(
@@ -2065,6 +2085,7 @@ pub fn run_emit(
                         host_class: host_class.clone(),
                         host_fingerprint: representative_fp,
                         shards_observed: shards_observed.into_iter().collect(),
+                        shards_with_complete_pairs: complete_shards.into_iter().collect(),
                         valid_pairs,
                         discarded_trials,
                         verdict,
@@ -2239,6 +2260,15 @@ pub fn run_emit(
                 class_bundles.push((host_class.clone(), cls_bundle));
             }
 
+            // Load any prior Tune bundle manifest BEFORE writing new files so
+            // stale-file retirement deletes ONLY generated files explicitly
+            // tracked by the previous `emit-report.json` (never repository-owned
+            // files that happen to share a filename prefix).
+            let prev_manifest = match opts.out_dir.as_deref() {
+                Some(out_dir) => load_previous_tune_manifest(out_dir, &mut notes)?,
+                None => None,
+            };
+
             let mut report = EmitReport {
                 schema_version: PIPELINE_SCHEMA_VERSION,
                 service: opts.service.clone(),
@@ -2330,10 +2360,10 @@ pub fn run_emit(
                     report.written_files.push(path);
                 }
 
-                // Retire stale generated class-specific or optional files from
-                // prior runs in `out_dir` without touching unrelated files or
+                // Retire stale generated files explicitly owned by the prior
+                // bundle manifest without touching repository-owned files or
                 // traversing symlinks.
-                retire_stale_bundle_files(out_dir, &opts.service, &report.written_files)?;
+                retire_stale_bundle_files(out_dir, prev_manifest.as_ref(), &report.written_files)?;
 
                 // Write `report.md` and `emit-report.json`.
                 let report_md_path = out_dir.join("report.md");
@@ -2354,78 +2384,188 @@ pub fn run_emit(
     }
 }
 
-fn retire_stale_bundle_files(
+struct PreviousBundleManifest {
+    service: String,
+    rel_paths: BTreeSet<PathBuf>,
+}
+
+fn load_previous_tune_manifest(
     out_dir: &Path,
-    service: &str,
-    written_files: &[PathBuf],
-) -> Result<(), PipelineError> {
-    let sysctl_dir = out_dir.join("sysctl");
-    let mut keep_root_names: BTreeSet<&std::ffi::OsStr> = BTreeSet::new();
-    let mut keep_sysctl_names: BTreeSet<&std::ffi::OsStr> = BTreeSet::new();
-    for path in written_files {
-        if let Some(name) = path.file_name() {
-            if path.parent() == Some(sysctl_dir.as_path()) {
-                keep_sysctl_names.insert(name);
-            } else if path.parent() == Some(out_dir) {
-                keep_root_names.insert(name);
+    notes: &mut Vec<String>,
+) -> Result<Option<PreviousBundleManifest>, PipelineError> {
+    match fs::symlink_metadata(out_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(PipelineError::InvalidInput {
+                    field: "out_dir".to_owned(),
+                    reason: format!(
+                        "output directory `{}` must be a real directory (symlinks are refused)",
+                        out_dir.display()
+                    ),
+                });
             }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(PipelineError::Io {
+                path: out_dir.to_path_buf(),
+                source,
+            });
         }
     }
 
-    let retire_in_dir = |dir: &Path,
-                         keep: &BTreeSet<&std::ffi::OsStr>,
-                         is_owned: &dyn Fn(&str) -> bool|
-     -> Result<(), PipelineError> {
-        let Ok(meta) = fs::symlink_metadata(dir) else {
-            return Ok(());
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Ok(());
-        }
-        let entries = fs::read_dir(dir).map_err(|source| PipelineError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|source| PipelineError::Io {
-                path: dir.to_path_buf(),
+    let manifest_path = out_dir.join("emit-report.json");
+    let meta = match fs::symlink_metadata(&manifest_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(PipelineError::Io {
+                path: manifest_path,
                 source,
-            })?;
-            let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
+            });
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(PipelineError::InvalidInput {
+            field: "emit-report.json".to_owned(),
+            reason: format!(
+                "refusing to read symlinked or non-regular manifest `{}`",
+                manifest_path.display()
+            ),
+        });
+    }
+
+    let prev_report = match EmitReport::from_file(&manifest_path) {
+        Ok(r) => r,
+        Err(err) => {
+            notes.push(format!(
+                "skipped stale bundle retirement: prior `{}` could not be parsed ({err})",
+                manifest_path.display()
+            ));
+            return Ok(None);
+        }
+    };
+    if prev_report.mode != PipelineMode::Tune {
+        return Ok(None);
+    }
+
+    // Derive the directory prefix recorded in the prior manifest from its own
+    // `emit-report.json` entry so re-emitting from a different working
+    // directory or checkout path still matches previously emitted files.
+    let prev_out_dir = prev_report
+        .written_files
+        .iter()
+        .find(|p| p.file_name() == Some(std::ffi::OsStr::new("emit-report.json")))
+        .and_then(|p| p.parent())
+        .unwrap_or(out_dir);
+
+    let mut rel_paths = BTreeSet::new();
+    for recorded in &prev_report.written_files {
+        let rel = recorded
+            .strip_prefix(prev_out_dir)
+            .or_else(|_| recorded.strip_prefix(out_dir))
+            .ok();
+        if let Some(rel) = rel
+            && is_safe_bundle_relative_path(rel)
+        {
+            rel_paths.insert(rel.to_path_buf());
+        }
+    }
+
+    Ok(Some(PreviousBundleManifest {
+        service: prev_report.service,
+        rel_paths,
+    }))
+}
+
+fn is_safe_bundle_relative_path(rel: &Path) -> bool {
+    let comps: Vec<std::path::Component<'_>> = rel.components().collect();
+    match comps.as_slice() {
+        [std::path::Component::Normal(_)] => true,
+        [
+            std::path::Component::Normal(dir),
+            std::path::Component::Normal(_),
+        ] => *dir == std::ffi::OsStr::new("sysctl"),
+        _ => false,
+    }
+}
+
+fn is_retirable_bundle_rel_path(rel: &Path, prev_service: &str) -> bool {
+    let comps: Vec<std::path::Component<'_>> = rel.components().collect();
+    match comps.as_slice() {
+        [std::path::Component::Normal(name)] => {
+            let Some(name) = name.to_str() else {
+                return false;
             };
-            if !is_owned(name_str) || keep.contains(file_name.as_os_str()) {
-                continue;
-            }
-            let path = entry.path();
-            let entry_meta = fs::symlink_metadata(&path).map_err(|source| PipelineError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            if entry_meta.file_type().is_file() && !entry_meta.file_type().is_symlink() {
-                fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })?;
-            }
+            name == "k8s-unsafe-sysctls.yaml"
+                || name == "k8s-node-sysctls.yaml"
+                || (name.ends_with(".yaml")
+                    && (name.starts_with("k8s-sysctls.")
+                        || name.starts_with("k8s-unsafe-sysctls.")
+                        || name.starts_with("k8s-node-sysctls.")))
         }
-        Ok(())
+        [
+            std::path::Component::Normal(dir),
+            std::path::Component::Normal(name),
+        ] if *dir == std::ffi::OsStr::new("sysctl") => {
+            let Some(name) = name.to_str() else {
+                return false;
+            };
+            let base_conf = format!("99-{prev_service}.conf");
+            let cls_prefix = format!("99-{prev_service}.");
+            name == base_conf || (name.starts_with(&cls_prefix) && name.ends_with(".conf"))
+        }
+        _ => false,
+    }
+}
+
+fn retire_stale_bundle_files(
+    out_dir: &Path,
+    prev_manifest: Option<&PreviousBundleManifest>,
+    written_files: &[PathBuf],
+) -> Result<(), PipelineError> {
+    let Some(prev) = prev_manifest else {
+        return Ok(());
     };
 
-    // 1. Retire stale class-specific `sysctl/99-<service>.<class>.conf` files.
-    let base_conf = format!("99-{service}.conf");
-    let cls_conf_prefix = format!("99-{service}.");
-    retire_in_dir(&sysctl_dir, &keep_sysctl_names, &|name| {
-        name != base_conf && name.starts_with(&cls_conf_prefix) && name.ends_with(".conf")
-    })?;
+    let mut keep_rel_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for path in written_files {
+        if let Ok(rel) = path.strip_prefix(out_dir) {
+            keep_rel_paths.insert(rel.to_path_buf());
+        }
+    }
 
-    // 2. Retire stale class-specific or optional Kubernetes sysctl manifests.
-    retire_in_dir(out_dir, &keep_root_names, &|name| {
-        name == "k8s-unsafe-sysctls.yaml"
-            || name == "k8s-node-sysctls.yaml"
-            || (name.ends_with(".yaml")
-                && (name.starts_with("k8s-sysctls.")
-                    || name.starts_with("k8s-unsafe-sysctls.")
-                    || name.starts_with("k8s-node-sysctls.")))
-    })?;
+    let sysctl_dir = out_dir.join("sysctl");
+    let sysctl_dir_safe = match fs::symlink_metadata(&sysctl_dir) {
+        Ok(m) => m.file_type().is_dir() && !m.file_type().is_symlink(),
+        Err(_) => false,
+    };
+
+    for rel in &prev.rel_paths {
+        if keep_rel_paths.contains(rel) || !is_retirable_bundle_rel_path(rel, &prev.service) {
+            continue;
+        }
+        if rel.starts_with("sysctl") && !sysctl_dir_safe {
+            continue;
+        }
+        let candidate = out_dir.join(rel);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(PipelineError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        };
+        if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            fs::remove_file(&candidate).map_err(|source| PipelineError::Io {
+                path: candidate,
+                source,
+            })?;
+        }
+    }
 
     Ok(())
 }
@@ -2482,6 +2622,7 @@ fn evaluate_paired_candidate(
     let mut any_sig_regression = false;
     let mut any_sig_improvement = false;
     let mut min_valid_pairs = usize::MAX;
+    let mut complete_shards: Option<BTreeSet<String>> = None;
     let mut overall_failures = Vec::new();
 
     for scen in required_scenarios {
@@ -2505,6 +2646,12 @@ fn evaluate_paired_candidate(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             min_valid_pairs = min_valid_pairs.min(pairs.len());
+            let cell_shards: BTreeSet<String> =
+                pairs.iter().map(|(_, c)| c.shard_id.clone()).collect();
+            complete_shards = Some(match complete_shards.take() {
+                None => cell_shards,
+                Some(existing) => existing.intersection(&cell_shards).cloned().collect(),
+            });
 
             if pairs.is_empty() {
                 let reason = format!("missing paired confirm samples for ({scen}, {regime:?})");
@@ -2828,6 +2975,7 @@ fn evaluate_paired_candidate(
         candidate_id: candidate_id.to_owned(),
         knobs,
         min_valid_pairs,
+        complete_shards: complete_shards.unwrap_or_default(),
         all_guards_passed,
         any_significant_regression: any_sig_regression,
         any_significant_improvement: any_sig_improvement,
@@ -3325,11 +3473,20 @@ pub fn render_emit_report_md(report: &EmitReport) -> String {
             } else {
                 "not equivalent"
             };
+        let shards_str = if cls.shards_with_complete_pairs.len() == cls.shards_observed.len() {
+            cls.shards_with_complete_pairs.len().to_string()
+        } else {
+            format!(
+                "{}/{}",
+                cls.shards_with_complete_pairs.len(),
+                cls.shards_observed.len()
+            )
+        };
         let _ = writeln!(
             out,
             "| `{}` | {} | {} | {} | `{}` | {} |",
             cls.host_class,
-            cls.shards_observed.len(),
+            shards_str,
             cls.valid_pairs,
             verdict_str,
             cls.selected_candidate_id,

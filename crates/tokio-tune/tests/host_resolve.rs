@@ -788,3 +788,123 @@ max_buf_size = "512KiB"
         Err(Error::Validation { .. })
     ));
 }
+
+#[test]
+fn detect_from_sysroot_with_allowed_cpus_matches_pinned_workload() {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "tokio-tune-host-pinned-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("proc/self")).unwrap();
+    fs::create_dir_all(dir.join("proc/sys/kernel")).unwrap();
+    fs::create_dir_all(dir.join("sys/devices/system/cpu/cpu0/cache/index3")).unwrap();
+    fs::create_dir_all(dir.join("sys/devices/system/cpu/cpu1/cache/index3")).unwrap();
+    fs::create_dir_all(dir.join("sys/devices/system/cpu/cpu2/cache/index1")).unwrap();
+    fs::create_dir_all(dir.join("sys/devices/system/cpu/cpu3/cache/index1")).unwrap();
+    fs::create_dir_all(dir.join("sys/devices/system/node")).unwrap();
+
+    // 4-CPU heterogeneous ARM sysroot: cpu0-1 are Neoverse-N2 with 64MiB L3,
+    // cpu2-3 are Cortex-A55 with only L1.
+    let cpuinfo = "\
+processor\t: 0\n\
+CPU implementer\t: 0x41\n\
+CPU part\t: 0xd49\n\n\
+processor\t: 1\n\
+CPU implementer\t: 0x41\n\
+CPU part\t: 0xd49\n\n\
+processor\t: 2\n\
+CPU implementer\t: 0x41\n\
+CPU part\t: 0xd05\n\n\
+processor\t: 3\n\
+CPU implementer\t: 0x41\n\
+CPU part\t: 0xd05\n";
+    fs::write(dir.join("proc/cpuinfo"), cpuinfo).unwrap();
+    fs::write(dir.join("proc/sys/kernel/osrelease"), "6.8.0-1015-aws\n").unwrap();
+    fs::write(dir.join("sys/devices/system/cpu/online"), "0-3\n").unwrap();
+    fs::write(dir.join("sys/devices/system/node/online"), "0\n").unwrap();
+    fs::write(
+        dir.join("sys/devices/system/cpu/cpu0/cache/index3/level"),
+        "3\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sys/devices/system/cpu/cpu0/cache/index3/size"),
+        "65536K\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sys/devices/system/cpu/cpu1/cache/index3/level"),
+        "3\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sys/devices/system/cpu/cpu1/cache/index3/size"),
+        "65536K\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sys/devices/system/cpu/cpu2/cache/index1/level"),
+        "1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sys/devices/system/cpu/cpu3/cache/index1/level"),
+        "1\n",
+    )
+    .unwrap();
+
+    // Unpinned controller sees all 4 cores -> cpus=4, model=None (disagreement), l3=None.
+    fs::write(dir.join("proc/self/status"), "Cpus_allowed_list:\t0-3\n").unwrap();
+    let controller_fp = HostFingerprint::detect_from_sysroot(&dir, "aarch64", 4);
+    assert_eq!(controller_fp.cpus, 4);
+    assert_eq!(controller_fp.cpu_model, None);
+    assert_eq!(controller_fp.l3_cache, None);
+
+    // Fingerprinting the server node with pinned_cpus={0, 1} from the controller
+    // matches what the taskset-constrained server detects via /proc/self/status.
+    let pinned: BTreeSet<u32> = [0, 1].into_iter().collect();
+    let server_from_controller =
+        HostFingerprint::detect_from_sysroot_with_allowed_cpus(&dir, "aarch64", 2, Some(&pinned));
+    fs::write(dir.join("proc/self/status"), "Cpus_allowed_list:\t0-1\n").unwrap();
+    let server_self_detected = HostFingerprint::detect_from_sysroot(&dir, "aarch64", 2);
+
+    assert_eq!(server_from_controller, server_self_detected);
+    assert_eq!(server_from_controller.cpus, 2);
+    assert_eq!(server_from_controller.cpu_vendor.as_deref(), Some("ARM"));
+    assert_eq!(
+        server_from_controller.cpu_model.as_deref(),
+        Some("Neoverse-N2")
+    );
+    assert_eq!(
+        server_from_controller.l3_cache,
+        Some(ByteSize::from_bytes(64 * 1024 * 1024))
+    );
+    assert!(server_from_controller.class_id().ends_with("-2vcpu"));
+    assert!(
+        server_from_controller
+            .to_exact_match()
+            .unwrap()
+            .matches(&server_self_detected)
+            .unwrap()
+    );
+
+    // Live detect_for_cpus respects single-CPU pinning and empty fallback.
+    let single = HostFingerprint::detect_for_cpus(&[0]);
+    assert_eq!(single.cpus, 1);
+    assert!(single.class_id().ends_with("-1vcpu"));
+    assert_eq!(
+        HostFingerprint::detect_for_cpus(&[]),
+        HostFingerprint::detect()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -3903,8 +3903,8 @@ impl<R: CommandRunner> Provider for LocalNetns<R> {
         })
     }
 
-    fn fingerprint(&self, _node: &NodeHandle) -> Result<HostFingerprint, ProviderError> {
-        Ok(HostFingerprint::detect())
+    fn fingerprint(&self, node: &NodeHandle) -> Result<HostFingerprint, ProviderError> {
+        Ok(HostFingerprint::detect_for_cpus(&node.allowed_cpus))
     }
 
     fn exec(&self, node: &NodeHandle, cmd: &ExecRequest) -> Result<ExecOutput, ProviderError> {

@@ -68,14 +68,78 @@ impl HostFingerprint {
         }
     }
 
+    /// Detect the current host's fingerprint as observed by a workload pinned to
+    /// `allowed_cpus` (for example, via `taskset -c`).
+    ///
+    /// When `allowed_cpus` is empty this behaves identically to [`Self::detect`].
+    /// On Linux, `allowed_cpus` replaces `/proc/self/status` `Cpus_allowed_list`
+    /// before intersecting with cgroup cpuset/quota limits and online CPUs, so
+    /// `cpus`, `cpu_vendor`, `cpu_model`, and `l3_cache` match what the pinned
+    /// workload itself detects via [`Self::detect`].
+    #[must_use]
+    pub fn detect_for_cpus(allowed_cpus: &[usize]) -> Self {
+        if allowed_cpus.is_empty() {
+            return Self::detect();
+        }
+        let pinned: BTreeSet<u32> = allowed_cpus
+            .iter()
+            .filter_map(|&cpu| u32::try_from(cpu).ok())
+            .collect();
+        if pinned.is_empty() {
+            return Self::detect();
+        }
+        let arch = std::env::consts::ARCH.to_owned();
+
+        #[cfg(target_os = "linux")]
+        {
+            Self::detect_from_sysroot_with_allowed_cpus(
+                Path::new("/"),
+                arch,
+                pinned.len(),
+                Some(&pinned),
+            )
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let host_cpus = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            Self {
+                cpu_vendor: None,
+                cpu_model: None,
+                arch,
+                cpus: host_cpus.min(pinned.len()).max(1),
+                l3_cache: None,
+                kernel: None,
+                kernel_release: None,
+                numa_nodes: None,
+            }
+        }
+    }
+
     /// Detect a Linux host fingerprint from an arbitrary root directory
     /// containing `proc/` and `sys/` trees (used directly on Linux with `"/"`
     /// and in fixture tests on any OS).
     #[must_use]
     pub fn detect_from_sysroot(root: &Path, arch: impl Into<String>, affinity_cpus: usize) -> Self {
+        Self::detect_from_sysroot_with_allowed_cpus(root, arch, affinity_cpus, None)
+    }
+
+    /// Detect a Linux host fingerprint from an arbitrary root directory,
+    /// optionally overriding `/proc/self/status` `Cpus_allowed_list` with an
+    /// explicit CPU affinity set `pinned_cpus` (such as `taskset -c`).
+    #[must_use]
+    pub fn detect_from_sysroot_with_allowed_cpus(
+        root: &Path,
+        arch: impl Into<String>,
+        affinity_cpus: usize,
+        pinned_cpus: Option<&BTreeSet<u32>>,
+    ) -> Self {
         let arch = arch.into();
         let cgroup_info = detect_cgroup_cpu_info(root);
-        let eligible_cpus = detect_eligible_cpus(root, cgroup_info.cpuset_cpus.as_ref());
+        let eligible_cpus =
+            detect_eligible_cpus_with_override(root, cgroup_info.cpuset_cpus.as_ref(), pinned_cpus);
 
         let cpuinfo = fs::read_to_string(root.join("proc/cpuinfo")).ok();
         let parsed_cpu = cpuinfo
@@ -200,19 +264,28 @@ impl HostFingerprint {
 }
 
 /// Determine the set of logical CPU IDs the process is allowed to run on,
-/// intersecting `/proc/self/status` `Cpus_allowed_list`, cgroup cpusets, and
+/// intersecting `/proc/self/status` `Cpus_allowed_list` (or an explicit
+/// `pinned_cpus` override matching `taskset -c`), cgroup cpusets, and
 /// `/sys/devices/system/cpu/online` when available.
-fn detect_eligible_cpus(
+fn detect_eligible_cpus_with_override(
     root: &Path,
     cgroup_cpuset: Option<&BTreeSet<u32>>,
+    pinned_cpus: Option<&BTreeSet<u32>>,
 ) -> Option<BTreeSet<u32>> {
-    let status_allowed = read_proc_status_allowed_cpus(root);
+    let owned_status;
+    let status_allowed = match pinned_cpus {
+        Some(pinned) if !pinned.is_empty() => Some(pinned),
+        _ => {
+            owned_status = read_proc_status_allowed_cpus(root);
+            owned_status.as_ref()
+        }
+    };
     let online_cpus = fs::read_to_string(root.join("sys/devices/system/cpu/online"))
         .ok()
         .and_then(|raw| parse_linux_range_set(&raw));
 
     let mut eligible: Option<BTreeSet<u32>> = None;
-    for source in [status_allowed.as_ref(), cgroup_cpuset, online_cpus.as_ref()]
+    for source in [status_allowed, cgroup_cpuset, online_cpus.as_ref()]
         .into_iter()
         .flatten()
     {

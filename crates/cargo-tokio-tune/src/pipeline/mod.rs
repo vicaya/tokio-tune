@@ -741,8 +741,12 @@ pub struct ClassEmitReport {
     pub host_class: String,
     /// Representative host fingerprint.
     pub host_fingerprint: HostFingerprint,
-    /// Distinct confirm shards observed for this class.
+    /// Distinct confirm shards with any artifact records present for this class.
     pub shards_observed: Vec<String>,
+    /// Distinct confirm shards that supplied at least one valid matched
+    /// candidate-vs-baseline pair for every required `(scenario, regime)`.
+    #[serde(default)]
+    pub shards_with_complete_pairs: Vec<String>,
     /// Total valid paired replicates observed (minimum across required scenarios/regimes).
     pub valid_pairs: usize,
     /// Total discarded confirm trials in this class.

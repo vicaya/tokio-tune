@@ -1048,34 +1048,12 @@ fn apply_socket_knob(
 /// Build an exact full-class [`HostMatch`] predicate (`{vendor, model, vCPU, arch}`)
 /// from a measured [`HostFingerprint`] so `[[...when]]` overrides never silently
 /// extrapolate across distinct CPU models or vCPU counts (§9.2).
-#[must_use]
-pub fn exact_host_match_for_fingerprint(fp: &HostFingerprint) -> HostMatch {
-    HostMatch {
-        cpu_vendor: fp.cpu_vendor.clone(),
-        cpu_model: fp
-            .cpu_model
-            .as_deref()
-            .map(|m| format!("^{}$", escape_regex_literal(m))),
-        arch: Some(fp.arch.clone()),
-        cpus: Some(fp.cpus),
-        l3_cache: None,
-        kernel: None,
-        numa_nodes: None,
-    }
-}
-
-fn escape_regex_literal(raw: &str) -> String {
-    let mut escaped = String::with_capacity(raw.len() + 8);
-    for ch in raw.chars() {
-        if matches!(
-            ch,
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
-        ) {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    escaped
+///
+/// Fails closed via [`HostFingerprint::to_exact_match`] if any full-class
+/// identity field (`cpu_vendor`, `cpu_model`, `arch`, or `cpus >= 1`) is
+/// missing or empty.
+pub fn exact_host_match_for_fingerprint(fp: &HostFingerprint) -> Result<HostMatch, PipelineError> {
+    fp.to_exact_match().map_err(PipelineError::Tune)
 }
 
 /// Synthesize a validated Schema v2 [`Profile`] from a base profile and
@@ -1173,7 +1151,7 @@ pub fn synthesize_emitted_profile(
             if class_diff.is_empty() {
                 continue;
             }
-            let host_match = exact_host_match_for_fingerprint(fp);
+            let host_match = exact_host_match_for_fingerprint(fp)?;
             append_when_overrides(&mut profile, &host_match, &class_diff)?;
         }
     }

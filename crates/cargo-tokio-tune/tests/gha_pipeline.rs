@@ -3861,11 +3861,17 @@ max_buf_size = "32KiB"
     assert!(intel_k8s.exists());
     assert!(amd_k8s.exists());
 
-    // Place unrelated files in `bundle_dir` and `bundle_dir/sysctl/` that MUST survive re-emit.
+    // Place unrelated AND prefix-colliding repository-owned files in `bundle_dir`
+    // and `bundle_dir/sysctl/` that were never listed in Run 1's `emit-report.json`:
+    // ALL of them MUST survive Run 2 untouched!
     let unrelated_readme = bundle_dir.join("README.md");
     let unrelated_other_svc = bundle_dir.join("sysctl/99-other-svc.conf");
+    let repo_owned_k8s_prod = bundle_dir.join("k8s-sysctls.production.yaml");
+    let repo_owned_sysctl_custom = bundle_dir.join("sysctl/99-retire-svc.custom.conf");
     fs::write(&unrelated_readme, "# keep me\n").unwrap();
     fs::write(&unrelated_other_svc, "net.core.somaxconn = 4096\n").unwrap();
+    fs::write(&repo_owned_k8s_prod, "kind: Pod\n# production\n").unwrap();
+    fs::write(&repo_owned_sysctl_custom, "# hand-maintained\n").unwrap();
 
     // Run 2: Both classes now converge on `bbr` (shared only -> class files disappear!).
     write_pair_file(&cdir_uni, 0, &intel, "bbr");
@@ -3878,11 +3884,11 @@ max_buf_size = "32KiB"
 
     assert!(
         !intel_conf.exists() && !amd_conf.exists(),
-        "stale class-specific sysctl .conf files must be retired on re-emit"
+        "stale class-specific sysctl .conf files tracked in prior manifest must be retired on re-emit"
     );
     assert!(
         !intel_k8s.exists() && !amd_k8s.exists(),
-        "stale class-specific k8s YAML files must be retired on re-emit"
+        "stale class-specific k8s YAML files tracked in prior manifest must be retired on re-emit"
     );
     assert!(bundle_dir.join("sysctl/99-retire-svc.conf").exists());
     assert_eq!(
@@ -3890,6 +3896,366 @@ max_buf_size = "32KiB"
         "# keep me\n"
     );
     assert!(unrelated_other_svc.exists());
+    assert_eq!(
+        fs::read_to_string(&repo_owned_k8s_prod).unwrap(),
+        "kind: Pod\n# production\n",
+        "repo-owned k8s-sysctls.production.yaml never listed in prior manifest must survive"
+    );
+    assert_eq!(
+        fs::read_to_string(&repo_owned_sysctl_custom).unwrap(),
+        "# hand-maintained\n",
+        "repo-owned sysctl/99-retire-svc.custom.conf never listed in prior manifest must survive"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and_complete_shards() {
+    use cargo_tokio_tune::netns_runner::{ContaminationThresholds, LocalNetns, LocalNetnsConfig};
+    use cargo_tokio_tune::pipeline::{
+        BASELINE_CANDIDATE_ID, COMMITTED_CANDIDATE_ID, ClassVerdict, EmitOptions, EmitReport,
+        LocalNetnsExecutor, PipelineMode, PlanOptions, TrialExecutor, build_plan,
+        exact_host_match_for_fingerprint, run_emit, synthesize_emitted_profile,
+    };
+    use cargo_tokio_tune::provider::{NodeHandle, NodeRole, ProvisionedNodes};
+    use tokio_tune::{HostFingerprint, Meta, Profile};
+
+    let dir = temp_dir("round3-review");
+    let harness = HarnessConfig::from_toml_str(SAMPLE_TUNE_HARNESS).unwrap();
+    let profile_path = dir.join("profile.toml");
+    fs::write(
+        &profile_path,
+        "schema_version = 2\n[network]\ntarget_rtt = \"50ms\"\ntarget_bandwidth = \"1Gbps\"\n[runtime.main]\nevent_interval = 61\n",
+    )
+    .unwrap();
+
+    // 1. Codex Code P1: LocalNetns::fingerprint and LocalNetnsExecutor::fingerprint
+    //    must reflect `server.allowed_cpus` (matching taskset-pinned workload detection).
+    let netns = LocalNetns::new(LocalNetnsConfig::default()).unwrap();
+    let single_cpu_server = NodeHandle {
+        id: "tt-server".to_owned(),
+        role: NodeRole::Server,
+        address: "10.200.2.2".to_owned(),
+        namespace: Some("tt-server".to_owned()),
+        interface: Some("tt-s".to_owned()),
+        allowed_cpus: vec![0],
+        metadata: BTreeMap::new(),
+    };
+    let server_fp = netns.fingerprint(&single_cpu_server).unwrap();
+    assert_eq!(
+        server_fp.cpus, 1,
+        "LocalNetns::fingerprint must reflect single pinned server CPU"
+    );
+    assert!(server_fp.class_id().ends_with("-1vcpu"));
+    let gha_runner = GhaRunner::new(LocalNetnsConfig::default()).unwrap();
+    let exec = LocalNetnsExecutor::new(
+        &gha_runner,
+        ProvisionedNodes {
+            run_id: "r3-fp".to_owned(),
+            server: single_cpu_server,
+            clients: vec![NodeHandle {
+                id: "tt-client".to_owned(),
+                role: NodeRole::Client,
+                address: "10.200.1.2".to_owned(),
+                namespace: Some("tt-client".to_owned()),
+                interface: Some("tt-c".to_owned()),
+                allowed_cpus: vec![1],
+                metadata: BTreeMap::new(),
+            }],
+            router: None,
+        },
+        None,
+        None,
+        None,
+        ContaminationThresholds::default(),
+        1,
+    );
+    let exec_fp = exec.fingerprint().unwrap();
+    assert_eq!(exec_fp, server_fp);
+    assert_eq!(exec_fp.cpus, 1);
+
+    // 2. Codex Code P2: Reject incomplete fingerprints before emitting exact matches.
+    let mut missing_model = fp_intel();
+    missing_model.cpu_model = None;
+    assert!(
+        exact_host_match_for_fingerprint(&missing_model).is_err(),
+        "missing cpu_model must be rejected before emitting exact HostMatch"
+    );
+    let mut missing_vendor = fp_intel();
+    missing_vendor.cpu_vendor = None;
+    assert!(
+        exact_host_match_for_fingerprint(&missing_vendor).is_err(),
+        "missing cpu_vendor must be rejected before emitting exact HostMatch"
+    );
+    let mut zero_cpus = fp_intel();
+    zero_cpus.cpus = 0;
+    assert!(exact_host_match_for_fingerprint(&zero_cpus).is_err());
+
+    let base_profile = Profile::from_toml_str("schema_version = 2\n[runtime.main]\n").unwrap();
+    let incomplete_adopted = BTreeMap::from([(
+        missing_model.class_id(),
+        (
+            missing_model.clone(),
+            BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]),
+        ),
+    )]);
+    assert!(
+        synthesize_emitted_profile(&base_profile, &incomplete_adopted, false, Meta::default())
+            .is_err(),
+        "class-scoped emission must fail closed when fingerprint lacks cpu_model"
+    );
+
+    // 3. Astra: Without a prior manifest (or with repo-owned files / cross-checkout manifest),
+    //    never delete untracked files, and cleanly retire manifest-tracked files across paths.
+    let fresh_out = dir.join("fresh-out-no-manifest");
+    fs::create_dir_all(fresh_out.join("sysctl")).unwrap();
+    let keep_prod_k8s = fresh_out.join("k8s-sysctls.production.yaml");
+    let keep_unsafe_k8s = fresh_out.join("k8s-unsafe-sysctls.yaml");
+    let keep_legacy_conf = fresh_out.join("sysctl/99-fresh-svc.legacy.conf");
+    fs::write(&keep_prod_k8s, "kind: Pod # production\n").unwrap();
+    fs::write(&keep_unsafe_k8s, "kind: Pod # manual\n").unwrap();
+    fs::write(&keep_legacy_conf, "# manual legacy\n").unwrap();
+
+    let intel = fp_intel();
+    let simple_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "manifest-run-1".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            min_shards_per_class: 1,
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(profile_path.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let cdir_simple = dir.join("confirm-simple");
+    fs::create_dir_all(&cdir_simple).unwrap();
+    let write_complete_shard = |fpath: &Path,
+                                run_id: &str,
+                                shard_id: &str,
+                                cand_id: &str,
+                                fp: &HostFingerprint,
+                                knobs: BTreeMap<String, KnobValue>,
+                                reps: usize| {
+        for scen in ["lan", "cross_region"] {
+            for rep in 0..reps {
+                let order = if rep % 2 == 0 {
+                    AbOrder::Ab
+                } else {
+                    AbOrder::Ba
+                };
+                let jitter = (rep as u64) * 10_000;
+                for regime in [
+                    Regime::Idle,
+                    Regime::Moderate,
+                    Regime::Peak,
+                    Regime::Overload,
+                ] {
+                    for (cid, is_base, p99, rec_knobs) in [
+                        (
+                            BASELINE_CANDIDATE_ID,
+                            true,
+                            20_000_000 + jitter,
+                            BTreeMap::new(),
+                        ),
+                        (
+                            cand_id,
+                            false,
+                            if regime == Regime::Peak {
+                                14_000_000 + jitter
+                            } else {
+                                20_000_000 + jitter
+                            },
+                            knobs.clone(),
+                        ),
+                    ] {
+                        append_trial_jsonl(
+                            fpath,
+                            &TrialRecord {
+                                schema_version: TRIAL_SCHEMA_VERSION,
+                                run_id: run_id.to_owned(),
+                                shard_id: shard_id.to_owned(),
+                                candidate_id: cid.to_owned(),
+                                is_baseline: is_base,
+                                host_class: fp.class_id(),
+                                host_fingerprint: fp.clone(),
+                                scenario: scen.to_owned(),
+                                regime,
+                                pair_index: Some(rep),
+                                ab_order: Some(order),
+                                offered_rps: 5_000.0,
+                                goodput_rps: 5_000.0,
+                                error_rate: 0.0,
+                                latency: LatencyPercentiles {
+                                    p50_ns: p99 / 2,
+                                    p90_ns: p99 * 8 / 10,
+                                    p95_ns: p99 * 9 / 10,
+                                    p99_ns: p99,
+                                    p999_ns: p99 + 500_000,
+                                    max_ns: p99 + 1_000_000,
+                                },
+                                server_cpu_secs: Some(1.0),
+                                completed_requests: 10_000,
+                                server_netns: Some(clean_netns_delta(0, 0)),
+                                client_netns: Some(clean_netns_delta(0, 0)),
+                                knobs: rec_knobs,
+                                status: TrialStatus::Valid,
+                                timestamp_unix_ms: 1_700_000_000_000,
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+    };
+    write_complete_shard(
+        &cdir_simple.join("confirm-0-X64.jsonl"),
+        &simple_plan.run_id,
+        "shard-0-X64",
+        "cand-win",
+        &intel,
+        BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]),
+        4,
+    );
+
+    let mut fresh_emit = EmitOptions::new(PipelineMode::Tune, "fresh-svc");
+    fresh_emit.confirm_dir = Some(cdir_simple.clone());
+    fresh_emit.profile_path = Some(profile_path.clone());
+    fresh_emit.out_dir = Some(fresh_out.clone());
+    let _ = run_emit(&harness, &simple_plan, &fresh_emit).unwrap();
+    assert!(
+        keep_prod_k8s.exists() && keep_unsafe_k8s.exists() && keep_legacy_conf.exists(),
+        "when no prior emit-report.json exists, pre-existing files must NEVER be deleted"
+    );
+
+    // Simulate a prior manifest written from a different checkout path that lists a
+    // stale generated file AND a tampered traversal / README entry: only the legitimate
+    // stale bundle file inside `fresh_out` may be retired.
+    let stale_tracked = fresh_out.join("k8s-sysctls.old-class.yaml");
+    let keep_readme = fresh_out.join("README.md");
+    let outside_victim = dir.join("k8s-unsafe-sysctls.yaml");
+    fs::write(&stale_tracked, "stale\n").unwrap();
+    fs::write(&keep_readme, "keep\n").unwrap();
+    fs::write(&outside_victim, "outside\n").unwrap();
+
+    let manifest_path = fresh_out.join("emit-report.json");
+    let mut prev_rep = EmitReport::from_file(&manifest_path).unwrap();
+    prev_rep.written_files = vec![
+        PathBuf::from("/other/ci/checkout/tunings/k8s-sysctls.old-class.yaml"),
+        PathBuf::from("/other/ci/checkout/tunings/README.md"),
+        PathBuf::from("/other/ci/checkout/tunings/../k8s-unsafe-sysctls.yaml"),
+        PathBuf::from("/other/ci/checkout/tunings/emit-report.json"),
+    ];
+    prev_rep.write_to_file(&manifest_path).unwrap();
+
+    let _ = run_emit(&harness, &simple_plan, &fresh_emit).unwrap();
+    assert!(
+        !stale_tracked.exists(),
+        "manifest-tracked stale file must retire even across different checkout path prefixes"
+    );
+    assert!(
+        keep_readme.exists() && outside_victim.exists() && keep_prod_k8s.exists(),
+        "tampered traversal, non-bundle README, and untracked production YAML must never be deleted"
+    );
+
+    // 4. Astra: Verify must count only shards that supplied usable committed-vs-baseline
+    //    pairs for EVERY required scenario and regime.
+    let verify_plan_3 = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "verify-partial-shards".to_owned(),
+            shards: 3,
+            min_shards_per_class: 3,
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(profile_path.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let vdir_partial = dir.join("confirm-verify-partial");
+    fs::create_dir_all(&vdir_partial).unwrap();
+
+    // Shard 0: 4 complete committed-vs-baseline replicates across all scenarios & regimes.
+    write_complete_shard(
+        &vdir_partial.join("confirm-0-X64.jsonl"),
+        &verify_plan_3.run_id,
+        "shard-0-X64",
+        COMMITTED_CANDIDATE_ID,
+        &intel,
+        BTreeMap::new(),
+        4,
+    );
+    // Shards 1 and 2: interrupted after only their first baseline record!
+    for shard_idx in [1usize, 2usize] {
+        append_trial_jsonl(
+            &vdir_partial.join(format!("confirm-{shard_idx}-X64.jsonl")),
+            &TrialRecord {
+                schema_version: TRIAL_SCHEMA_VERSION,
+                run_id: verify_plan_3.run_id.clone(),
+                shard_id: format!("shard-{shard_idx}-X64"),
+                candidate_id: BASELINE_CANDIDATE_ID.to_owned(),
+                is_baseline: true,
+                host_class: intel.class_id(),
+                host_fingerprint: intel.clone(),
+                scenario: "lan".to_owned(),
+                regime: Regime::Idle,
+                pair_index: Some(0),
+                ab_order: Some(AbOrder::Ab),
+                offered_rps: 5_000.0,
+                goodput_rps: 5_000.0,
+                error_rate: 0.0,
+                latency: LatencyPercentiles {
+                    p50_ns: 10_000_000,
+                    p90_ns: 16_000_000,
+                    p95_ns: 18_000_000,
+                    p99_ns: 20_000_000,
+                    p999_ns: 20_500_000,
+                    max_ns: 21_000_000,
+                },
+                server_cpu_secs: Some(1.0),
+                completed_requests: 10_000,
+                server_netns: Some(clean_netns_delta(0, 0)),
+                client_netns: Some(clean_netns_delta(0, 0)),
+                knobs: BTreeMap::new(),
+                status: TrialStatus::Valid,
+                timestamp_unix_ms: 1_700_000_000_000,
+            },
+        )
+        .unwrap();
+    }
+
+    let mut verify_emit = EmitOptions::new(PipelineMode::Verify, "verify-partial-svc");
+    verify_emit.confirm_dir = Some(vdir_partial);
+    verify_emit.profile_path = Some(profile_path);
+    let vres = run_emit(&harness, &verify_plan_3, &verify_emit).unwrap();
+    assert!(
+        vres.report.missing_shards.is_empty(),
+        "all 3 shard artifacts are present"
+    );
+    let cls = &vres.report.per_class[&intel.class_id()];
+    assert_eq!(cls.shards_observed.len(), 3);
+    assert_eq!(
+        cls.shards_with_complete_pairs,
+        vec!["shard-0-X64".to_owned()],
+        "only shard 0 supplied usable paired committed-vs-baseline coverage across all scenarios & regimes"
+    );
+    assert_eq!(cls.verdict, ClassVerdict::InsufficientCoverage);
+    assert!(!vres.report.overall_passed);
+    assert_eq!(vres.report.coverage_gaps.len(), 1);
+    assert_eq!(vres.report.coverage_gaps[0].observed, 1);
+    assert_eq!(vres.report.coverage_gaps[0].required, 3);
+    assert!(
+        vres.report_markdown.contains("| 1/3 |"),
+        "report markdown should distinguish complete/present shards (1/3):\n{}",
+        vres.report_markdown
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
