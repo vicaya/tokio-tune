@@ -34,10 +34,10 @@ use crate::netns_runner::{
     validate_supported_ready_probe,
 };
 use crate::pipeline::{
-    ConfirmOptions, DEFAULT_MIN_SHARDS_PER_CLASS, DEFAULT_TOP_K, EmitOptions, ExploreOptions,
-    FitOptions, FitResult, GhaRunner, GhaRunnerMetadata, LocalNetnsExecutor, PipelineError,
-    PipelineMode, PlanManifest, PlanOptions, build_plan, normalize_runner_arch, run_confirm,
-    run_emit, run_explore, run_fit, validate_shard_output_path,
+    ConfirmOptions, DEFAULT_CONFIRM_REPLICATES, DEFAULT_MIN_SHARDS_PER_CLASS, DEFAULT_TOP_K,
+    EmitOptions, ExploreOptions, FitOptions, FitResult, GhaRunner, GhaRunnerMetadata,
+    LocalNetnsExecutor, PipelineError, PipelineMode, PlanManifest, PlanOptions, build_plan,
+    normalize_runner_arch, run_confirm, run_emit, run_explore, run_fit, validate_shard_output_path,
 };
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
 use crate::stats::{
@@ -580,6 +580,11 @@ pub struct PlanArgs {
     #[arg(long, default_value_t = DEFAULT_TOP_K)]
     pub top_k: usize,
 
+    /// Planned maximum paired A/B/B/A replicates per `(candidate, scenario, regime)`
+    /// executed by each confirm shard (default `4`).
+    #[arg(long, default_value_t = DEFAULT_CONFIRM_REPLICATES)]
+    pub confirm_replicates: usize,
+
     /// Path to write `plan.json` manifest (default `"plan.json"`).
     #[arg(short, long, default_value = "plan.json")]
     pub out: PathBuf,
@@ -757,9 +762,10 @@ pub struct ConfirmArgs {
     #[arg(long)]
     pub runner_arch: Option<String>,
 
-    /// Paired A/B/B/A replicates per candidate in this shard (default `4`).
-    #[arg(long, default_value_t = 4)]
-    pub replicates: usize,
+    /// Paired A/B/B/A replicates per candidate in this shard (defaults to
+    /// `plan.confirm_replicates`, must be `1..=plan.confirm_replicates`).
+    #[arg(long)]
+    pub replicates: Option<usize>,
 
     /// Base (`tune`) or committed (`verify`) `profile.toml`.
     #[arg(short, long)]
@@ -1799,6 +1805,7 @@ fn run_plan_cmd<W: Write>(args: PlanArgs, stdout: &mut W) -> Result<(), CliError
         expected_connections: args.expected_conns,
         min_shards_per_class: args.min_shards_per_class,
         top_k: args.top_k,
+        confirm_replicates: args.confirm_replicates,
     };
     let manifest = build_plan(&harness, &opts)?;
     manifest.write_to_file(&args.out)?;
@@ -2066,6 +2073,16 @@ fn run_confirm_cmd<W1: Write, W2: Write>(
             ),
         }));
     }
+    let replicates = args.replicates.unwrap_or(plan.confirm_replicates);
+    if replicates == 0 || replicates > plan.confirm_replicates {
+        return Err(CliError::Pipeline(PipelineError::InvalidInput {
+            field: "replicates".to_owned(),
+            reason: format!(
+                "replicates must be in 1..={} (matching plan.confirm_replicates), got {replicates}",
+                plan.confirm_replicates
+            ),
+        }));
+    }
     let contamination = validate_netns_stage(&args.netns)?;
     let gha_meta = GhaRunnerMetadata::from_env();
     let runner_arch = args
@@ -2089,7 +2106,7 @@ fn run_confirm_cmd<W1: Write, W2: Write>(
             "run_id": plan.run_id,
             "shard": args.shard,
             "runner_arch": runner_arch,
-            "replicates": args.replicates,
+            "replicates": replicates,
             "measure_knee": args.measure_knee,
             "scenarios": harness.scenario_names(),
             "out": args.out.as_ref().map(|p| p.display().to_string()),
@@ -2101,7 +2118,7 @@ fn run_confirm_cmd<W1: Write, W2: Write>(
     let opts = ConfirmOptions {
         shard: args.shard,
         runner_arch,
-        replicates: args.replicates,
+        replicates,
         profile_path: args.profile,
         duration: args.netns.duration.as_duration(),
         warmup: args.netns.warmup.as_duration(),

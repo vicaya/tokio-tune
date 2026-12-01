@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use semver::Version;
 use tokio_tune::{
-    Bandwidth, DurationSpec, HostFingerprint, Meta, NetworkEnvelope, Profile,
-    SUPPORTED_SCHEMA_VERSION,
+    Bandwidth, DurationSpec, H2Config, HostFingerprint, Http1Config, Meta, NetworkEnvelope,
+    Profile, QuinnConfig, RuntimeConfig, SUPPORTED_SCHEMA_VERSION, SocketConfig,
 };
 use tokio_tune_probe::TransportCountersDelta;
 
@@ -23,12 +23,13 @@ use crate::pipeline::sobol::{
 };
 use crate::pipeline::{
     BASELINE_CANDIDATE_ID, COMMITTED_CANDIDATE_ID, CandidateFitScore, CandidateSpec,
-    ClassEmitReport, ClassFitSummary, ClassVerdict, CoverageGap, DEFAULT_GHA_RUNNERS,
-    DEFAULT_MIN_SHARDS_PER_CLASS, DEFAULT_TOP_K, EmitReport, ExpectedShard, FitResult, GhaMatrix,
-    MissingShard, PIPELINE_SCHEMA_VERSION, PipelineError, PipelineMode, PlanManifest,
-    RegimeEmitSummary, RejectedCandidateSummary, ScenarioEmitSummary, ShardAssignment,
-    TrialExecutor, TrialRequest, TuneBundleInventory, canonical_shard_id, infer_runner_arch,
-    normalize_runner_arch, validate_safe_identifier, write_regular_file_nofollow,
+    ClassEmitReport, ClassFitSummary, ClassVerdict, CoverageGap, DEFAULT_CONFIRM_REPLICATES,
+    DEFAULT_GHA_RUNNERS, DEFAULT_MIN_SHARDS_PER_CLASS, DEFAULT_TOP_K, EmitReport, ExpectedShard,
+    FitResult, GhaMatrix, MissingShard, PIPELINE_SCHEMA_VERSION, PipelineError, PipelineMode,
+    PlanManifest, RegimeEmitSummary, RejectedCandidateSummary, ScenarioEmitSummary,
+    ShardAssignment, TrialExecutor, TrialRequest, TuneBundleInventory, canonical_shard_id,
+    infer_runner_arch, normalize_runner_arch, validate_safe_identifier,
+    write_regular_file_nofollow,
 };
 use crate::stats::{
     AbOrder, CandidateEvaluation, CandidateScenarioScore, CpuRequestSample, CrossCheckPolicy,
@@ -87,6 +88,9 @@ pub struct PlanOptions {
     pub min_shards_per_class: usize,
     /// Top-K candidates per host class promoted by `fit` to `confirm`.
     pub top_k: usize,
+    /// Planned maximum paired A/B/B/A replicates per `(candidate, scenario, regime)`
+    /// executed by each confirm shard (default `4`).
+    pub confirm_replicates: usize,
 }
 
 impl Default for PlanOptions {
@@ -107,6 +111,7 @@ impl Default for PlanOptions {
             expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
             min_shards_per_class: DEFAULT_MIN_SHARDS_PER_CLASS,
             top_k: DEFAULT_TOP_K,
+            confirm_replicates: DEFAULT_CONFIRM_REPLICATES,
         }
     }
 }
@@ -146,6 +151,12 @@ pub fn build_plan(
         return Err(PipelineError::InvalidInput {
             field: "top_k".to_owned(),
             reason: "top_k must be >= 1".to_owned(),
+        });
+    }
+    if opts.confirm_replicates == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: "confirm_replicates".to_owned(),
+            reason: "confirm_replicates must be >= 1".to_owned(),
         });
     }
     let runners: Vec<String> = if opts.runners.is_empty() {
@@ -237,6 +248,7 @@ pub fn build_plan(
                 expected_connections: opts.expected_connections,
                 min_shards_per_class: opts.min_shards_per_class,
                 top_k: opts.top_k,
+                confirm_replicates: opts.confirm_replicates,
             };
             manifest.validate()?;
             Ok(manifest)
@@ -302,6 +314,7 @@ pub fn build_plan(
                 expected_connections: opts.expected_connections,
                 min_shards_per_class: opts.min_shards_per_class,
                 top_k: opts.top_k,
+                confirm_replicates: opts.confirm_replicates,
             };
             manifest.validate()?;
             Ok(manifest)
@@ -335,7 +348,9 @@ fn build_expected_shards(
 /// Construct a valid minimal Schema v2 base [`Profile`] with a `[network]`
 /// envelope derived from the widest configured WAN scenario (so `bdp`
 /// expressions in `[space.*]` always resolve cleanly even when no base
-/// `profile.toml` was supplied).
+/// `profile.toml` was supplied) and an untuned `[runtime.main]` section so
+/// services using `#[tokio_tune::main]` can always boot even when no runtime
+/// knobs are searched.
 #[must_use]
 pub fn default_base_profile_for_harness(harness: &HarnessConfig) -> Profile {
     let mut max_rtt = Duration::from_millis(80);
@@ -351,6 +366,9 @@ pub fn default_base_profile_for_harness(harness: &HarnessConfig) -> Profile {
             }
         }
     }
+    let mut runtime = BTreeMap::new();
+    runtime.insert("main".to_owned(), RuntimeConfig::default());
+
     Profile {
         schema_version: SUPPORTED_SCHEMA_VERSION,
         meta: None,
@@ -358,11 +376,101 @@ pub fn default_base_profile_for_harness(harness: &HarnessConfig) -> Profile {
             target_rtt: DurationSpec::new(max_rtt),
             target_bandwidth: Bandwidth::from_bits_per_sec(target_bw_bps),
         }),
-        runtime: BTreeMap::new(),
+        runtime,
         socket: BTreeMap::new(),
         quinn: BTreeMap::new(),
         h2: BTreeMap::new(),
         http1: BTreeMap::new(),
+    }
+}
+
+/// Materialize an explicit untuned defaults Schema v2 [`Profile`] for baseline
+/// calibration and measurement trials.
+///
+/// Services using `#[tokio_tune::main]` (with or without `embed = "..."`) or
+/// `Profile::discover(...)` unconditionally require a valid profile via
+/// `TOKIO_TUNE_PROFILE`: leaving `TOKIO_TUNE_PROFILE` unset causes binaries
+/// without an embedded profile to panic, and causes binaries with an embedded
+/// profile to measure their embedded tuning settings instead of untuned
+/// defaults. This helper emits every section expected by `template` and
+/// `harness.space` (falling back to `[runtime.main]` if no runtime sections are
+/// declared), preserving only non-tunable structural wiring (`runtime.<n>.flavor`
+/// and `quinn.<n>.socket`) while clearing every tuning knob and stripping all
+/// `[[...when]]` overrides.
+#[must_use]
+pub fn baseline_defaults_profile(template: &Profile, harness: &HarnessConfig) -> Profile {
+    let fallback = default_base_profile_for_harness(harness);
+    let mut runtime = BTreeMap::new();
+    for (name, rt) in &template.runtime {
+        runtime.insert(
+            name.clone(),
+            RuntimeConfig {
+                flavor: rt.flavor,
+                ..RuntimeConfig::default()
+            },
+        );
+    }
+    for name in harness.space.tokio.keys() {
+        runtime.entry(name.clone()).or_default();
+    }
+    if runtime.is_empty() {
+        runtime.insert("main".to_owned(), RuntimeConfig::default());
+    }
+
+    let mut socket = BTreeMap::new();
+    for name in template.socket.keys() {
+        socket.insert(name.clone(), SocketConfig::default());
+    }
+    for name in harness.space.socket.keys() {
+        socket.entry(name.clone()).or_default();
+    }
+
+    let mut quinn = BTreeMap::new();
+    for (name, q) in &template.quinn {
+        let structural_socket = q
+            .socket
+            .clone()
+            .or_else(|| q.when.iter().find_map(|ov| ov.socket.clone()));
+        if let Some(ref sock_name) = structural_socket {
+            socket.entry(sock_name.clone()).or_default();
+        }
+        quinn.insert(
+            name.clone(),
+            QuinnConfig {
+                socket: structural_socket,
+                ..QuinnConfig::default()
+            },
+        );
+    }
+    for name in harness.space.quinn.keys() {
+        quinn.entry(name.clone()).or_default();
+    }
+
+    let mut h2 = BTreeMap::new();
+    for name in template.h2.keys() {
+        h2.insert(name.clone(), H2Config::default());
+    }
+    for name in harness.space.h2.keys() {
+        h2.entry(name.clone()).or_default();
+    }
+
+    let mut http1 = BTreeMap::new();
+    for name in template.http1.keys() {
+        http1.insert(name.clone(), Http1Config::default());
+    }
+    for name in harness.space.http1.keys() {
+        http1.entry(name.clone()).or_default();
+    }
+
+    Profile {
+        schema_version: SUPPORTED_SCHEMA_VERSION,
+        meta: None,
+        network: template.network.or(fallback.network),
+        runtime,
+        socket,
+        quinn,
+        h2,
+        http1,
     }
 }
 
@@ -496,6 +604,7 @@ pub fn run_explore<E: TrialExecutor>(
     let host_page_size = executor.page_size_bytes();
 
     let base_profile = load_base_profile_optional(opts.base_profile.as_deref(), plan, harness)?;
+    let baseline_profile = baseline_defaults_profile(&base_profile, harness);
 
     // Pin and truncate `out_path` cleanly before starting trials so retrying
     // an interrupted shard never duplicates records into `fit`.
@@ -519,6 +628,7 @@ pub fn run_explore<E: TrialExecutor>(
             plan,
             scen,
             &shard_id,
+            &baseline_profile,
             opts.duration,
             opts.warmup,
             opts.initial_rate_rps,
@@ -544,7 +654,7 @@ pub fn run_explore<E: TrialExecutor>(
                 warmup: opts.warmup,
                 pair_index: None,
                 ab_order: None,
-                profile: None,
+                profile: Some(baseline_profile.clone()),
                 sysctls: BTreeMap::new(),
                 qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
                 expected_connections: plan.expected_connections,
@@ -626,6 +736,7 @@ fn calibrate_or_use_fixed_knee<E: TrialExecutor>(
     plan: &PlanManifest,
     scen: &ScenarioConfig,
     shard_id: &str,
+    baseline_profile: &Profile,
     duration: Duration,
     warmup: Duration,
     initial_rate_rps: f64,
@@ -663,7 +774,7 @@ fn calibrate_or_use_fixed_knee<E: TrialExecutor>(
             warmup,
             pair_index: None,
             ab_order: None,
-            profile: None,
+            profile: Some(baseline_profile.clone()),
             sysctls: BTreeMap::new(),
             qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
             expected_connections: plan.expected_connections,
@@ -2243,10 +2354,13 @@ pub fn run_confirm<E: TrialExecutor>(
             ),
         });
     }
-    if opts.replicates == 0 {
+    if opts.replicates == 0 || opts.replicates > plan.confirm_replicates {
         return Err(PipelineError::InvalidInput {
             field: "replicates".to_owned(),
-            reason: "replicates must be >= 1".to_owned(),
+            reason: format!(
+                "replicates must be in 1..={} (matching plan.confirm_replicates), got {}",
+                plan.confirm_replicates, opts.replicates
+            ),
         });
     }
 
@@ -2261,7 +2375,7 @@ pub fn run_confirm<E: TrialExecutor>(
     let host_class = host_fp.class_id();
     let host_page_size = executor.page_size_bytes();
 
-    let (prepared, used_global_fallback) = match plan.mode {
+    let (prepared, baseline_profile, used_global_fallback) = match plan.mode {
         PipelineMode::Verify => {
             if fit.is_some() {
                 return Err(PipelineError::ModeViolation {
@@ -2270,6 +2384,7 @@ pub fn run_confirm<E: TrialExecutor>(
             }
             let (committed_path, committed) =
                 load_and_verify_committed_profile(opts.profile_path.as_deref(), plan)?;
+            let baseline_profile = baseline_defaults_profile(&committed, harness);
             let committed_searched = load_committed_searched_sysctls(
                 &committed_path,
                 &host_class,
@@ -2296,6 +2411,7 @@ pub fn run_confirm<E: TrialExecutor>(
                     qdisc: committed_qdisc,
                     knobs: BTreeMap::new(),
                 }],
+                baseline_profile,
                 false,
             )
         }
@@ -2323,6 +2439,7 @@ pub fn run_confirm<E: TrialExecutor>(
             verify_fit_candidates_against_plan(fit_res, plan)?;
             let base_profile =
                 load_base_profile_optional(opts.profile_path.as_deref(), plan, harness)?;
+            let baseline_profile = baseline_defaults_profile(&base_profile, harness);
             let (specs, fallback): (Vec<CandidateSpec>, bool) =
                 match fit_res.per_class.get(&host_class) {
                     Some(cls) if !cls.top_k.is_empty() => (
@@ -2359,7 +2476,7 @@ pub fn run_confirm<E: TrialExecutor>(
                     knobs: spec.knobs,
                 });
             }
-            (list, fallback)
+            (list, baseline_profile, fallback)
         }
     };
 
@@ -2372,7 +2489,6 @@ pub fn run_confirm<E: TrialExecutor>(
 
     let mut calibrated_knees = BTreeMap::new();
     let mut records = Vec::new();
-    let pairs_per_shard = prepared.len() * opts.replicates;
     const FIXED_REGIMES: [Regime; 4] = [
         Regime::Idle,
         Regime::Moderate,
@@ -2386,6 +2502,7 @@ pub fn run_confirm<E: TrialExecutor>(
             plan,
             scen,
             &shard_id,
+            &baseline_profile,
             opts.duration,
             opts.warmup,
             opts.initial_rate_rps,
@@ -2398,10 +2515,17 @@ pub fn run_confirm<E: TrialExecutor>(
 
         for (cand_idx, cand) in prepared.iter().enumerate() {
             for rep in 0..opts.replicates {
-                // Globally unique pair index across shards and candidates so
-                // every candidate replicate pairs with its exact adjacent
-                // baseline block without collisions when shards merge.
-                let pair_index = opts.shard * pairs_per_shard + cand_idx * opts.replicates + rep;
+                // Shard-local pair index in `0 .. prepared.len() * plan.confirm_replicates`
+                // so every candidate replicate pairs strictly with its exact adjacent
+                // baseline block within `(scenario, regime, shard_id)` and `emit` can
+                // enforce tight per-shard index and replicate-count caps from `plan.json`.
+                let pair_index = cand_idx
+                    .checked_mul(plan.confirm_replicates)
+                    .and_then(|base| base.checked_add(rep))
+                    .ok_or_else(|| PipelineError::InvalidInput {
+                        field: "replicates".to_owned(),
+                        reason: "confirm pair_index arithmetic overflow".to_owned(),
+                    })?;
                 let ab_order = if rep % 2 == 0 {
                     AbOrder::Ab
                 } else {
@@ -2422,7 +2546,7 @@ pub fn run_confirm<E: TrialExecutor>(
                         warmup: opts.warmup,
                         pair_index: Some(pair_index),
                         ab_order: Some(ab_order),
-                        profile: None,
+                        profile: Some(baseline_profile.clone()),
                         sysctls: BTreeMap::new(),
                         qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
                         expected_connections: plan.expected_connections,
@@ -2498,11 +2622,11 @@ pub fn run_confirm<E: TrialExecutor>(
                                     warmup: opts.warmup,
                                     pair_index: Some(pair_index),
                                     ab_order: Some(ab_order),
-                                    profile: if is_base {
-                                        None
+                                    profile: Some(if is_base {
+                                        baseline_profile.clone()
                                     } else {
-                                        Some(cand.profile.clone())
-                                    },
+                                        cand.profile.clone()
+                                    }),
                                     sysctls: if is_base {
                                         BTreeMap::new()
                                     } else {
@@ -2915,6 +3039,84 @@ pub fn run_emit(
                     ));
                 }
 
+                // Cap every shard's committed records (valid + discarded) to
+                // `plan.confirm_replicates` and shard-local `pair_index < plan.confirm_replicates`
+                // so a compromised shard cannot inject extra pairs to outweigh honest shards.
+                let max_replicates = plan.confirm_replicates;
+                let max_pair_index = max_replicates;
+                let mut seen_committed_all = BTreeSet::new();
+                let mut committed_per_shard: BTreeMap<(&str, Regime, &str), usize> =
+                    BTreeMap::new();
+                let mut seen_baseline_in_range = BTreeSet::new();
+                for &rec in class_records {
+                    if rec.is_baseline || rec.candidate_id == BASELINE_CANDIDATE_ID {
+                        if let Some(pair_idx) = rec.pair_index
+                            && pair_idx < max_pair_index
+                        {
+                            let key = (
+                                rec.scenario.as_str(),
+                                rec.regime,
+                                rec.shard_id.as_str(),
+                                pair_idx,
+                            );
+                            if !seen_baseline_in_range.insert(key) {
+                                return Err(PipelineError::Integrity {
+                                    reason: format!(
+                                        "duplicate baseline pair ({}, {:?}, {}, pair_index={pair_idx})",
+                                        rec.scenario, rec.regime, rec.shard_id
+                                    ),
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    if rec.candidate_id != COMMITTED_CANDIDATE_ID {
+                        continue;
+                    }
+                    let Some(pair_idx) = rec.pair_index else {
+                        return Err(PipelineError::Integrity {
+                            reason: format!(
+                                "confirm record for candidate `{COMMITTED_CANDIDATE_ID}` in shard `{}` is missing pair_index",
+                                rec.shard_id
+                            ),
+                        });
+                    };
+                    if pair_idx >= max_pair_index {
+                        return Err(PipelineError::Integrity {
+                            reason: format!(
+                                "confirm record for candidate `{COMMITTED_CANDIDATE_ID}` in shard `{}` has out-of-range pair_index {pair_idx} (expected < {max_pair_index} from plan.confirm_replicates={max_replicates})",
+                                rec.shard_id
+                            ),
+                        });
+                    }
+                    let key = (
+                        rec.scenario.as_str(),
+                        rec.regime,
+                        rec.shard_id.as_str(),
+                        pair_idx,
+                    );
+                    if !seen_committed_all.insert(key) {
+                        return Err(PipelineError::Integrity {
+                            reason: format!(
+                                "duplicate confirm pair for candidate `{COMMITTED_CANDIDATE_ID}` ({}, {:?}, {}, pair_index={pair_idx})",
+                                rec.scenario, rec.regime, rec.shard_id
+                            ),
+                        });
+                    }
+                    let count = committed_per_shard
+                        .entry((rec.scenario.as_str(), rec.regime, rec.shard_id.as_str()))
+                        .or_insert(0);
+                    *count += 1;
+                    if *count > max_replicates {
+                        return Err(PipelineError::Integrity {
+                            reason: format!(
+                                "shard `{}` supplied {count} confirm records for candidate `{COMMITTED_CANDIDATE_ID}` ({}, {:?}), exceeding planned confirm_replicates cap ({max_replicates})",
+                                rec.shard_id, rec.scenario, rec.regime
+                            ),
+                        });
+                    }
+                }
+
                 let committed_recs = cand_records_by_id
                     .get(COMMITTED_CANDIDATE_ID)
                     .map(Vec::as_slice)
@@ -2927,6 +3129,8 @@ pub fn run_emit(
                     BTreeMap::new(),
                     &baseline_index,
                     committed_recs,
+                    max_replicates,
+                    max_pair_index,
                 )?;
 
                 for note in &eval.notes {
@@ -3039,6 +3243,114 @@ pub fn run_emit(
                         .collect(),
                 };
 
+                // Enforce tight per-shard pair_index bounds and replicate-count caps
+                // across ALL confirm records (valid + discarded) using plan.confirm_replicates.
+                let max_replicates = plan.confirm_replicates;
+                let max_candidates_per_shard = authorized_for_class.len().max(1);
+                let max_pair_index = max_candidates_per_shard.saturating_mul(max_replicates);
+                let mut seen_baseline_all = BTreeSet::new();
+                let mut baseline_per_shard: BTreeMap<(&str, Regime, &str), usize> = BTreeMap::new();
+                let mut seen_cand_all = BTreeSet::new();
+                let mut cand_per_shard: BTreeMap<(&str, &str, Regime, &str), usize> =
+                    BTreeMap::new();
+                for &rec in class_records {
+                    let Some(pair_idx) = rec.pair_index else {
+                        return Err(PipelineError::Integrity {
+                            reason: format!(
+                                "confirm record in shard `{}` for candidate `{}` is missing pair_index",
+                                rec.shard_id, rec.candidate_id
+                            ),
+                        });
+                    };
+                    if pair_idx >= max_pair_index {
+                        return Err(PipelineError::Integrity {
+                            reason: format!(
+                                "confirm record in shard `{}` for candidate `{}` has out-of-range pair_index {pair_idx} (expected < {max_pair_index} from {max_candidates_per_shard} authorized candidate(s) × confirm_replicates={max_replicates})",
+                                rec.shard_id, rec.candidate_id
+                            ),
+                        });
+                    }
+                    if rec.is_baseline || rec.candidate_id == BASELINE_CANDIDATE_ID {
+                        let key = (
+                            rec.scenario.as_str(),
+                            rec.regime,
+                            rec.shard_id.as_str(),
+                            pair_idx,
+                        );
+                        if !seen_baseline_all.insert(key) {
+                            return Err(PipelineError::Integrity {
+                                reason: format!(
+                                    "duplicate baseline pair ({}, {:?}, {}, pair_index={pair_idx})",
+                                    rec.scenario, rec.regime, rec.shard_id
+                                ),
+                            });
+                        }
+                        let count = baseline_per_shard
+                            .entry((rec.scenario.as_str(), rec.regime, rec.shard_id.as_str()))
+                            .or_insert(0);
+                        *count += 1;
+                        if *count > max_pair_index {
+                            return Err(PipelineError::Integrity {
+                                reason: format!(
+                                    "shard `{}` supplied {count} baseline confirm records ({}, {:?}), exceeding planned cap ({max_pair_index})",
+                                    rec.shard_id, rec.scenario, rec.regime
+                                ),
+                            });
+                        }
+                    } else {
+                        let Some(&authorized_knobs) =
+                            authorized_for_class.get(rec.candidate_id.as_str())
+                        else {
+                            return Err(PipelineError::Integrity {
+                                reason: format!(
+                                    "unplanned or unauthorized confirm candidate `{}` for host class `{host_class}` (not in matching fit.json top-K)",
+                                    rec.candidate_id
+                                ),
+                            });
+                        };
+                        if !rec.knobs.is_empty() && rec.knobs != *authorized_knobs {
+                            return Err(PipelineError::Integrity {
+                                reason: format!(
+                                    "confirm record for candidate `{}` in shard `{}` has knobs that differ from fit.json/plan.json",
+                                    rec.candidate_id, rec.shard_id
+                                ),
+                            });
+                        }
+                        let key = (
+                            rec.candidate_id.as_str(),
+                            rec.scenario.as_str(),
+                            rec.regime,
+                            rec.shard_id.as_str(),
+                            pair_idx,
+                        );
+                        if !seen_cand_all.insert(key) {
+                            return Err(PipelineError::Integrity {
+                                reason: format!(
+                                    "duplicate confirm pair for candidate `{}` ({}, {:?}, {}, pair_index={pair_idx})",
+                                    rec.candidate_id, rec.scenario, rec.regime, rec.shard_id
+                                ),
+                            });
+                        }
+                        let count = cand_per_shard
+                            .entry((
+                                rec.candidate_id.as_str(),
+                                rec.scenario.as_str(),
+                                rec.regime,
+                                rec.shard_id.as_str(),
+                            ))
+                            .or_insert(0);
+                        *count += 1;
+                        if *count > max_replicates {
+                            return Err(PipelineError::Integrity {
+                                reason: format!(
+                                    "shard `{}` supplied {count} confirm records for candidate `{}` ({}, {:?}), exceeding planned confirm_replicates cap ({max_replicates})",
+                                    rec.shard_id, rec.candidate_id, rec.scenario, rec.regime
+                                ),
+                            });
+                        }
+                    }
+                }
+
                 let mut evaluated: BTreeMap<String, PairedCandidateEvaluation> = BTreeMap::new();
                 let mut rank_inputs = Vec::new();
                 let mut all_have_knee = !cand_records_by_id.is_empty();
@@ -3051,16 +3363,6 @@ pub fn run_emit(
                             ),
                         });
                     };
-                    for &rec in cand_recs {
-                        if !rec.knobs.is_empty() && rec.knobs != *authorized_knobs {
-                            return Err(PipelineError::Integrity {
-                                reason: format!(
-                                    "confirm record for candidate `{cand_id}` in shard `{}` has knobs that differ from fit.json/plan.json",
-                                    rec.shard_id
-                                ),
-                            });
-                        }
-                    }
                     let knobs = authorized_knobs.clone();
                     let eval = evaluate_paired_candidate(
                         harness,
@@ -3070,6 +3372,8 @@ pub fn run_emit(
                         knobs,
                         &baseline_index,
                         cand_recs,
+                        max_replicates,
+                        max_pair_index,
                     )?;
                     for note in &eval.notes {
                         notes.push(format!("{host_class}: {note}"));
@@ -3874,6 +4178,7 @@ fn retire_stale_bundle_files(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_paired_candidate(
     harness: &HarnessConfig,
     required_scenarios: &[String],
@@ -3882,12 +4187,16 @@ fn evaluate_paired_candidate(
     knobs: BTreeMap<String, KnobValue>,
     baseline_index: &BTreeMap<(&str, Regime, &str, usize), &TrialRecord>,
     cand_records: &[&TrialRecord],
+    max_replicates_per_shard: usize,
+    max_pair_index: usize,
 ) -> Result<PairedCandidateEvaluation, PipelineError> {
     // Group candidate records by `(scenario, regime, shard_id, pair_index)`,
-    // rejecting duplicate `(shard_id, pair_index)` within the same shard.
+    // rejecting missing/out-of-range `pair_index`, duplicates, and any shard
+    // exceeding `plan.confirm_replicates` pairs for this candidate.
     let mut cand_by_sr: BTreeMap<(&str, Regime), Vec<(&TrialRecord, &TrialRecord)>> =
         BTreeMap::new();
     let mut seen_cand_pairs = BTreeSet::new();
+    let mut pairs_per_shard: BTreeMap<(&str, Regime, &str), usize> = BTreeMap::new();
 
     for &crec in cand_records {
         let Some(pair_idx) = crec.pair_index else {
@@ -3898,6 +4207,14 @@ fn evaluate_paired_candidate(
                 ),
             });
         };
+        if pair_idx >= max_pair_index {
+            return Err(PipelineError::Integrity {
+                reason: format!(
+                    "confirm record for candidate `{candidate_id}` in shard `{}` has out-of-range pair_index {pair_idx} (expected < {max_pair_index})",
+                    crec.shard_id
+                ),
+            });
+        }
         let key = (
             crec.scenario.as_str(),
             crec.regime,
@@ -3909,6 +4226,18 @@ fn evaluate_paired_candidate(
                 reason: format!(
                     "duplicate confirm pair for candidate `{candidate_id}` ({}, {:?}, {}, pair_index={pair_idx})",
                     crec.scenario, crec.regime, crec.shard_id
+                ),
+            });
+        }
+        let shard_count = pairs_per_shard
+            .entry((crec.scenario.as_str(), crec.regime, crec.shard_id.as_str()))
+            .or_insert(0);
+        *shard_count += 1;
+        if *shard_count > max_replicates_per_shard {
+            return Err(PipelineError::Integrity {
+                reason: format!(
+                    "shard `{}` supplied {shard_count} confirm pairs for candidate `{candidate_id}` ({}, {:?}), exceeding planned confirm_replicates cap ({max_replicates_per_shard})",
+                    crec.shard_id, crec.scenario, crec.regime
                 ),
             });
         }

@@ -53,9 +53,10 @@ pub use sobol::{
 };
 pub use stages::{
     CommittedSearchedSysctls, ConfirmOptions, ConfirmOutcome, EmitOptions, EmitOutcome,
-    ExploreOptions, ExploreOutcome, FitOptions, PlanOptions, build_plan,
-    derive_trial_sysctls_for_profile, load_committed_searched_sysctls, render_emit_report_md,
-    run_confirm, run_emit, run_explore, run_fit, validate_shard_output_path,
+    ExploreOptions, ExploreOutcome, FitOptions, PlanOptions, baseline_defaults_profile, build_plan,
+    default_base_profile_for_harness, derive_trial_sysctls_for_profile,
+    load_committed_searched_sysctls, render_emit_report_md, run_confirm, run_emit, run_explore,
+    run_fit, validate_shard_output_path,
 };
 
 /// Schema version stamped on `plan.json`, `fit.json`, and `emit-report.json`.
@@ -77,6 +78,10 @@ pub const DEFAULT_MIN_SHARDS_PER_CLASS: usize = 3;
 
 /// Default number of top candidates retained per host class by `fit`.
 pub const DEFAULT_TOP_K: usize = 4;
+
+/// Default maximum paired A/B/B/A confirmation replicates per
+/// `(candidate, scenario, regime)` in each confirm shard.
+pub const DEFAULT_CONFIRM_REPLICATES: usize = 4;
 
 /// Pipeline operating mode (`tune` vs `verify`, §9.4 / §9.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +389,11 @@ pub struct PlanManifest {
     /// Top-K candidates per class to promote from `fit` to `confirm` (`tune` mode).
     #[serde(default = "default_top_k")]
     pub top_k: usize,
+    /// Planned maximum paired A/B/B/A replicates per `(candidate, scenario, regime)`
+    /// executed by each confirm shard (default `4`). Enforced in `confirm` and `emit`
+    /// so a single confirm shard cannot inject unbounded extra pairs.
+    #[serde(default = "default_confirm_replicates")]
+    pub confirm_replicates: usize,
 }
 
 const fn default_expected_connections() -> u64 {
@@ -396,6 +406,10 @@ const fn default_min_shards_per_class() -> usize {
 
 const fn default_top_k() -> usize {
     DEFAULT_TOP_K
+}
+
+const fn default_confirm_replicates() -> usize {
+    DEFAULT_CONFIRM_REPLICATES
 }
 
 impl PlanManifest {
@@ -430,6 +444,12 @@ impl PlanManifest {
             return Err(PipelineError::InvalidInput {
                 field: "plan.expected_connections".to_owned(),
                 reason: "expected_connections must be >= 1".to_owned(),
+            });
+        }
+        if self.confirm_replicates == 0 {
+            return Err(PipelineError::InvalidInput {
+                field: "plan.confirm_replicates".to_owned(),
+                reason: "confirm_replicates must be >= 1".to_owned(),
             });
         }
         if self.committed_profile_path.is_some() && self.committed_profile_sha256.is_none() {
@@ -1043,8 +1063,12 @@ pub struct TrialRequest {
     pub pair_index: Option<usize>,
     /// Optional paired A/B order (`Some` in `confirm`).
     pub ab_order: Option<AbOrder>,
-    /// Optional materialized Schema v2 `Profile` to export via `TOKIO_TUNE_PROFILE`
-    /// (`None` for un-tuned baseline).
+    /// Materialized Schema v2 `Profile` to export via `TOKIO_TUNE_PROFILE`.
+    ///
+    /// Both `explore` and `confirm` populate an explicit defaults-only profile
+    /// ([`baseline_defaults_profile`]) on every baseline trial so services using
+    /// `#[tokio_tune::main]` neither panic on missing `TOKIO_TUNE_PROFILE` nor
+    /// fall back to an embedded tuned profile.
     pub profile: Option<Profile>,
     /// Candidate sysctls (excluding `net.core.default_qdisc`).
     pub sysctls: BTreeMap<String, String>,
@@ -1213,6 +1237,11 @@ impl TrialExecutor for LocalNetnsExecutor<'_, SystemCommandRunner> {
     ) -> Result<TrialRecord, PipelineError> {
         let temp_profile = match req.profile.as_ref() {
             Some(p) => Some(TempProfileFile::write(p)?),
+            None if req.is_baseline => {
+                let base = default_base_profile_for_harness(harness);
+                let defaults = baseline_defaults_profile(&base, harness);
+                Some(TempProfileFile::write(&defaults)?)
+            }
             None => None,
         };
         let effective_sysctls = if !req.is_baseline
@@ -1311,6 +1340,7 @@ mod tests {
             expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
             min_shards_per_class: DEFAULT_MIN_SHARDS_PER_CLASS,
             top_k: DEFAULT_TOP_K,
+            confirm_replicates: DEFAULT_CONFIRM_REPLICATES,
         }
     }
 
@@ -1365,6 +1395,20 @@ mod tests {
         let mut zero_conns = sample_valid_tune_plan();
         zero_conns.expected_connections = 0;
         assert!(zero_conns.validate().is_err());
+
+        let mut zero_reps = sample_valid_tune_plan();
+        zero_reps.confirm_replicates = 0;
+        assert!(zero_reps.validate().is_err());
+
+        // Legacy schema-v1 plan.json omitting `confirm_replicates` defaults cleanly.
+        let mut legacy_val = serde_json::to_value(sample_valid_tune_plan()).unwrap();
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("confirm_replicates");
+        let parsed_legacy: PlanManifest = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(parsed_legacy.confirm_replicates, DEFAULT_CONFIRM_REPLICATES);
+        parsed_legacy.validate().unwrap();
 
         let mut unpinned_profile = sample_valid_tune_plan();
         unpinned_profile.committed_profile_path = Some(PathBuf::from("profile.toml"));

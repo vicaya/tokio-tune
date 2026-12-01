@@ -8,17 +8,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use semver::Version;
-use tokio_tune::{ByteSize, HostFingerprint, Profile};
+use tokio_tune::{ByteSize, HostFingerprint, Profile, ProfileSource, RuntimeFlavor};
 use tokio_tune_probe::TransportCountersDelta;
 
 use cargo_tokio_tune::cli::{CliError, run_with_args};
 use cargo_tokio_tune::harness_config::{HarnessConfig, KnobDomain, KnobValue, RangeDomain};
 use cargo_tokio_tune::netns_runner::LocalNetnsConfig;
 use cargo_tokio_tune::pipeline::{
-    BASELINE_CANDIDATE_ID, COMMITTED_CANDIDATE_ID, ClassVerdict, ConfirmOptions, EmitOptions,
-    EmitReport, ExploreOptions, FitOptions, FitResult, GhaRunner, GhaRunnerMetadata, PipelineError,
-    PipelineMode, PlanManifest, PlanOptions, SearchDimension, SobolGenerator, TrialExecutor,
-    TrialRequest, apply_knobs_to_profile, build_plan, flatten_search_space, infer_runner_arch,
+    BASELINE_CANDIDATE_ID, COMMITTED_CANDIDATE_ID, ClassVerdict, ConfirmOptions,
+    DEFAULT_CONFIRM_REPLICATES, EmitOptions, EmitReport, ExploreOptions, FitOptions, FitResult,
+    GhaRunner, GhaRunnerMetadata, PipelineError, PipelineMode, PlanManifest, PlanOptions,
+    SearchDimension, SobolGenerator, TrialExecutor, TrialRequest, apply_knobs_to_profile,
+    baseline_defaults_profile, build_plan, flatten_search_space, infer_runner_arch,
     map_unit_to_knob, normalize_runner_arch, run_confirm, run_emit, run_explore, run_fit,
     sample_sobol_design, sha256_hex, synthesize_emitted_profile, validate_safe_identifier,
 };
@@ -8156,6 +8157,699 @@ fn round9_review_invariants_legacy_plan_hash_filter_and_explored_unconfirmed_cla
     assert!(
         intel_cls_conf.exists(),
         "Intel must receive dedicated class-specific sysctl companion"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round10_review_invariants_baseline_defaults_profile_and_per_shard_replicate_caps() {
+    let dir = temp_dir("round10-invariants");
+    let harness = HarnessConfig::from_toml_str(SAMPLE_TUNE_HARNESS).unwrap();
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    let intel = fp_intel();
+    let intel_class = intel.class_id();
+
+    // -------------------------------------------------------------------------
+    // 1. Codex Code P1: Explicit defaults profile materialized for all baseline
+    //    trials (calibration, explore, confirm fixed regimes, and paired knee).
+    // -------------------------------------------------------------------------
+    let tuned_multi_section = r#"
+schema_version = 2
+
+[network]
+target_rtt = "40ms"
+target_bandwidth = "1Gbit"
+
+[runtime.main]
+flavor = "multi_thread"
+worker_threads = "cgroup"
+event_interval = 31
+global_queue_interval = 61
+max_io_events_per_tick = 2048
+
+[[runtime.main.when]]
+match = { arch = "x86_64" }
+event_interval = 15
+
+[runtime.bg]
+flavor = "current_thread"
+event_interval = 127
+
+[socket.quic_public]
+recv_buffer = "8MiB"
+send_buffer = "8MiB"
+reuse_port = true
+
+[quinn.public]
+socket = "quic_public"
+endpoints = 4
+congestion = "bbr"
+receive_window = "bdp * 2"
+send_window = "bdp * 2"
+
+[[quinn.public.when]]
+match = { arch = "x86_64" }
+congestion = "cubic"
+
+[h2.grpc]
+tcp_nodelay = true
+adaptive_window = false
+initial_stream_window = "bdp"
+initial_connection_window = "bdp * 4"
+
+[http1.rest]
+tcp_nodelay = true
+max_buf_size = "1MiB"
+"#;
+    let tuned_prof = Profile::from_toml_str(tuned_multi_section).unwrap();
+    let baseline_prof = baseline_defaults_profile(&tuned_prof, &harness);
+    baseline_prof.validate().unwrap();
+
+    // Every section is present; structural wiring (runtime flavor, quinn.socket)
+    // is preserved, while EVERY tunable field and `when` override is cleared!
+    assert_eq!(
+        baseline_prof.runtime["main"].flavor,
+        Some(RuntimeFlavor::MultiThread)
+    );
+    assert_eq!(baseline_prof.runtime["main"].worker_threads, None);
+    assert_eq!(baseline_prof.runtime["main"].event_interval, None);
+    assert_eq!(baseline_prof.runtime["main"].global_queue_interval, None);
+    assert_eq!(baseline_prof.runtime["main"].max_io_events_per_tick, None);
+    assert!(baseline_prof.runtime["main"].when.is_empty());
+    assert_eq!(
+        baseline_prof.runtime["bg"].flavor,
+        Some(RuntimeFlavor::CurrentThread)
+    );
+    assert_eq!(baseline_prof.runtime["bg"].event_interval, None);
+    assert_eq!(baseline_prof.socket["quic_public"].recv_buffer, None);
+    assert_eq!(baseline_prof.socket["quic_public"].send_buffer, None);
+    assert_eq!(baseline_prof.socket["quic_public"].reuse_port, None);
+    assert_eq!(
+        baseline_prof.quinn["public"].socket.as_deref(),
+        Some("quic_public")
+    );
+    assert_eq!(baseline_prof.quinn["public"].endpoints, None);
+    assert_eq!(baseline_prof.quinn["public"].congestion, None);
+    assert_eq!(baseline_prof.quinn["public"].receive_window, None);
+    assert!(baseline_prof.quinn["public"].when.is_empty());
+    assert_eq!(baseline_prof.h2["grpc"].tcp_nodelay, None);
+    assert_eq!(baseline_prof.h2["grpc"].initial_stream_window, None);
+    assert_eq!(baseline_prof.http1["rest"].tcp_nodelay, None);
+    assert_eq!(baseline_prof.http1["rest"].max_buf_size, None);
+
+    // Serialize baseline defaults profile to disk and prove `Profile::discover`
+    // loads it via `TOKIO_TUNE_PROFILE` (both with `embedded = None`, preventing
+    // `#[tokio_tune::main]` startup panics, and with `embedded = Some(tuned)`,
+    // overriding embedded tuned settings with defaults!) and builds runtime `main`.
+    let baseline_file = dir.join("baseline-defaults.toml");
+    fs::write(
+        &baseline_file,
+        toml::to_string_pretty(&baseline_prof).unwrap(),
+    )
+    .unwrap();
+    let (disc_no_embed, src_no_embed) = Profile::discover_with_env(
+        |k| (k == tokio_tune::ENV_PROFILE_PATH).then(|| baseline_file.as_os_str().to_os_string()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(src_no_embed, ProfileSource::EnvPath(baseline_file.clone()));
+    assert_eq!(disc_no_embed.runtime["main"].event_interval, None);
+    let _rt = disc_no_embed.build_runtime("main").unwrap();
+
+    let (disc_with_embed, src_with_embed) = Profile::discover_with_env(
+        |k| (k == tokio_tune::ENV_PROFILE_PATH).then(|| baseline_file.as_os_str().to_os_string()),
+        Some(tuned_multi_section),
+    )
+    .unwrap();
+    assert_eq!(
+        src_with_embed,
+        ProfileSource::EnvPath(baseline_file.clone())
+    );
+    assert_eq!(
+        disc_with_embed.runtime["main"].event_interval, None,
+        "TOKIO_TUNE_PROFILE baseline defaults must override embedded tuned profile"
+    );
+    assert_eq!(disc_with_embed.quinn["public"].congestion, None);
+
+    // Capture all TrialRequests emitted across calibration, explore, confirm (tune + verify)
+    // and paired knee trials, verifying EVERY baseline trial carries an explicit untuned profile.
+    struct BaselineCaptureExec {
+        inner: SyntheticExecutor,
+        baseline_profiles: Vec<(Regime, Option<Profile>)>,
+    }
+    impl TrialExecutor for BaselineCaptureExec {
+        fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
+            self.inner.fingerprint()
+        }
+        fn page_size_bytes(&self) -> Option<u64> {
+            self.inner.page_size_bytes()
+        }
+        fn execute_trial(
+            &mut self,
+            harness: &HarnessConfig,
+            req: &TrialRequest,
+        ) -> Result<TrialRecord, PipelineError> {
+            if req.is_baseline {
+                self.baseline_profiles
+                    .push((req.regime, req.profile.clone()));
+            }
+            self.inner.execute_trial(harness, req)
+        }
+    }
+
+    let tuned_path = dir.join("tuned-profile.toml");
+    fs::write(&tuned_path, tuned_multi_section).unwrap();
+
+    // 1a. Explore WITHOUT `--profile` (live calibration + fixed regimes).
+    let no_prof_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r10-noprof".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            points: Some(2),
+            seed: 5,
+            profile_path: None,
+            min_shards_per_class: 1,
+            top_k: 2,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let mut cap_noprof = BaselineCaptureExec {
+        inner: SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneAlwaysImprove),
+        baseline_profiles: Vec::new(),
+    };
+    let _ = run_explore(
+        &harness,
+        &no_prof_plan,
+        &ExploreOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            initial_rate_rps: 500.0,
+            max_rate_rps: 2_000.0,
+            ..ExploreOptions::default()
+        },
+        &mut cap_noprof,
+    )
+    .unwrap();
+    assert!(
+        cap_noprof
+            .baseline_profiles
+            .iter()
+            .any(|(r, _)| *r == Regime::Knee),
+        "live calibration must execute Regime::Knee baseline probes"
+    );
+    assert!(
+        cap_noprof
+            .baseline_profiles
+            .iter()
+            .any(|(r, _)| *r == Regime::Peak),
+        "explore must execute fixed-regime baseline probes"
+    );
+    for (regime, prof_opt) in &cap_noprof.baseline_profiles {
+        let p = prof_opt.as_ref().unwrap_or_else(|| {
+            panic!("baseline trial ({regime:?}) without --profile must still materialize explicit defaults profile")
+        });
+        assert!(
+            p.runtime.contains_key("main"),
+            "baseline profile must contain [runtime.main]"
+        );
+        assert_eq!(p.runtime["main"].event_interval, None);
+    }
+
+    // 1b. Confirm in Verify mode WITH committed multi-section profile + live calibration + measure_knee.
+    let v_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r10-verify-base".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(tuned_path.clone()),
+            min_shards_per_class: 1,
+            confirm_replicates: 2,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let mut cap_verify = BaselineCaptureExec {
+        inner: SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyPass),
+        baseline_profiles: Vec::new(),
+    };
+    let _ = run_confirm(
+        &harness,
+        &v_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 2,
+            profile_path: Some(tuned_path.clone()),
+            initial_rate_rps: 500.0,
+            max_rate_rps: 2_000.0,
+            measure_knee: true,
+            ..ConfirmOptions::default()
+        },
+        &mut cap_verify,
+    )
+    .unwrap();
+    assert!(
+        cap_verify
+            .baseline_profiles
+            .iter()
+            .any(|(r, _)| *r == Regime::Knee)
+    );
+    for (regime, prof_opt) in &cap_verify.baseline_profiles {
+        let p = prof_opt.as_ref().unwrap_or_else(|| {
+            panic!("verify baseline trial ({regime:?}) must materialize explicit defaults profile")
+        });
+        assert_eq!(p.runtime["main"].event_interval, None);
+        assert!(p.runtime["main"].when.is_empty());
+        assert_eq!(p.quinn["public"].socket.as_deref(), Some("quic_public"));
+        assert_eq!(p.quinn["public"].congestion, None);
+        assert_eq!(p.socket["quic_public"].recv_buffer, None);
+        assert_eq!(p.h2["grpc"].tcp_nodelay, None);
+        assert_eq!(p.http1["rest"].max_buf_size, None);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Codex Security P2: Persist `confirm_replicates` in `plan.json` and
+    //    enforce strict per-shard replicate count caps & pair_index bounds.
+    // -------------------------------------------------------------------------
+
+    // 2a. Plan validation rejects confirm_replicates == 0; CLI plan persists it,
+    //     CLI confirm inherits it when omitted, and rejects > plan.confirm_replicates.
+    assert!(matches!(
+        build_plan(
+            &harness,
+            &PlanOptions {
+                mode: PipelineMode::Verify,
+                run_id: "r10-bad-rep".to_owned(),
+                shards: 1,
+                runners: vec!["ubuntu-24.04".to_owned()],
+                profile_path: Some(tuned_path.clone()),
+                confirm_replicates: 0,
+                ..PlanOptions::default()
+            }
+        ),
+        Err(PipelineError::InvalidInput { ref field, .. }) if field == "confirm_replicates"
+    ));
+
+    let cli_plan_path = dir.join("cli-plan-rep3.json");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "plan",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--mode",
+            "verify",
+            "--run-id",
+            "r10-cli-rep3",
+            "--shards",
+            "2",
+            "--runner",
+            "ubuntu-24.04",
+            "--profile",
+            tuned_path.to_str().unwrap(),
+            "--confirm-replicates",
+            "3",
+            "-o",
+            cli_plan_path.to_str().unwrap(),
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let cli_plan = PlanManifest::from_file(&cli_plan_path).unwrap();
+    assert_eq!(cli_plan.confirm_replicates, 3);
+
+    // Confirm dry-run omits `--replicates` -> inherits 3 from plan.json.
+    out.clear();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "confirm",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            cli_plan_path.to_str().unwrap(),
+            "--shard",
+            "0",
+            "--runner-arch",
+            "X64",
+            "--dry-run",
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let dry_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(dry_json["replicates"].as_u64(), Some(3));
+
+    // Confirm CLI rejects `--replicates 4` when plan.confirm_replicates == 3.
+    out.clear();
+    let over_cli = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "confirm",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            cli_plan_path.to_str().unwrap(),
+            "--shard",
+            "0",
+            "--runner-arch",
+            "X64",
+            "--replicates",
+            "4",
+            "--dry-run",
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert!(
+        matches!(
+            over_cli,
+            Err(CliError::Pipeline(PipelineError::InvalidInput { ref field, .. }))
+                if field == "replicates"
+        ),
+        "confirm CLI must reject replicates > plan.confirm_replicates: {over_cli:?}"
+    );
+
+    // Direct run_confirm also rejects opts.replicates > plan.confirm_replicates.
+    let mut exec_over = SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyPass);
+    assert!(matches!(
+        run_confirm(
+            &harness,
+            &cli_plan,
+            None,
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                profile_path: Some(tuned_path.clone()),
+                ..ConfirmOptions::default()
+            },
+            &mut exec_over,
+        ),
+        Err(PipelineError::InvalidInput { ref field, .. }) if field == "replicates"
+    ));
+
+    // 2b. Verify mode attack: 2 honest regressing shards (`shard-1`, `shard-2`, 4 pairs each)
+    //     + 1 compromised shard (`shard-0`) trying to flood 24 clean pairs (`pair_index = 0..24`)
+    //     to statistically outweigh the honest regressing shards -> MUST fail closed with Integrity!
+    let verify_cap_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r10-verify-flood".to_owned(),
+            shards: 3,
+            confirm_shards: Some(3),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(tuned_path.clone()),
+            min_shards_per_class: 3,
+            confirm_replicates: DEFAULT_CONFIRM_REPLICATES,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let vf_dir = dir.join("verify-flood-confirm");
+    fs::create_dir_all(&vf_dir).unwrap();
+    for shard in [1usize, 2] {
+        let mut honest_reg = SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyRegress);
+        run_confirm(
+            &harness,
+            &verify_cap_plan,
+            None,
+            &ConfirmOptions {
+                shard,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                profile_path: Some(tuned_path.clone()),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(vf_dir.join(format!("confirm-{shard}-X64.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut honest_reg,
+        )
+        .unwrap();
+    }
+    // Compromised shard-0 fabricates 24 clean passing pairs (pair_index = 0..24).
+    let evil_s0 = vf_dir.join("confirm-0-X64.jsonl");
+    let mut evil_exec = SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyPass);
+    for scen in ["lan", "cross_region"] {
+        for pair_idx in 0..24usize {
+            let order = if pair_idx.is_multiple_of(2) {
+                AbOrder::Ab
+            } else {
+                AbOrder::Ba
+            };
+            for regime in [
+                Regime::Idle,
+                Regime::Moderate,
+                Regime::Peak,
+                Regime::Overload,
+            ] {
+                for (cid, is_base) in [
+                    (BASELINE_CANDIDATE_ID, true),
+                    (COMMITTED_CANDIDATE_ID, false),
+                ] {
+                    let req = TrialRequest {
+                        run_id: verify_cap_plan.run_id.clone(),
+                        shard_id: "shard-0-X64".to_owned(),
+                        candidate_id: cid.to_owned(),
+                        is_baseline: is_base,
+                        scenario_name: scen.to_owned(),
+                        regime,
+                        offered_rps: 5_000.0,
+                        duration: Duration::from_secs(1),
+                        warmup: Duration::from_millis(100),
+                        pair_index: Some(pair_idx),
+                        ab_order: Some(order),
+                        profile: Some(if is_base {
+                            baseline_prof.clone()
+                        } else {
+                            tuned_prof.clone()
+                        }),
+                        sysctls: BTreeMap::new(),
+                        qdisc: "fq".to_owned(),
+                        expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+                        sysctls_materialized: true,
+                        knobs: BTreeMap::new(),
+                    };
+                    let rec = evil_exec.execute_trial(&harness, &req).unwrap();
+                    append_trial_jsonl(&evil_s0, &rec).unwrap();
+                }
+            }
+        }
+    }
+    let mut vf_emit = EmitOptions::new(PipelineMode::Verify, "api-r10");
+    vf_emit.confirm_dir = Some(vf_dir.clone());
+    vf_emit.profile_path = Some(tuned_path.clone());
+    let vf_err = run_emit(&harness, &verify_cap_plan, &vf_emit);
+    assert!(
+        matches!(vf_err, Err(PipelineError::Integrity { ref reason }) if reason.contains("pair_index") || reason.contains("confirm_replicates")),
+        "compromised shard flooding > confirm_replicates pairs in Verify mode MUST fail closed with Integrity: {vf_err:?}"
+    );
+
+    // 2c. Tune mode attack: 2 authorized candidates (`max_pair_index = 2 * 4 = 8`),
+    //     compromised shard-0 supplies 8 pairs (`pair_index = 0..8`, ALL `< max_pair_index`!)
+    //     for ONE candidate (`cand-000`), trying to outweigh honest shards while staying
+    //     under `max_pair_index` -> MUST fail closed because per-candidate count 8 > 4!
+    let tune_cap_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r10-tune-flood".to_owned(),
+            shards: 1,
+            confirm_shards: Some(3),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            points: Some(4),
+            seed: 9,
+            profile_path: Some(tuned_path.clone()),
+            min_shards_per_class: 3,
+            top_k: 2,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let tf_explore = dir.join("tune-flood-explore");
+    let tf_confirm = dir.join("tune-flood-confirm");
+    fs::create_dir_all(&tf_explore).unwrap();
+    fs::create_dir_all(&tf_confirm).unwrap();
+    let mut tf_exec = SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneAlwaysImprove);
+    run_explore(
+        &harness,
+        &tune_cap_plan,
+        &ExploreOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            base_profile: Some(tuned_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(tf_explore.join("trials-0-X64.jsonl")),
+            ..ExploreOptions::default()
+        },
+        &mut tf_exec,
+    )
+    .unwrap();
+    let tf_fit = run_fit(
+        &harness,
+        &tune_cap_plan,
+        &FitOptions {
+            trials_dir: Some(tf_explore),
+            top_k: Some(2),
+            ..FitOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(tf_fit.per_class[&intel_class].top_k.len(), 2);
+    let tf_fit_path = dir.join("tune-flood-fit.json");
+    tf_fit.write_to_file(&tf_fit_path).unwrap();
+
+    for shard in 0..3usize {
+        run_confirm(
+            &harness,
+            &tune_cap_plan,
+            Some(&tf_fit),
+            &ConfirmOptions {
+                shard,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                profile_path: Some(tuned_path.clone()),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(tf_confirm.join(format!("confirm-{shard}-X64.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut tf_exec,
+        )
+        .unwrap();
+    }
+    // Sanity: clean 3-shard confirm succeeds.
+    let mut tf_emit = EmitOptions::new(PipelineMode::Tune, "api-r10-tune");
+    tf_emit.confirm_dir = Some(tf_confirm.clone());
+    tf_emit.fit_path = Some(tf_fit_path.clone());
+    tf_emit.profile_path = Some(tuned_path.clone());
+    assert!(run_emit(&harness, &tune_cap_plan, &tf_emit).is_ok());
+
+    // Now rewrite shard-0 so `top_cand` gets 5 pairs (`pair_index = 0..5`, ALL `< max_pair_index = 8`!).
+    let top_cand = &tf_fit.per_class[&intel_class].top_k[0].candidate;
+    let tf_s0 = tf_confirm.join("confirm-0-X64.jsonl");
+    let orig_s0_bytes = fs::read(&tf_s0).unwrap();
+    fs::write(&tf_s0, b"").unwrap();
+    for scen in ["lan", "cross_region"] {
+        for pair_idx in 0..5usize {
+            let order = if pair_idx.is_multiple_of(2) {
+                AbOrder::Ab
+            } else {
+                AbOrder::Ba
+            };
+            for regime in [
+                Regime::Idle,
+                Regime::Moderate,
+                Regime::Peak,
+                Regime::Overload,
+            ] {
+                for (cid, is_base, knobs) in [
+                    (BASELINE_CANDIDATE_ID, true, BTreeMap::new()),
+                    (
+                        top_cand.candidate_id.as_str(),
+                        false,
+                        top_cand.knobs.clone(),
+                    ),
+                ] {
+                    let req = TrialRequest {
+                        run_id: tune_cap_plan.run_id.clone(),
+                        shard_id: "shard-0-X64".to_owned(),
+                        candidate_id: cid.to_owned(),
+                        is_baseline: is_base,
+                        scenario_name: scen.to_owned(),
+                        regime,
+                        offered_rps: 5_000.0,
+                        duration: Duration::from_secs(1),
+                        warmup: Duration::from_millis(100),
+                        pair_index: Some(pair_idx),
+                        ab_order: Some(order),
+                        profile: Some(baseline_prof.clone()),
+                        sysctls: BTreeMap::new(),
+                        qdisc: "fq".to_owned(),
+                        expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+                        sysctls_materialized: true,
+                        knobs,
+                    };
+                    let rec = tf_exec.execute_trial(&harness, &req).unwrap();
+                    append_trial_jsonl(&tf_s0, &rec).unwrap();
+                }
+            }
+        }
+    }
+    let tf_over_err = run_emit(&harness, &tune_cap_plan, &tf_emit);
+    assert!(
+        matches!(tf_over_err, Err(PipelineError::Integrity { ref reason }) if reason.contains("confirm_replicates")),
+        "Tune mode MUST reject > confirm_replicates pairs for one candidate even when pair_index < max_pair_index: {tf_over_err:?}"
+    );
+
+    // Restore clean shard-0 and test Regime::Knee flooding (> confirm_replicates knee pairs).
+    fs::write(&tf_s0, &orig_s0_bytes).unwrap();
+    for pair_idx in 0..5usize {
+        let order = if pair_idx.is_multiple_of(2) {
+            AbOrder::Ab
+        } else {
+            AbOrder::Ba
+        };
+        for (cid, is_base, knobs) in [
+            (BASELINE_CANDIDATE_ID, true, BTreeMap::new()),
+            (
+                top_cand.candidate_id.as_str(),
+                false,
+                top_cand.knobs.clone(),
+            ),
+        ] {
+            let req = TrialRequest {
+                run_id: tune_cap_plan.run_id.clone(),
+                shard_id: "shard-0-X64".to_owned(),
+                candidate_id: cid.to_owned(),
+                is_baseline: is_base,
+                scenario_name: "lan".to_owned(),
+                regime: Regime::Knee,
+                offered_rps: 10_000.0,
+                duration: Duration::from_secs(1),
+                warmup: Duration::from_millis(100),
+                pair_index: Some(pair_idx),
+                ab_order: Some(order),
+                profile: Some(baseline_prof.clone()),
+                sysctls: BTreeMap::new(),
+                qdisc: "fq".to_owned(),
+                expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+                sysctls_materialized: true,
+                knobs,
+            };
+            let rec = tf_exec.execute_trial(&harness, &req).unwrap();
+            append_trial_jsonl(&tf_s0, &rec).unwrap();
+        }
+    }
+    let knee_flood_err = run_emit(&harness, &tune_cap_plan, &tf_emit);
+    assert!(
+        matches!(knee_flood_err, Err(PipelineError::Integrity { ref reason }) if reason.contains("confirm_replicates")),
+        "Regime::Knee flooding beyond confirm_replicates MUST fail closed with Integrity: {knee_flood_err:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);
