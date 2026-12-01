@@ -5032,10 +5032,11 @@ fn paired_sign_test_significantly_lower(samples: &[PairedSample], alpha: f64) ->
 }
 
 /// Returns `true` when a low-load TOST result either establishes two-sided
-/// equivalence (`|diff| < margin`) OR establishes statistically significant
-/// latency improvement (`p_upper < alpha && significantly_lower()`, or an exact
-/// one-sided paired sign test over `n >= 6` pairs when a single heavy-tailed
-/// outlier inflates variance).
+/// equivalence (`|diff| < margin`) OR establishes one-sided non-inferiority
+/// (`p_upper < alpha` with `mean_diff < 0`, i.e. the candidate improved across
+/// the `-margin` bound while staying proven below `+margin` at `1 - alpha`
+/// confidence), OR passes an exact one-sided paired sign test over `n >= 6`
+/// pairs when a single heavy-tailed outlier inflates variance.
 ///
 /// Noisy non-equivalence (`p_upper >= alpha`), insufficient samples, and any
 /// latency regression still fail closed. CPU-burning knobs like `busy_poll`
@@ -5044,11 +5045,7 @@ fn tost_non_inferior(res: &TostResult, samples: &[PairedSample], alpha: f64) -> 
     match res.verdict {
         TostVerdict::Equivalent => true,
         TostVerdict::NotEquivalent => {
-            (res.p_upper < alpha
-                && res
-                    .summary
-                    .as_ref()
-                    .is_some_and(PairedSummary::significantly_lower))
+            (res.p_upper < alpha && res.summary.as_ref().is_some_and(|s| s.mean_diff < 0.0))
                 || paired_sign_test_significantly_lower(samples, alpha)
         }
         TostVerdict::InsufficientSamples => false,

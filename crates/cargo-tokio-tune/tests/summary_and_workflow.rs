@@ -1870,3 +1870,211 @@ fn verify_sign_test_tolerates_single_heavy_tailed_outlier_amid_consistent_low_lo
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn verify_low_load_non_inferiority_accepts_moderate_improvement_and_rejects_noise() {
+    use cargo_tokio_tune::pipeline::{
+        COMMITTED_CANDIDATE_ID, EmitOptions, PlanOptions, build_plan, run_emit,
+    };
+    use tokio_tune_probe::TransportCountersDelta;
+
+    let root = repo_root();
+    let cfg_path = root.join("tuning/ref-server/tokio-tune.toml");
+    let profile_path = root.join("tuning/ref-server/profile.toml");
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let dir = temp_dir("low-load-non-inferior");
+
+    let plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            service: Some("ref-server".to_owned()),
+            run_id: "noninf-1".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            points: None,
+            seed: 0,
+            profile_path: Some(profile_path.clone()),
+            expected_connections: 1_000,
+            min_shards_per_class: 1,
+            top_k: 4,
+            confirm_replicates: 4,
+        },
+    )
+    .unwrap();
+
+    let clean_netns = || {
+        let mut deltas = BTreeMap::new();
+        for key in [
+            "UdpRcvbufErrors",
+            "UdpSndbufErrors",
+            "UdpInErrors",
+            "TcpRetransSegs",
+            "TcpInSegs",
+            "TcpOutSegs",
+        ] {
+            deltas.insert(key.to_owned(), 0);
+        }
+        Some(TransportCountersDelta {
+            before_netns_inode: Some("net:[1]".to_owned()),
+            after_netns_inode: Some("net:[1]".to_owned()),
+            netns_verified: true,
+            netns_mismatch: false,
+            deltas,
+            missing_counters: Vec::new(),
+            regressed_counters: Vec::new(),
+            parse_errors: Vec::new(),
+            complete: true,
+        })
+    };
+
+    let fp = fp_amd();
+
+    // Case 1: Moderate cross_region p99 improvement right across -5% margin
+    // (185ms -> ~175ms, SE ~3ms): p_lower >= alpha (too fast for [-5%, +5%]),
+    // two-sided ci_high slightly > 0, yet p_upper << alpha (proven non-inferior).
+    let win_dir = dir.join("win");
+    fs::create_dir_all(&win_dir).unwrap();
+    let win_file = win_dir.join("confirm-0-X64.jsonl");
+    let win_pairs: [(u64, u64); 4] = [
+        (185_000_000, 173_000_000),
+        (185_000_000, 179_000_000),
+        (185_000_000, 171_000_000),
+        (185_000_000, 181_000_000),
+    ];
+    for scen in ["lan", "cross_region"] {
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            for (pair_idx, &(wb, wc)) in win_pairs.iter().enumerate() {
+                let (base_p99, cand_p99) = match (scen, regime) {
+                    ("cross_region", Regime::Moderate) => (wb, wc),
+                    ("cross_region", _) => (180_000_000, 105_000_000),
+                    _ => (2_200_000, 2_180_000),
+                };
+                let mut base = make_trial(
+                    "shard-0-X64",
+                    "baseline",
+                    true,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    base_p99,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                base.run_id = "noninf-1".to_owned();
+                base.server_netns = clean_netns();
+                base.client_netns = clean_netns();
+
+                let mut cand = make_trial(
+                    "shard-0-X64",
+                    COMMITTED_CANDIDATE_ID,
+                    false,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    cand_p99,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                cand.run_id = "noninf-1".to_owned();
+                cand.server_netns = clean_netns();
+                cand.client_netns = clean_netns();
+
+                append_trial_jsonl(&win_file, &base).unwrap();
+                append_trial_jsonl(&win_file, &cand).unwrap();
+            }
+        }
+    }
+    let mut win_opts = EmitOptions::new(PipelineMode::Verify, "ref-server");
+    win_opts.confirm_files = vec![win_file];
+    win_opts.profile_path = Some(profile_path.clone());
+    let win_out = run_emit(&harness, &plan, &win_opts).unwrap();
+    assert!(
+        win_out.report.overall_passed,
+        "proven non-inferior improvement (p_upper < alpha, mean_diff < 0) must pass:\n{}",
+        win_out.report_markdown
+    );
+
+    // Case 2: Noisy swings (mean_diff < 0 slightly, huge SE => p_upper >= alpha) must still fail closed.
+    let noisy_dir = dir.join("noisy");
+    fs::create_dir_all(&noisy_dir).unwrap();
+    let noisy_file = noisy_dir.join("confirm-0-X64.jsonl");
+    let noisy_pairs: [(u64, u64); 4] = [
+        (185_000_000, 150_000_000),
+        (185_000_000, 225_000_000),
+        (185_000_000, 145_000_000),
+        (185_000_000, 215_000_000),
+    ];
+    for scen in ["lan", "cross_region"] {
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            for (pair_idx, &(nb, nc)) in noisy_pairs.iter().enumerate() {
+                let (base_p99, cand_p99) = match (scen, regime) {
+                    ("cross_region", Regime::Moderate) => (nb, nc),
+                    ("cross_region", _) => (180_000_000, 105_000_000),
+                    _ => (2_200_000, 2_180_000),
+                };
+                let mut base = make_trial(
+                    "shard-0-X64",
+                    "baseline",
+                    true,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    base_p99,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                base.run_id = "noninf-1".to_owned();
+                base.server_netns = clean_netns();
+                base.client_netns = clean_netns();
+
+                let mut cand = make_trial(
+                    "shard-0-X64",
+                    COMMITTED_CANDIDATE_ID,
+                    false,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    cand_p99,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                cand.run_id = "noninf-1".to_owned();
+                cand.server_netns = clean_netns();
+                cand.client_netns = clean_netns();
+
+                append_trial_jsonl(&noisy_file, &base).unwrap();
+                append_trial_jsonl(&noisy_file, &cand).unwrap();
+            }
+        }
+    }
+    let mut noisy_opts = EmitOptions::new(PipelineMode::Verify, "ref-server");
+    noisy_opts.confirm_files = vec![noisy_file];
+    noisy_opts.profile_path = Some(profile_path);
+    let noisy_out = run_emit(&harness, &plan, &noisy_opts).unwrap();
+    assert!(
+        !noisy_out.report.overall_passed,
+        "noisy low-load swings with p_upper >= alpha must still fail closed"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
