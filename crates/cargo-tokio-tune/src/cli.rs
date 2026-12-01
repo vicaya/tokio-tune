@@ -559,6 +559,12 @@ pub struct PlanArgs {
     #[arg(short, long)]
     pub profile: Option<PathBuf>,
 
+    /// Expected concurrent connections used consistently across `explore`,
+    /// `confirm`, and `emit` for `net.ipv4.udp_mem` derivation and HTTP/2 memory
+    /// checks.
+    #[arg(long, default_value_t = DEFAULT_EXPECTED_CONNECTIONS)]
+    pub expected_conns: u64,
+
     /// Minimum distinct shards/runs per host class before reporting a coverage gap.
     #[arg(long, default_value_t = DEFAULT_MIN_SHARDS_PER_CLASS)]
     pub min_shards_per_class: usize,
@@ -812,9 +818,15 @@ pub struct EmitArgs {
     #[arg(long, value_parser = parse_target_kernel)]
     pub target_kernel: Option<Version>,
 
-    /// Expected concurrent connections for `udp_mem` and HTTP/2 memory reports.
-    #[arg(long, default_value_t = DEFAULT_EXPECTED_CONNECTIONS)]
-    pub expected_conns: u64,
+    /// Optional explicit expected concurrent connections (inherits `plan.json`
+    /// `expected_connections` when omitted; must match `plan.json` if specified).
+    #[arg(long)]
+    pub expected_conns: Option<u64>,
+
+    /// Probe live host `/proc/sys` kernel capabilities (available congestion
+    /// control algorithms, kernel version, page size) during §7.2 coherence checks.
+    #[arg(long)]
+    pub check_host: bool,
 
     /// Optional git revision recorded in `[meta]` and report headers.
     #[arg(long)]
@@ -1774,6 +1786,7 @@ fn run_plan_cmd<W: Write>(args: PlanArgs, stdout: &mut W) -> Result<(), CliError
         points: args.points,
         seed: args.seed,
         profile_path: args.profile,
+        expected_connections: args.expected_conns,
         min_shards_per_class: args.min_shards_per_class,
         top_k: args.top_k,
     };
@@ -2127,6 +2140,9 @@ fn run_emit_cmd<W1: Write, W2: Write>(
     opts.k8s_version = args.k8s_version;
     opts.target_kernel = args.target_kernel;
     opts.expected_connections = args.expected_conns;
+    if args.check_host {
+        opts.host_caps = HostKernelCaps::detect();
+    }
     opts.git_rev = args.git_rev;
     opts.workflow_run = args.workflow_run;
     opts.strict_shards = args.strict_shards;

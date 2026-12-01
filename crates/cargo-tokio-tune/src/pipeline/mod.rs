@@ -44,7 +44,7 @@ use crate::provider::{
     ProviderError, ProvisionedNodes, SystemCommandRunner, TopologySpec,
 };
 use crate::stats::{AbOrder, Regime, StatsError, TrialRecord, open_regular_file_nofollow};
-use crate::sysctl::Error as SysctlError;
+use crate::sysctl::{DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError};
 
 pub use sobol::{
     MaterializedCandidate, SearchDimension, SobolGenerator, apply_knobs_to_profile,
@@ -52,8 +52,9 @@ pub use sobol::{
     sha256_hex, synthesize_emitted_profile,
 };
 pub use stages::{
-    ConfirmOptions, ConfirmOutcome, EmitOptions, EmitOutcome, ExploreOptions, ExploreOutcome,
-    FitOptions, PlanOptions, build_plan, derive_trial_sysctls_for_profile, render_emit_report_md,
+    CommittedSearchedSysctls, ConfirmOptions, ConfirmOutcome, EmitOptions, EmitOutcome,
+    ExploreOptions, ExploreOutcome, FitOptions, PlanOptions, build_plan,
+    derive_trial_sysctls_for_profile, load_committed_searched_sysctls, render_emit_report_md,
     run_confirm, run_emit, run_explore, run_fit, validate_shard_output_path,
 };
 
@@ -358,15 +359,30 @@ pub struct PlanManifest {
     /// Optional base or committed `profile.toml` path recorded at plan time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_profile_path: Option<PathBuf>,
-    /// SHA-256 hex digest of the committed `profile.toml` bytes (required in `verify` mode).
+    /// SHA-256 hex digest of the base (`tune`) or committed (`verify`) `profile.toml`
+    /// bytes pinned at plan time (required in `verify` mode and whenever
+    /// `committed_profile_path` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_profile_sha256: Option<String>,
+    /// SHA-256 hex digests of committed companion `sysctl/99-*.conf` files
+    /// alongside `committed_profile_path` (keyed by filename, `verify` mode).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub committed_sysctl_sha256: BTreeMap<String, String>,
+    /// Expected concurrent connections used consistently across `explore`,
+    /// `confirm`, and `emit` for `net.ipv4.udp_mem` derivation and HTTP/2 memory
+    /// checks (§7.1, §7.2).
+    #[serde(default = "default_expected_connections")]
+    pub expected_connections: u64,
     /// Minimum distinct shards/runs per host class before flagging a coverage gap (§9.2).
     #[serde(default = "default_min_shards_per_class")]
     pub min_shards_per_class: usize,
     /// Top-K candidates per class to promote from `fit` to `confirm` (`tune` mode).
     #[serde(default = "default_top_k")]
     pub top_k: usize,
+}
+
+const fn default_expected_connections() -> u64 {
+    DEFAULT_EXPECTED_CONNECTIONS
 }
 
 const fn default_min_shards_per_class() -> usize {
@@ -400,6 +416,20 @@ impl PlanManifest {
             return Err(PipelineError::InvalidInput {
                 field: "plan.runners".to_owned(),
                 reason: "plan must specify at least one runner".to_owned(),
+            });
+        }
+        if self.expected_connections == 0 {
+            return Err(PipelineError::InvalidInput {
+                field: "plan.expected_connections".to_owned(),
+                reason: "expected_connections must be >= 1".to_owned(),
+            });
+        }
+        if self.committed_profile_path.is_some() && self.committed_profile_sha256.is_none() {
+            return Err(PipelineError::InvalidInput {
+                field: "plan.committed_profile_sha256".to_owned(),
+                reason:
+                    "plan recording committed_profile_path must also pin committed_profile_sha256"
+                        .to_owned(),
             });
         }
         match self.mode {
@@ -1012,6 +1042,9 @@ pub struct TrialRequest {
     pub sysctls: BTreeMap<String, String>,
     /// Candidate endpoint qdisc (defaults to `"fq"`).
     pub qdisc: String,
+    /// Expected concurrent connections from `plan.json` used to derive Tier-1
+    /// `net.ipv4.udp_mem` ceilings consistently with `emit`.
+    pub expected_connections: u64,
     /// Flat knob values recorded into `TrialRecord::knobs`.
     pub knobs: BTreeMap<String, KnobValue>,
 }
@@ -1170,6 +1203,7 @@ impl TrialExecutor for LocalNetnsExecutor<'_, SystemCommandRunner> {
                 profile,
                 &host_fp,
                 crate::sysctl::HostKernelCaps::detect_page_size(),
+                req.expected_connections,
                 &req.sysctls,
             )?
         } else {
@@ -1251,6 +1285,8 @@ mod tests {
             }],
             committed_profile_path: None,
             committed_profile_sha256: None,
+            committed_sysctl_sha256: BTreeMap::new(),
+            expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
             min_shards_per_class: DEFAULT_MIN_SHARDS_PER_CLASS,
             top_k: DEFAULT_TOP_K,
         }
@@ -1303,6 +1339,15 @@ mod tests {
         let mut no_runner = sample_valid_tune_plan();
         no_runner.runners.clear();
         assert!(no_runner.validate().is_err());
+
+        let mut zero_conns = sample_valid_tune_plan();
+        zero_conns.expected_connections = 0;
+        assert!(zero_conns.validate().is_err());
+
+        let mut unpinned_profile = sample_valid_tune_plan();
+        unpinned_profile.committed_profile_path = Some(PathBuf::from("profile.toml"));
+        unpinned_profile.committed_profile_sha256 = None;
+        assert!(unpinned_profile.validate().is_err());
 
         let mut no_explore = sample_valid_tune_plan();
         no_explore.explore_shard_count = 0;

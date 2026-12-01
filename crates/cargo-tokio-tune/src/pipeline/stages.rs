@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,9 +16,10 @@ use tokio_tune::{
 use tokio_tune_probe::TransportCountersDelta;
 
 use crate::harness_config::{HarnessConfig, KnobValue, ScenarioConfig};
-use crate::netns_runner::DEFAULT_ENDPOINT_QDISC;
+use crate::netns_runner::{DEFAULT_ENDPOINT_QDISC, validate_qdisc_name};
 use crate::pipeline::sobol::{
-    apply_knobs_to_profile, sample_sobol_design, sha256_hex, synthesize_emitted_profile,
+    ALLOWED_SEARCHED_SYSCTLS, apply_knobs_to_profile, sample_sobol_design, sha256_hex,
+    synthesize_emitted_profile,
 };
 use crate::pipeline::{
     BASELINE_CANDIDATE_ID, COMMITTED_CANDIDATE_ID, CandidateFitScore, CandidateSpec,
@@ -68,6 +70,10 @@ pub struct PlanOptions {
     /// Base profile (`tune` mode, optional) or committed `profile.toml`
     /// (`verify` mode, required).
     pub profile_path: Option<PathBuf>,
+    /// Expected concurrent connections used consistently across `explore`,
+    /// `confirm`, and `emit` for `net.ipv4.udp_mem` derivation and HTTP/2
+    /// userspace memory checks (§7.1, §7.2).
+    pub expected_connections: u64,
     /// Minimum distinct shards per host class before reporting a coverage gap.
     pub min_shards_per_class: usize,
     /// Top-K candidates per host class promoted by `fit` to `confirm`.
@@ -88,6 +94,7 @@ impl Default for PlanOptions {
             points: None,
             seed: 0,
             profile_path: None,
+            expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
             min_shards_per_class: DEFAULT_MIN_SHARDS_PER_CLASS,
             top_k: DEFAULT_TOP_K,
         }
@@ -108,6 +115,12 @@ pub fn build_plan(
         return Err(PipelineError::InvalidInput {
             field: "shards".to_owned(),
             reason: "shards must be >= 1".to_owned(),
+        });
+    }
+    if opts.expected_connections == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: "expected_connections".to_owned(),
+            reason: "expected_connections must be >= 1".to_owned(),
         });
     }
     if opts.min_shards_per_class == 0 {
@@ -169,13 +182,14 @@ pub fn build_plan(
 
     match opts.mode {
         PipelineMode::Verify => {
-            if committed_profile_sha256.is_none() {
+            let Some(ref committed_path) = opts.profile_path else {
                 return Err(PipelineError::InvalidInput {
                     field: "profile".to_owned(),
                     reason: "`plan --mode verify` requires `--profile <committed profile.toml>`"
                         .to_owned(),
                 });
-            }
+            };
+            let committed_sysctl_sha256 = collect_committed_sysctl_hashes(committed_path)?;
             let confirm_shard_count = opts.confirm_shards.unwrap_or(opts.shards);
             if confirm_shard_count == 0 {
                 return Err(PipelineError::InvalidInput {
@@ -204,6 +218,8 @@ pub fn build_plan(
                 expected_confirm_shards,
                 committed_profile_path: opts.profile_path.clone(),
                 committed_profile_sha256,
+                committed_sysctl_sha256,
+                expected_connections: opts.expected_connections,
                 min_shards_per_class: opts.min_shards_per_class,
                 top_k: opts.top_k,
             };
@@ -266,6 +282,8 @@ pub fn build_plan(
                 expected_confirm_shards,
                 committed_profile_path: opts.profile_path.clone(),
                 committed_profile_sha256,
+                committed_sysctl_sha256: BTreeMap::new(),
+                expected_connections: opts.expected_connections,
                 min_shards_per_class: opts.min_shards_per_class,
                 top_k: opts.top_k,
             };
@@ -461,12 +479,7 @@ pub fn run_explore<E: TrialExecutor>(
     let host_class = host_fp.class_id();
     let host_page_size = HostKernelCaps::detect_page_size();
 
-    let base_profile = load_base_profile_optional(
-        opts.base_profile
-            .as_deref()
-            .or(plan.committed_profile_path.as_deref()),
-        harness,
-    )?;
+    let base_profile = load_base_profile_optional(opts.base_profile.as_deref(), plan, harness)?;
 
     // Pin and truncate `out_path` cleanly before starting trials so retrying
     // an interrupted shard never duplicates records into `fit`.
@@ -518,6 +531,7 @@ pub fn run_explore<E: TrialExecutor>(
                 profile: None,
                 sysctls: BTreeMap::new(),
                 qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
+                expected_connections: plan.expected_connections,
                 knobs: BTreeMap::new(),
             };
             let rec = executor.execute_trial(harness, &req)?;
@@ -531,6 +545,7 @@ pub fn run_explore<E: TrialExecutor>(
                 &mat.profile,
                 &host_fp,
                 host_page_size,
+                plan.expected_connections,
                 &mat.sysctls,
             )?;
             let qdisc = mat
@@ -553,6 +568,7 @@ pub fn run_explore<E: TrialExecutor>(
                     profile: Some(mat.profile.clone()),
                     sysctls: effective_sysctls.clone(),
                     qdisc: qdisc.clone(),
+                    expected_connections: plan.expected_connections,
                     knobs: cand.knobs.clone(),
                 };
                 let rec = executor.execute_trial(harness, &req)?;
@@ -628,6 +644,7 @@ fn calibrate_or_use_fixed_knee<E: TrialExecutor>(
             profile: None,
             sysctls: BTreeMap::new(),
             qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
+            expected_connections: plan.expected_connections,
             knobs: BTreeMap::new(),
         };
         let rec = executor.execute_trial(harness, &req).map_err(|e| {
@@ -646,11 +663,43 @@ fn calibrate_or_use_fixed_knee<E: TrialExecutor>(
 }
 
 fn load_base_profile_optional(
-    path: Option<&Path>,
+    explicit_path: Option<&Path>,
+    plan: &PlanManifest,
     harness: &HarnessConfig,
 ) -> Result<Profile, PipelineError> {
-    if let Some(p) = path {
-        Ok(Profile::from_file(p)?)
+    if let Some(ref expected_sha) = plan.committed_profile_sha256 {
+        let path = explicit_path
+            .or(plan.committed_profile_path.as_deref())
+            .ok_or_else(|| PipelineError::Integrity {
+                reason:
+                    "plan.json pins a base profile SHA-256; supply `--profile` matching plan.json"
+                        .to_owned(),
+            })?;
+        let bytes = fs::read(path).map_err(|source| PipelineError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let actual_sha = sha256_hex(&bytes);
+        if &actual_sha != expected_sha {
+            return Err(PipelineError::Integrity {
+                reason: format!(
+                    "base profile {} SHA-256 mismatch against plan.json (expected {expected_sha}, got {actual_sha})",
+                    path.display()
+                ),
+            });
+        }
+        let text = String::from_utf8(bytes).map_err(|e| PipelineError::InvalidInput {
+            field: "profile".to_owned(),
+            reason: format!("base profile {} is not valid UTF-8: {e}", path.display()),
+        })?;
+        Ok(Profile::from_toml_str(&text)?)
+    } else if let Some(p) = explicit_path {
+        Err(PipelineError::Integrity {
+            reason: format!(
+                "plan.json was generated without a base profile; refusing to apply unplanned base profile {}",
+                p.display()
+            ),
+        })
     } else {
         Ok(default_base_profile_for_harness(harness))
     }
@@ -659,7 +708,7 @@ fn load_base_profile_optional(
 fn load_and_verify_committed_profile(
     explicit_path: Option<&Path>,
     plan: &PlanManifest,
-) -> Result<Profile, PipelineError> {
+) -> Result<(PathBuf, Profile), PipelineError> {
     let path = explicit_path
         .or(plan.committed_profile_path.as_deref())
         .ok_or_else(|| PipelineError::InvalidInput {
@@ -688,7 +737,501 @@ fn load_and_verify_committed_profile(
             path.display()
         ),
     })?;
-    Ok(Profile::from_toml_str(&text)?)
+    Ok((path.to_path_buf(), Profile::from_toml_str(&text)?))
+}
+
+/// Searched sysctls and optional endpoint qdisc loaded from a committed bundle's
+/// `sysctl/99-<svc>[.<host_class>].conf` companion file during `verify` mode
+/// (§7.1, §9.6).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommittedSearchedSysctls {
+    /// Selected companion filename (`99-<svc>.<host_class>.conf` or `99-<svc>.conf`).
+    pub source_file: Option<String>,
+    /// Searched sysctls to apply during verification trials (excluding `net.core.default_qdisc`).
+    pub trial_sysctls: BTreeMap<String, String>,
+    /// Optional explicit endpoint qdisc extracted from `net.core.default_qdisc`.
+    pub qdisc: Option<String>,
+    /// Structured searched sysctls for §7.2 coherence verification (`cpu_guard_passed`
+    /// is populated from the observed paired idle CPU guard in `run_emit`).
+    pub searched: SearchedSysctls,
+}
+
+fn bundle_dir_for_profile(profile_path: &Path) -> &Path {
+    match profile_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn read_regular_file_nofollow(path: &Path) -> Result<Vec<u8>, PipelineError> {
+    const MAX_SYSCTL_CONF_BYTES: u64 = 1024 * 1024;
+    let meta = fs::symlink_metadata(path).map_err(|source| PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(PipelineError::Integrity {
+            reason: format!(
+                "refusing to read symlinked or non-regular sysctl companion `{}`",
+                path.display()
+            ),
+        });
+    }
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let mut file = open_opts.open(path).map_err(|source| PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let opened_meta = file.metadata().map_err(|source| PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(PipelineError::Integrity {
+            reason: format!(
+                "refusing to read non-regular sysctl companion `{}`",
+                path.display()
+            ),
+        });
+    }
+    if opened_meta.len() > MAX_SYSCTL_CONF_BYTES {
+        return Err(PipelineError::InvalidInput {
+            field: "sysctl".to_owned(),
+            reason: format!(
+                "committed sysctl companion `{}` exceeds {MAX_SYSCTL_CONF_BYTES}-byte safety limit",
+                path.display()
+            ),
+        });
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(opened_meta.len()).unwrap_or(0));
+    file.read_to_end(&mut buf)
+        .map_err(|source| PipelineError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(buf)
+}
+
+fn read_committed_sysctl_companions(
+    profile_path: &Path,
+) -> Result<BTreeMap<String, Vec<u8>>, PipelineError> {
+    let sysctl_dir = bundle_dir_for_profile(profile_path).join("sysctl");
+    match fs::symlink_metadata(&sysctl_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "committed sysctl directory `{}` must be a real directory (symlinks are refused)",
+                        sysctl_dir.display()
+                    ),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => {
+            return Err(PipelineError::Io {
+                path: sysctl_dir,
+                source,
+            });
+        }
+    }
+
+    let entries = fs::read_dir(&sysctl_dir).map_err(|source| PipelineError::Io {
+        path: sysctl_dir.clone(),
+        source,
+    })?;
+    let mut files = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| PipelineError::Io {
+            path: sysctl_dir.clone(),
+            source,
+        })?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("99-") || !name.ends_with(".conf") {
+            continue;
+        }
+        let bytes = read_regular_file_nofollow(&path)?;
+        files.insert(name.to_owned(), bytes);
+    }
+    Ok(files)
+}
+
+fn collect_committed_sysctl_hashes(
+    profile_path: &Path,
+) -> Result<BTreeMap<String, String>, PipelineError> {
+    let files = read_committed_sysctl_companions(profile_path)?;
+    let mut hashes = BTreeMap::new();
+    for (name, bytes) in files {
+        let text = String::from_utf8(bytes.clone()).map_err(|e| PipelineError::InvalidInput {
+            field: "sysctl".to_owned(),
+            reason: format!("committed sysctl companion `{name}` is not valid UTF-8: {e}"),
+        })?;
+        // Validate every companion file upfront so malformed searched sysctls fail fast during `plan`.
+        let _ = parse_searched_sysctl_conf_str(&name, &text)?;
+        hashes.insert(name, sha256_hex(&bytes));
+    }
+    Ok(hashes)
+}
+
+fn verify_and_read_committed_sysctl_files(
+    profile_path: &Path,
+    expected_hashes: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<u8>>, PipelineError> {
+    let files = read_committed_sysctl_companions(profile_path)?;
+    let mut actual_hashes = BTreeMap::new();
+    for (name, bytes) in &files {
+        actual_hashes.insert(name.clone(), sha256_hex(bytes));
+    }
+
+    // Enforce exact match between on-disk `sysctl/99-*.conf` files and `plan.json`.
+    for (expected_name, expected_sha) in expected_hashes {
+        match actual_hashes.get(expected_name) {
+            Some(actual_sha) if actual_sha == expected_sha => {}
+            Some(actual_sha) => {
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "committed sysctl companion `sysctl/{expected_name}` SHA-256 mismatch against plan.json (expected {expected_sha}, got {actual_sha})"
+                    ),
+                });
+            }
+            None => {
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "committed sysctl companion `sysctl/{expected_name}` pinned in plan.json is missing next to `{}`",
+                        profile_path.display()
+                    ),
+                });
+            }
+        }
+    }
+    for actual_name in actual_hashes.keys() {
+        if !expected_hashes.contains_key(actual_name) {
+            return Err(PipelineError::Integrity {
+                reason: format!(
+                    "unplanned sysctl companion `sysctl/{actual_name}` appeared next to `{}` after plan.json was generated",
+                    profile_path.display()
+                ),
+            });
+        }
+    }
+    Ok(files)
+}
+
+fn select_committed_searched_sysctls(
+    profile_path: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+    host_class: &str,
+    preferred_service: Option<&str>,
+) -> Result<CommittedSearchedSysctls, PipelineError> {
+    if files.is_empty() {
+        return Ok(CommittedSearchedSysctls::default());
+    }
+
+    // Service names are Kubernetes DNS-1123 labels (`[a-z0-9-]`, never containing `.`),
+    // so splitting the `99-<stem>.conf` stem on the first `.` cleanly separates
+    // base `99-<svc>.conf` from class-specific `99-<svc>.<host_class>.conf`.
+    let mut class_matches: Vec<(&str, &str, &[u8])> = Vec::new();
+    let mut base_matches: Vec<(&str, &str, &[u8])> = Vec::new();
+    for (name, bytes) in files {
+        let Some(stem) = name
+            .strip_prefix("99-")
+            .and_then(|s| s.strip_suffix(".conf"))
+        else {
+            continue;
+        };
+        match stem.split_once('.') {
+            Some((svc, cls)) if cls == host_class => {
+                class_matches.push((svc, name.as_str(), bytes.as_slice()));
+            }
+            Some(_) => {}
+            None => {
+                base_matches.push((stem, name.as_str(), bytes.as_slice()));
+            }
+        }
+    }
+
+    fn select_unique_companion<'a>(
+        profile_path: &Path,
+        preferred_service: Option<&str>,
+        candidates: &[(&'a str, &'a str, &'a [u8])],
+        kind: &str,
+    ) -> Result<Option<(&'a str, &'a [u8])>, PipelineError> {
+        match candidates {
+            [] => Ok(None),
+            [(_, name, bytes)] => Ok(Some((*name, *bytes))),
+            many => {
+                if let Some(pref) = preferred_service
+                    && let Some((_, name, bytes)) = many.iter().find(|(svc, _, _)| *svc == pref)
+                {
+                    return Ok(Some((*name, *bytes)));
+                }
+                let names: Vec<&str> = many.iter().map(|(_, n, _)| *n).collect();
+                Err(PipelineError::Integrity {
+                    reason: format!(
+                        "ambiguous committed {kind} sysctl companion files next to `{}`: {}",
+                        profile_path.display(),
+                        names.join(", ")
+                    ),
+                })
+            }
+        }
+    }
+
+    let selected = if let Some(hit) = select_unique_companion(
+        profile_path,
+        preferred_service,
+        &class_matches,
+        &format!("class `{host_class}`"),
+    )? {
+        Some(hit)
+    } else {
+        select_unique_companion(profile_path, preferred_service, &base_matches, "base")?
+    };
+
+    let Some((name, bytes)) = selected else {
+        return Ok(CommittedSearchedSysctls::default());
+    };
+    let text = String::from_utf8(bytes.to_vec()).map_err(|e| PipelineError::InvalidInput {
+        field: "sysctl".to_owned(),
+        reason: format!("committed sysctl companion `{name}` is not valid UTF-8: {e}"),
+    })?;
+    parse_searched_sysctl_conf_str(name, &text)
+}
+
+/// Load and integrity-verify the committed searched sysctls and qdisc for
+/// `host_class` from `<bundle_dir>/sysctl/99-<svc>[.<host_class>].conf`.
+///
+/// Prefers an exact class-specific companion `99-<svc>.<host_class>.conf` when
+/// present, otherwise falls back to the base companion `99-<svc>.conf`.
+/// Verifies every `99-*.conf` file in `sysctl/` against `expected_hashes`
+/// pinned in `plan.json` (failing closed on missing, modified, added, or
+/// symlinked companions).
+pub fn load_committed_searched_sysctls(
+    profile_path: &Path,
+    host_class: &str,
+    preferred_service: Option<&str>,
+    expected_hashes: &BTreeMap<String, String>,
+) -> Result<CommittedSearchedSysctls, PipelineError> {
+    let files = verify_and_read_committed_sysctl_files(profile_path, expected_hashes)?;
+    select_committed_searched_sysctls(profile_path, &files, host_class, preferred_service)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SysctlConfSection {
+    Unspecified,
+    Searched,
+    Baseline,
+    Other,
+}
+
+fn parse_searched_sysctl_conf_str(
+    source_name: &str,
+    text: &str,
+) -> Result<CommittedSearchedSysctls, PipelineError> {
+    let mut section = SysctlConfSection::Unspecified;
+    let mut seen_keys = BTreeSet::new();
+    let mut out = CommittedSearchedSysctls {
+        source_file: Some(source_name.to_owned()),
+        ..CommittedSearchedSysctls::default()
+    };
+
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "# --- searched ---" {
+            section = SysctlConfSection::Searched;
+            continue;
+        }
+        if trimmed == "# --- baseline ---" {
+            section = SysctlConfSection::Baseline;
+            continue;
+        }
+        if trimmed.starts_with("# --- ") && trimmed.ends_with(" ---") {
+            section = SysctlConfSection::Other;
+            continue;
+        }
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            return Err(PipelineError::InvalidInput {
+                field: format!("sysctl.{source_name}"),
+                reason: format!(
+                    "malformed sysctl entry at `{source_name}:{line_no}` (expected `key = value`)"
+                ),
+            });
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+
+        match section {
+            SysctlConfSection::Baseline | SysctlConfSection::Other => continue,
+            SysctlConfSection::Unspecified => {
+                if !ALLOWED_SEARCHED_SYSCTLS.contains(&key) {
+                    continue;
+                }
+            }
+            SysctlConfSection::Searched => {
+                if !ALLOWED_SEARCHED_SYSCTLS.contains(&key) {
+                    return Err(PipelineError::InvalidInput {
+                        field: format!("sysctl.{key}"),
+                        reason: format!(
+                            "searched sysctl `{key}` in `{source_name}:{line_no}` is not in the searchable networking sysctl allowlist ({})",
+                            ALLOWED_SEARCHED_SYSCTLS.join(", ")
+                        ),
+                    });
+                }
+            }
+        }
+
+        if !seen_keys.insert(key.to_owned()) {
+            return Err(PipelineError::InvalidInput {
+                field: format!("sysctl.{key}"),
+                reason: format!("duplicate searched sysctl `{key}` in `{source_name}:{line_no}`"),
+            });
+        }
+
+        match key {
+            "net.core.default_qdisc" => {
+                validate_qdisc_name(val)?;
+                out.qdisc = Some(val.to_owned());
+                out.searched.default_qdisc = Some(VerifiedQdisc {
+                    qdisc: val.to_owned(),
+                    verified_active: true,
+                    observed_packets: Some(1),
+                });
+            }
+            "net.ipv4.tcp_congestion_control" => {
+                if val.is_empty()
+                    || val.len() > 32
+                    || !val
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err(PipelineError::InvalidInput {
+                        field: format!("sysctl.{key}"),
+                        reason: format!(
+                            "invalid TCP congestion control `{val}` in `{source_name}:{line_no}`"
+                        ),
+                    });
+                }
+                out.searched.tcp_congestion_control = Some(val.to_owned());
+                out.trial_sysctls.insert(key.to_owned(), val.to_owned());
+            }
+            "net.ipv4.tcp_notsent_lowat" => {
+                let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
+                    field: format!("sysctl.{key}"),
+                    reason: format!(
+                        "expected u32 integer for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+                    ),
+                })?;
+                out.searched.tcp_notsent_lowat = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.ipv4.tcp_slow_start_after_idle" => {
+                let parsed = parse_conf_u8_flag(key, val, source_name, line_no)?;
+                out.searched.tcp_slow_start_after_idle = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.ipv4.tcp_autocorking" => {
+                let parsed = parse_conf_u8_flag(key, val, source_name, line_no)?;
+                out.searched.tcp_autocorking = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.core.busy_poll" => {
+                let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
+                    field: format!("sysctl.{key}"),
+                    reason: format!(
+                        "expected u32 integer for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+                    ),
+                })?;
+                out.searched.busy_poll = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.core.busy_read" => {
+                let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
+                    field: format!("sysctl.{key}"),
+                    reason: format!(
+                        "expected u32 integer for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+                    ),
+                })?;
+                out.searched.busy_read = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.core.netdev_max_backlog" => {
+                let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
+                    field: format!("sysctl.{key}"),
+                    reason: format!(
+                        "expected positive u32 integer for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+                    ),
+                })?;
+                if parsed == 0 {
+                    return Err(PipelineError::InvalidInput {
+                        field: format!("sysctl.{key}"),
+                        reason: format!("`{key}` in `{source_name}:{line_no}` must be >= 1"),
+                    });
+                }
+                out.searched.netdev_max_backlog = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.core.netdev_budget" => {
+                let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
+                    field: format!("sysctl.{key}"),
+                    reason: format!(
+                        "expected positive u32 integer for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+                    ),
+                })?;
+                if parsed == 0 {
+                    return Err(PipelineError::InvalidInput {
+                        field: format!("sysctl.{key}"),
+                        reason: format!("`{key}` in `{source_name}:{line_no}` must be >= 1"),
+                    });
+                }
+                out.searched.netdev_budget = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            other => {
+                return Err(PipelineError::InvalidInput {
+                    field: format!("sysctl.{other}"),
+                    reason: format!(
+                        "unsupported searched sysctl `{other}` in `{source_name}:{line_no}`"
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_conf_u8_flag(
+    key: &str,
+    val: &str,
+    source_name: &str,
+    line_no: usize,
+) -> Result<u8, PipelineError> {
+    match val {
+        "0" => Ok(0),
+        "1" => Ok(1),
+        _ => Err(PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!(
+                "expected 0 or 1 for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+            ),
+        }),
+    }
 }
 
 // ============================================================================
@@ -1403,19 +1946,30 @@ pub fn run_confirm<E: TrialExecutor>(
                     reason: "`confirm` in verify mode must not accept fit.json; it evaluates only the committed profile.toml".to_owned(),
                 });
             }
-            let committed = load_and_verify_committed_profile(opts.profile_path.as_deref(), plan)?;
+            let (committed_path, committed) =
+                load_and_verify_committed_profile(opts.profile_path.as_deref(), plan)?;
+            let committed_searched = load_committed_searched_sysctls(
+                &committed_path,
+                &host_class,
+                None,
+                &plan.committed_sysctl_sha256,
+            )?;
             let committed_sysctls = derive_trial_sysctls_for_profile(
                 &committed,
                 &host_fp,
                 host_page_size,
-                &BTreeMap::new(),
+                plan.expected_connections,
+                &committed_searched.trial_sysctls,
             )?;
+            let committed_qdisc = committed_searched
+                .qdisc
+                .unwrap_or_else(|| DEFAULT_ENDPOINT_QDISC.to_owned());
             (
                 vec![PreparedConfirmCandidate {
                     candidate_id: COMMITTED_CANDIDATE_ID.to_owned(),
                     profile: committed,
                     sysctls: committed_sysctls,
-                    qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
+                    qdisc: committed_qdisc,
                     knobs: BTreeMap::new(),
                 }],
                 false,
@@ -1443,12 +1997,8 @@ pub fn run_confirm<E: TrialExecutor>(
                 });
             }
             verify_fit_candidates_against_plan(fit_res, plan)?;
-            let base_profile = load_base_profile_optional(
-                opts.profile_path
-                    .as_deref()
-                    .or(plan.committed_profile_path.as_deref()),
-                harness,
-            )?;
+            let base_profile =
+                load_base_profile_optional(opts.profile_path.as_deref(), plan, harness)?;
             let (specs, fallback): (Vec<CandidateSpec>, bool) =
                 match fit_res.per_class.get(&host_class) {
                     Some(cls) if !cls.top_k.is_empty() => (
@@ -1472,6 +2022,7 @@ pub fn run_confirm<E: TrialExecutor>(
                     &mat.profile,
                     &host_fp,
                     host_page_size,
+                    plan.expected_connections,
                     &mat.sysctls,
                 )?;
                 list.push(PreparedConfirmCandidate {
@@ -1550,6 +2101,7 @@ pub fn run_confirm<E: TrialExecutor>(
                         profile: None,
                         sysctls: BTreeMap::new(),
                         qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
+                        expected_connections: plan.expected_connections,
                         knobs: BTreeMap::new(),
                     };
                     let cand_req = TrialRequest {
@@ -1567,6 +2119,7 @@ pub fn run_confirm<E: TrialExecutor>(
                         profile: Some(cand.profile.clone()),
                         sysctls: cand.sysctls.clone(),
                         qdisc: cand.qdisc.clone(),
+                        expected_connections: plan.expected_connections,
                         knobs: cand.knobs.clone(),
                     };
                     match ab_order {
@@ -1634,6 +2187,7 @@ pub fn run_confirm<E: TrialExecutor>(
                                     } else {
                                         cand.qdisc.clone()
                                     },
+                                    expected_connections: plan.expected_connections,
                                     knobs: if is_base {
                                         BTreeMap::new()
                                     } else {
@@ -1733,8 +2287,11 @@ pub struct EmitOptions {
     pub k8s_version: K8sVersion,
     /// Optional explicit target Linux kernel version for off-host sysctl planning.
     pub target_kernel: Option<Version>,
-    /// Expected concurrent connections for `udp_mem` and h2 memory calculations.
-    pub expected_connections: u64,
+    /// Optional explicit expected concurrent connections for `udp_mem` and h2
+    /// memory calculations. When `None`, inherits `plan.expected_connections`;
+    /// when `Some(n)`, must match `plan.expected_connections` so emitted limits
+    /// match what confirmation measured.
+    pub expected_connections: Option<u64>,
     /// Optional host kernel capabilities for §7.2 checks.
     pub host_caps: HostKernelCaps,
     /// Optional git revision recorded in `[meta]` and report headers.
@@ -1759,7 +2316,7 @@ impl EmitOptions {
             out_dir: None,
             k8s_version: K8sVersion::DEFAULT,
             target_kernel: None,
-            expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+            expected_connections: None,
             host_caps: HostKernelCaps::default(),
             git_rev: None,
             workflow_run: None,
@@ -1785,6 +2342,7 @@ struct PairedCandidateEvaluation {
     min_valid_pairs: usize,
     complete_shards: BTreeSet<String>,
     all_guards_passed: bool,
+    idle_cpu_guard_passed: bool,
     any_significant_regression: bool,
     any_significant_improvement: bool,
     scenarios: Vec<ScenarioEmitSummary>,
@@ -1819,6 +2377,19 @@ pub fn run_emit(
             ),
         });
     }
+    let expected_connections = match opts.expected_connections {
+        Some(explicit) if explicit != plan.expected_connections => {
+            return Err(PipelineError::InvalidInput {
+                field: "expected_connections".to_owned(),
+                reason: format!(
+                    "emit expected_connections ({explicit}) does not match plan.json expected_connections ({}); pass `--expected-conns {explicit}` to `plan` so explore/confirm trials exercise the same `net.ipv4.udp_mem` limits that emit publishes",
+                    plan.expected_connections
+                ),
+            });
+        }
+        Some(explicit) => explicit,
+        None => plan.expected_connections,
+    };
     let fit_opt = match opts.mode {
         PipelineMode::Verify => {
             if opts.fit_path.is_some() {
@@ -1868,16 +2439,20 @@ pub fn run_emit(
         });
     }
 
-    let committed_or_base = match opts.mode {
+    let (committed_or_base, verified_committed_sysctls) = match opts.mode {
         PipelineMode::Verify => {
-            load_and_verify_committed_profile(opts.profile_path.as_deref(), plan)?
+            let (committed_path, profile) =
+                load_and_verify_committed_profile(opts.profile_path.as_deref(), plan)?;
+            let sysctl_files = verify_and_read_committed_sysctl_files(
+                &committed_path,
+                &plan.committed_sysctl_sha256,
+            )?;
+            (profile, Some((committed_path, sysctl_files)))
         }
-        PipelineMode::Tune => load_base_profile_optional(
-            opts.profile_path
-                .as_deref()
-                .or(plan.committed_profile_path.as_deref()),
-            harness,
-        )?,
+        PipelineMode::Tune => (
+            load_base_profile_optional(opts.profile_path.as_deref(), plan, harness)?,
+            None,
+        ),
     };
 
     let scenario_lan_map: BTreeMap<&str, bool> = harness
@@ -1995,12 +2570,24 @@ pub fn run_emit(
                     committed_recs,
                 )?;
 
-                // Run §7.2 sysctl coherence check on the committed profile for this class.
+                // Load committed class-specific (or base) searched sysctls and run
+                // §7.2 sysctl coherence checks on the committed profile for this class.
+                let (committed_path, sysctl_files) = verified_committed_sysctls
+                    .as_ref()
+                    .expect("verify mode loads committed sysctl companions");
+                let mut committed_searched = select_committed_searched_sysctls(
+                    committed_path,
+                    sysctl_files,
+                    host_class,
+                    Some(&opts.service),
+                )?;
+                committed_searched.searched.cpu_guard_passed = Some(eval.idle_cpu_guard_passed);
                 let (coh_errors, coh_warnings, _) = check_profile_coherence(
                     &committed_or_base,
                     &representative_fp,
                     opts,
-                    SearchedSysctls::default(),
+                    expected_connections,
+                    committed_searched.searched,
                 )?;
 
                 let complete_shards = eval.complete_shards;
@@ -2393,6 +2980,7 @@ pub fn run_emit(
                     &emitted_profile,
                     &cls_report.host_fingerprint,
                     opts,
+                    expected_connections,
                     cls_searched,
                 )?;
                 merge_derived_max(&mut merged_derived, &cls_plan);
@@ -2426,6 +3014,7 @@ pub fn run_emit(
             let resolved_for_bundle = resolve_profile_for_emit(&emitted_profile, &rep_fp, opts)?;
             let mut sysctl_opts = build_sysctl_emit_options(
                 opts,
+                expected_connections,
                 shared_searched.clone(),
                 per_class_reports.keys().cloned().collect(),
             );
@@ -2443,8 +3032,12 @@ pub fn run_emit(
                 validate_safe_identifier("host_class", host_class)?;
                 let cls_fp = &per_class_reports[host_class].host_fingerprint;
                 let resolved_cls = resolve_profile_for_emit(&emitted_profile, cls_fp, opts)?;
-                let cls_sysctl_opts =
-                    build_sysctl_emit_options(opts, cls_searched.clone(), vec![host_class.clone()]);
+                let cls_sysctl_opts = build_sysctl_emit_options(
+                    opts,
+                    expected_connections,
+                    cls_searched.clone(),
+                    vec![host_class.clone()],
+                );
                 let cls_bundle = emit_bundle(&resolved_cls, &cls_sysctl_opts)?;
                 notes.push(format!(
                     "emitted class-specific sysctl companion `sysctl/99-{}.{host_class}.conf` for `{host_class}`",
@@ -2843,6 +3436,7 @@ fn evaluate_paired_candidate(
     let mut scenarios = Vec::with_capacity(required_scenarios.len());
     let mut ranking_scores = Vec::with_capacity(required_scenarios.len());
     let mut all_guards_passed = true;
+    let mut idle_cpu_guard_passed = true;
     let mut any_sig_regression = false;
     let mut any_sig_improvement = false;
     let mut min_valid_pairs = usize::MAX;
@@ -2882,6 +3476,9 @@ fn evaluate_paired_candidate(
                 scen_failures.push(reason.clone());
                 if matches!(regime, Regime::Idle | Regime::Moderate) {
                     low_load_equiv = false;
+                }
+                if regime == Regime::Idle {
+                    idle_cpu_guard_passed = false;
                 }
                 regime_summaries.push(RegimeEmitSummary {
                     regime,
@@ -2978,6 +3575,7 @@ fn evaluate_paired_candidate(
                 match cpu_rep.verdict {
                     GuardVerdict::Pass => {}
                     GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                        idle_cpu_guard_passed = false;
                         regime_failures.push(reason);
                     }
                 }
@@ -3201,6 +3799,7 @@ fn evaluate_paired_candidate(
         min_valid_pairs,
         complete_shards: complete_shards.unwrap_or_default(),
         all_guards_passed,
+        idle_cpu_guard_passed,
         any_significant_regression: any_sig_regression,
         any_significant_improvement: any_sig_improvement,
         scenarios,
@@ -3224,13 +3823,14 @@ fn resolve_profile_for_emit(
 
 fn build_sysctl_emit_options(
     opts: &EmitOptions,
+    expected_connections: u64,
     searched: SearchedSysctls,
     classes: Vec<String>,
 ) -> SysctlEmitOptions {
     let mut s = SysctlEmitOptions::for_service(&opts.service);
     s.k8s_version = opts.k8s_version;
     s.target_kernel = opts.target_kernel.clone();
-    s.expected_connections = opts.expected_connections;
+    s.expected_connections = expected_connections;
     s.host_caps = opts.host_caps.clone();
     s.searched = searched;
     s.git_rev = opts.git_rev.clone();
@@ -3243,10 +3843,12 @@ fn check_profile_coherence(
     profile: &Profile,
     fp: &HostFingerprint,
     opts: &EmitOptions,
+    expected_connections: u64,
     searched: SearchedSysctls,
 ) -> Result<(Vec<String>, Vec<String>, SysctlPlan), PipelineError> {
     let resolved = resolve_profile_for_emit(profile, fp, opts)?;
-    let s_opts = build_sysctl_emit_options(opts, searched, vec![fp.class_id()]);
+    let s_opts =
+        build_sysctl_emit_options(opts, expected_connections, searched, vec![fp.class_id()]);
     let sysctl_plan = plan_sysctls(&resolved, &s_opts)?;
     let errors: Vec<String> = sysctl_plan
         .coherence
@@ -3536,10 +4138,18 @@ pub fn derive_trial_sysctls_for_profile(
     profile: &Profile,
     host_fp: &HostFingerprint,
     page_size_bytes: Option<u64>,
+    expected_connections: u64,
     searched_sysctls: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, PipelineError> {
+    if expected_connections == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: "expected_connections".to_owned(),
+            reason: "expected_connections must be >= 1".to_owned(),
+        });
+    }
     let resolved = profile.resolve(host_fp)?;
     let mut sysctl_opts = SysctlEmitOptions::for_service("trial");
+    sysctl_opts.expected_connections = expected_connections;
     if let Some(ps) = page_size_bytes {
         sysctl_opts.target_page_size_bytes = Some(ps);
     }

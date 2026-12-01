@@ -30,7 +30,7 @@ use cargo_tokio_tune::stats::{
     AbOrder, LatencyPercentiles, Regime, TRIAL_SCHEMA_VERSION, TrialRecord, TrialStatus,
     append_trial_jsonl, read_trials_jsonl,
 };
-use cargo_tokio_tune::sysctl::HostKernelCaps;
+use cargo_tokio_tune::sysctl::{DEFAULT_EXPECTED_CONNECTIONS, HostKernelCaps};
 
 const SAMPLE_TUNE_HARNESS: &str = r#"
 [target]
@@ -1262,6 +1262,7 @@ fn offline_e2e_verify_pipeline_pass_regression_with_decoy_winner_and_coherence_f
                         profile: None,
                         sysctls: BTreeMap::new(),
                         qdisc: "fq".to_owned(),
+                        expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
                         knobs: BTreeMap::from([(
                             "tokio.main.event_interval".to_owned(),
                             KnobValue::Int(31),
@@ -1443,6 +1444,7 @@ fn pipeline_security_integrity_mode_mismatch_and_dry_run_checks() {
                 profile: None,
                 sysctls: BTreeMap::new(),
                 qdisc: "fq".to_owned(),
+                expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
                 knobs: BTreeMap::new(),
             },
         )
@@ -5070,8 +5072,14 @@ send_window = "bdp"
     )
     .unwrap();
     let searched = BTreeMap::from([("net.ipv4.tcp_notsent_lowat".to_owned(), "131072".to_owned())]);
-    let derived =
-        derive_trial_sysctls_for_profile(&big_buf_profile, &intel, Some(4096), &searched).unwrap();
+    let derived = derive_trial_sysctls_for_profile(
+        &big_buf_profile,
+        &intel,
+        Some(4096),
+        DEFAULT_EXPECTED_CONNECTIONS,
+        &searched,
+    )
+    .unwrap();
     assert_eq!(
         derived.get("net.core.rmem_max").map(String::as_str),
         Some("33554432"),
@@ -5099,9 +5107,15 @@ send_window = "bdp"
         Profile::from_toml_str("schema_version = 2\n[runtime.main]\nevent_interval = 31\n")
             .unwrap();
     assert!(
-        derive_trial_sysctls_for_profile(&rt_only, &intel, Some(4096), &BTreeMap::new())
-            .unwrap()
-            .is_empty()
+        derive_trial_sysctls_for_profile(
+            &rt_only,
+            &intel,
+            Some(4096),
+            DEFAULT_EXPECTED_CONNECTIONS,
+            &BTreeMap::new(),
+        )
+        .unwrap()
+        .is_empty()
     );
 
     // Capturing executor verifies `run_explore` and `run_confirm` (both Tune & Verify)
@@ -5406,6 +5420,845 @@ send_window = "bdp"
         &mut cli_err,
     );
     assert!(cli_res.is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round6_review_invariants_verify_searched_sysctls_base_pinning_and_expected_conns() {
+    use cargo_tokio_tune::pipeline::{
+        derive_trial_sysctls_for_profile, load_committed_searched_sysctls,
+    };
+
+    let dir = temp_dir("round6-review");
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let intel = fp_intel();
+    let amd = fp_amd();
+    let intel_class = intel.class_id();
+    let amd_class = amd.class_id();
+
+    // -------------------------------------------------------------------------
+    // 1. Codex Code P1: Verify mode pins, loads, applies, and coherence-checks
+    //    committed class-specific (and base-fallback) searched sysctls + qdisc.
+    // -------------------------------------------------------------------------
+    let bundle_dir = dir.join("committed-bundle");
+    let sysctl_dir = bundle_dir.join("sysctl");
+    fs::create_dir_all(&sysctl_dir).unwrap();
+    let committed_profile = bundle_dir.join("profile.toml");
+    fs::write(&committed_profile, SAMPLE_COMMITTED_PROFILE).unwrap();
+
+    // Base companion: searched `cubic` + `fq`, plus Tier-3 baseline `netdev_max_backlog = 16384`
+    // (which MUST NOT be misclassified as a searched sysctl!).
+    let base_conf = sysctl_dir.join("99-api-server.conf");
+    fs::write(
+        &base_conf,
+        "\
+# /etc/sysctl.d/99-api-server.conf
+# --- derived (from profile.toml) ---
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+
+# --- searched ---
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = cubic
+
+# --- baseline ---
+net.core.somaxconn = 4096
+net.core.netdev_max_backlog = 16384
+",
+    )
+    .unwrap();
+
+    // Class-specific Intel companion: overrides qdisc (`fq_codel`), congestion control (`bbr`),
+    // and every other searched sysctl field.
+    let intel_conf = sysctl_dir.join(format!("99-api-server.{intel_class}.conf"));
+    fs::write(
+        &intel_conf,
+        "\
+# /etc/sysctl.d/99-api-server.conf
+# --- derived (from profile.toml) ---
+net.core.rmem_max = 16777216
+
+# --- searched ---
+net.core.default_qdisc = fq_codel
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_autocorking = 0
+net.core.busy_poll = 0
+net.core.busy_read = 0
+net.core.netdev_max_backlog = 32768
+net.core.netdev_budget = 600
+
+# --- baseline ---
+net.core.somaxconn = 4096
+",
+    )
+    .unwrap();
+
+    let verify_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r6-verify-sysctls".to_owned(),
+            shards: 2,
+            min_shards_per_class: 1,
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(committed_profile.clone()),
+            expected_connections: 2_000,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(verify_plan.committed_sysctl_sha256.len(), 2);
+    assert!(
+        verify_plan
+            .committed_sysctl_sha256
+            .contains_key("99-api-server.conf")
+    );
+    assert!(
+        verify_plan
+            .committed_sysctl_sha256
+            .contains_key(&format!("99-api-server.{intel_class}.conf"))
+    );
+
+    // Capturing executor recording sysctls, qdisc, and expected_connections on every trial.
+    struct CapturedTrial {
+        candidate_id: String,
+        is_baseline: bool,
+        qdisc: String,
+        expected_connections: u64,
+        profile: Option<Profile>,
+        sysctls: BTreeMap<String, String>,
+    }
+    struct DetailedCaptureExecutor {
+        inner: SyntheticExecutor,
+        captured: Vec<CapturedTrial>,
+    }
+    impl TrialExecutor for DetailedCaptureExecutor {
+        fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
+            self.inner.fingerprint()
+        }
+        fn execute_trial(
+            &mut self,
+            harness: &HarnessConfig,
+            req: &TrialRequest,
+        ) -> Result<TrialRecord, PipelineError> {
+            self.captured.push(CapturedTrial {
+                candidate_id: req.candidate_id.clone(),
+                is_baseline: req.is_baseline,
+                qdisc: req.qdisc.clone(),
+                expected_connections: req.expected_connections,
+                profile: req.profile.clone(),
+                sysctls: req.sysctls.clone(),
+            });
+            self.inner.execute_trial(harness, req)
+        }
+    }
+
+    let confirm_dir = dir.join("verify-confirm");
+    fs::create_dir_all(&confirm_dir).unwrap();
+
+    // Shard 0 runs on Intel -> MUST load class-specific `99-api-server.<intel>.conf`.
+    let mut intel_cap = DetailedCaptureExecutor {
+        inner: SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyPass),
+        captured: Vec::new(),
+    };
+    let _ = run_confirm(
+        &harness,
+        &verify_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(committed_profile.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(confirm_dir.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut intel_cap,
+    )
+    .unwrap();
+    let intel_committed_reqs: Vec<_> = intel_cap
+        .captured
+        .iter()
+        .filter(|t| t.candidate_id == COMMITTED_CANDIDATE_ID && !t.is_baseline)
+        .collect();
+    assert!(!intel_committed_reqs.is_empty());
+    for t in &intel_committed_reqs {
+        assert_eq!(
+            t.qdisc, "fq_codel",
+            "Intel verify must apply committed qdisc"
+        );
+        assert_eq!(t.expected_connections, 2_000);
+        assert_eq!(
+            t.sysctls
+                .get("net.ipv4.tcp_congestion_control")
+                .map(String::as_str),
+            Some("bbr")
+        );
+        assert_eq!(
+            t.sysctls
+                .get("net.ipv4.tcp_notsent_lowat")
+                .map(String::as_str),
+            Some("16384")
+        );
+        assert_eq!(
+            t.sysctls
+                .get("net.ipv4.tcp_slow_start_after_idle")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            t.sysctls
+                .get("net.ipv4.tcp_autocorking")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            t.sysctls
+                .get("net.core.netdev_max_backlog")
+                .map(String::as_str),
+            Some("32768")
+        );
+        assert_eq!(
+            t.sysctls.get("net.core.netdev_budget").map(String::as_str),
+            Some("600")
+        );
+        assert!(t.sysctls.contains_key("net.core.rmem_max"));
+        assert!(t.sysctls.contains_key("net.ipv4.udp_mem"));
+    }
+
+    // Shard 1 runs on AMD -> falls back to base `99-api-server.conf` (`cubic`, `fq`,
+    // and NO baseline `netdev_max_backlog = 16384` leak!).
+    let mut amd_cap = DetailedCaptureExecutor {
+        inner: SyntheticExecutor::new(amd.clone(), SyntheticProfile::VerifyPass),
+        captured: Vec::new(),
+    };
+    let _ = run_confirm(
+        &harness,
+        &verify_plan,
+        None,
+        &ConfirmOptions {
+            shard: 1,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(committed_profile.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(confirm_dir.join("confirm-1-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut amd_cap,
+    )
+    .unwrap();
+    let amd_committed_reqs: Vec<_> = amd_cap
+        .captured
+        .iter()
+        .filter(|t| t.candidate_id == COMMITTED_CANDIDATE_ID && !t.is_baseline)
+        .collect();
+    assert!(!amd_committed_reqs.is_empty());
+    for t in &amd_committed_reqs {
+        assert_eq!(t.qdisc, "fq");
+        assert_eq!(t.expected_connections, 2_000);
+        assert_eq!(
+            t.sysctls
+                .get("net.ipv4.tcp_congestion_control")
+                .map(String::as_str),
+            Some("cubic")
+        );
+        assert!(
+            !t.sysctls.contains_key("net.core.netdev_max_backlog"),
+            "Tier-3 baseline netdev_max_backlog must NOT be misread as a searched sysctl"
+        );
+    }
+
+    // Emit verify with kernel supporting both `cubic` and `bbr` -> PASSES!
+    // Also surfaces BbrWithoutFqQdisc coherence warning for Intel (`bbr` + `fq_codel`).
+    let mut emit_ok = EmitOptions::new(PipelineMode::Verify, "api-server");
+    emit_ok.confirm_dir = Some(confirm_dir.clone());
+    emit_ok.profile_path = Some(committed_profile.clone());
+    emit_ok.host_caps = HostKernelCaps {
+        available_congestion_controls: Some(vec!["cubic".to_owned(), "bbr".to_owned()]),
+        ..HostKernelCaps::default()
+    };
+    let ok_outcome = run_emit(&harness, &verify_plan, &emit_ok).unwrap();
+    assert!(ok_outcome.report.overall_passed);
+    assert_eq!(
+        ok_outcome.report.per_class[&intel_class].verdict,
+        ClassVerdict::Verified
+    );
+    assert_eq!(
+        ok_outcome.report.per_class[&amd_class].verdict,
+        ClassVerdict::Verified
+    );
+    assert!(
+        ok_outcome.report.per_class[&intel_class]
+            .coherence_warnings
+            .iter()
+            .any(|w| w.contains("bbr") && w.contains("fq_codel")),
+        "Intel verify coherence must inspect committed bbr + fq_codel"
+    );
+
+    // Kernel upgrade drops `bbr` (`available_congestion_controls = ["cubic", "reno"]`):
+    // Intel MUST fail verify with `ClassVerdict::CoherenceFailed` and `overall_passed = false`
+    // while AMD (`cubic`) still passes!
+    let mut emit_no_bbr = emit_ok.clone();
+    emit_no_bbr.host_caps.available_congestion_controls =
+        Some(vec!["cubic".to_owned(), "reno".to_owned()]);
+    let no_bbr_outcome = run_emit(&harness, &verify_plan, &emit_no_bbr).unwrap();
+    assert!(!no_bbr_outcome.report.overall_passed);
+    assert_eq!(
+        no_bbr_outcome.report.per_class[&intel_class].verdict,
+        ClassVerdict::CoherenceFailed
+    );
+    assert!(
+        no_bbr_outcome.report.per_class[&intel_class]
+            .coherence_errors
+            .iter()
+            .any(|e| e.contains("bbr") && e.contains("not available"))
+    );
+    assert_eq!(
+        no_bbr_outcome.report.per_class[&amd_class].verdict,
+        ClassVerdict::Verified
+    );
+
+    // Modifying a committed companion `.conf` after `plan` fails closed with Integrity!
+    let orig_intel_conf = fs::read_to_string(&intel_conf).unwrap();
+    fs::write(
+        &intel_conf,
+        orig_intel_conf.replace(
+            "tcp_congestion_control = bbr",
+            "tcp_congestion_control = cubic",
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        run_emit(&harness, &verify_plan, &emit_ok),
+        Err(PipelineError::Integrity { .. })
+    ));
+    assert!(matches!(
+        load_committed_searched_sysctls(
+            &committed_profile,
+            &intel_class,
+            None,
+            &verify_plan.committed_sysctl_sha256,
+        ),
+        Err(PipelineError::Integrity { .. })
+    ));
+    fs::write(&intel_conf, &orig_intel_conf).unwrap();
+
+    // Adding an unplanned `.conf` file after `plan` also fails closed with Integrity!
+    let extra_conf = sysctl_dir.join("99-extra.conf");
+    fs::write(&extra_conf, "net.ipv4.tcp_congestion_control = reno\n").unwrap();
+    assert!(matches!(
+        run_emit(&harness, &verify_plan, &emit_ok),
+        Err(PipelineError::Integrity { .. })
+    ));
+    fs::remove_file(&extra_conf).unwrap();
+
+    // Copying `profile.toml` out of the bundle directory (missing `sysctl/`) fails closed!
+    let detached_profile = dir.join("detached-profile.toml");
+    fs::copy(&committed_profile, &detached_profile).unwrap();
+    let mut emit_detached = emit_ok.clone();
+    emit_detached.profile_path = Some(detached_profile);
+    assert!(matches!(
+        run_emit(&harness, &verify_plan, &emit_detached),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // Malformed searched entries in companion `.conf` fail fast at `plan` time!
+    let bad_bundle = dir.join("bad-bundle");
+    fs::create_dir_all(bad_bundle.join("sysctl")).unwrap();
+    let bad_prof = bad_bundle.join("profile.toml");
+    fs::write(&bad_prof, SAMPLE_COMMITTED_PROFILE).unwrap();
+    let bad_conf = bad_bundle.join("sysctl/99-api-server.conf");
+    for bad_body in [
+        "# --- searched ---\nkernel.core_pattern = |/bin/true\n",
+        "# --- searched ---\nnet.ipv4.tcp_notsent_lowat = 16384\nnet.ipv4.tcp_notsent_lowat = 32768\n",
+        "# --- searched ---\nnet.ipv4.tcp_slow_start_after_idle = 2\n",
+        "# --- searched ---\nnet.core.netdev_max_backlog = 0\n",
+        "# --- searched ---\nnet.core.netdev_budget = 0\n",
+        "# --- searched ---\nnet.ipv4.tcp_congestion_control = BAD!\n",
+        "malformed_line_without_equals\n",
+    ] {
+        fs::write(&bad_conf, bad_body).unwrap();
+        assert!(
+            build_plan(
+                &harness,
+                &PlanOptions {
+                    mode: PipelineMode::Verify,
+                    run_id: "r6-bad-conf".to_owned(),
+                    shards: 1,
+                    runners: vec!["ubuntu-24.04".to_owned()],
+                    profile_path: Some(bad_prof.clone()),
+                    ..PlanOptions::default()
+                },
+            )
+            .is_err(),
+            "malformed companion must be rejected: {bad_body}"
+        );
+    }
+
+    // Symlinked companion `.conf` fails closed with Integrity!
+    #[cfg(unix)]
+    {
+        fs::remove_file(&bad_conf).unwrap();
+        std::os::unix::fs::symlink(&base_conf, &bad_conf).unwrap();
+        assert!(matches!(
+            build_plan(
+                &harness,
+                &PlanOptions {
+                    mode: PipelineMode::Verify,
+                    run_id: "r6-symlink-conf".to_owned(),
+                    shards: 1,
+                    runners: vec!["ubuntu-24.04".to_owned()],
+                    profile_path: Some(bad_prof.clone()),
+                    ..PlanOptions::default()
+                },
+            ),
+            Err(PipelineError::Integrity { .. })
+        ));
+    }
+
+    // Committed `busy_poll = 50` fails §7.2 coherence when idle CPU guard fails during verify!
+    let bp_bundle = dir.join("busy-poll-bundle");
+    fs::create_dir_all(bp_bundle.join("sysctl")).unwrap();
+    let bp_profile = bp_bundle.join("profile.toml");
+    fs::write(&bp_profile, SAMPLE_COMMITTED_PROFILE).unwrap();
+    fs::write(
+        bp_bundle.join("sysctl/99-api-server.conf"),
+        "# --- searched ---\nnet.core.busy_poll = 50\n",
+    )
+    .unwrap();
+    let bp_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r6-busy-poll".to_owned(),
+            shards: 1,
+            min_shards_per_class: 1,
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(bp_profile.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let bp_confirm_dir = dir.join("bp-confirm");
+    fs::create_dir_all(&bp_confirm_dir).unwrap();
+    let bp_jsonl = bp_confirm_dir.join("confirm-0-X64.jsonl");
+    // Write paired verify records where candidate burns 2x idle CPU/req (fails idle CPU guard).
+    for scen in ["lan", "cross_region"] {
+        for rep in 0..4usize {
+            let order = if rep % 2 == 0 {
+                AbOrder::Ab
+            } else {
+                AbOrder::Ba
+            };
+            for regime in [
+                Regime::Idle,
+                Regime::Moderate,
+                Regime::Peak,
+                Regime::Overload,
+            ] {
+                for (cid, is_base, cpu_secs) in [
+                    (BASELINE_CANDIDATE_ID, true, 0.5),
+                    (
+                        COMMITTED_CANDIDATE_ID,
+                        false,
+                        if regime == Regime::Idle { 1.2 } else { 0.5 },
+                    ),
+                ] {
+                    append_trial_jsonl(
+                        &bp_jsonl,
+                        &TrialRecord {
+                            schema_version: TRIAL_SCHEMA_VERSION,
+                            run_id: bp_plan.run_id.clone(),
+                            shard_id: "shard-0-X64".to_owned(),
+                            candidate_id: cid.to_owned(),
+                            is_baseline: is_base,
+                            host_class: intel_class.clone(),
+                            host_fingerprint: intel.clone(),
+                            scenario: scen.to_owned(),
+                            regime,
+                            pair_index: Some(rep),
+                            ab_order: Some(order),
+                            offered_rps: 5_000.0,
+                            goodput_rps: 5_000.0,
+                            error_rate: 0.0,
+                            latency: LatencyPercentiles {
+                                p50_ns: 1_000_000,
+                                p90_ns: 1_500_000,
+                                p95_ns: 1_800_000,
+                                p99_ns: 2_000_000,
+                                p999_ns: 2_200_000,
+                                max_ns: 2_500_000,
+                            },
+                            server_cpu_secs: Some(cpu_secs),
+                            completed_requests: 5_000,
+                            server_netns: Some(clean_netns_delta(0, 0)),
+                            client_netns: Some(clean_netns_delta(0, 0)),
+                            knobs: BTreeMap::new(),
+                            status: TrialStatus::Valid,
+                            timestamp_unix_ms: 1_700_000_000_000,
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    let mut bp_emit = EmitOptions::new(PipelineMode::Verify, "api-server");
+    bp_emit.confirm_dir = Some(bp_confirm_dir);
+    bp_emit.profile_path = Some(bp_profile);
+    let bp_out = run_emit(&harness, &bp_plan, &bp_emit).unwrap();
+    assert!(!bp_out.report.overall_passed);
+    assert_eq!(
+        bp_out.report.per_class[&intel_class].verdict,
+        ClassVerdict::CoherenceFailed
+    );
+    assert!(
+        bp_out.report.per_class[&intel_class]
+            .coherence_errors
+            .iter()
+            .any(|e| e.contains("busy_poll") && e.contains("idle CPU"))
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Codex Code P2 & 3. Astra:
+    //    - Tune mode pins base `profile.toml` SHA-256 across explore/confirm/emit.
+    //    - `plan --expected-conns 2000` carries expected connections end-to-end
+    //      so measured `net.ipv4.udp_mem` matches emitted `99-<svc>.conf` verbatim
+    //      and `emit --expected-conns 4000` mismatches fail closed.
+    // -------------------------------------------------------------------------
+    let quic_base_path = dir.join("quic-base.toml");
+    let quic_base_alt = dir.join("quic-base-different.toml");
+    let quic_base_copy = dir.join("quic-base-copy.toml");
+    let quic_base_body = r#"
+schema_version = 2
+
+[network]
+target_rtt = "80ms"
+target_bandwidth = "1Gbit"
+
+[runtime.main]
+worker_threads = 4
+
+[socket.quic_udp]
+recv_buffer = "bdp"
+send_buffer = "bdp"
+
+[quinn.public]
+socket = "quic_udp"
+receive_window = "bdp * 2"
+send_window = "bdp"
+"#;
+    fs::write(&quic_base_path, quic_base_body).unwrap();
+    fs::copy(&quic_base_path, &quic_base_copy).unwrap();
+    fs::write(
+        &quic_base_alt,
+        quic_base_body.replace("worker_threads = 4", "worker_threads = 8"),
+    )
+    .unwrap();
+
+    // Direct check of exact `net.ipv4.udp_mem` derivation values on 4 KiB pages.
+    let quic_prof = Profile::from_toml_str(quic_base_body).unwrap();
+    let d1000 =
+        derive_trial_sysctls_for_profile(&quic_prof, &intel, Some(4096), 1_000, &BTreeMap::new())
+            .unwrap();
+    let d2000 =
+        derive_trial_sysctls_for_profile(&quic_prof, &intel, Some(4096), 2_000, &BTreeMap::new())
+            .unwrap();
+    assert_eq!(
+        d1000.get("net.ipv4.udp_mem").map(String::as_str),
+        Some("1831055 3662110 7324219")
+    );
+    assert_eq!(
+        d2000.get("net.ipv4.udp_mem").map(String::as_str),
+        Some("3662110 7324219 14648438")
+    );
+    assert!(
+        derive_trial_sysctls_for_profile(&quic_prof, &intel, Some(4096), 0, &BTreeMap::new())
+            .is_err()
+    );
+
+    // Plan tune with `--expected-conns 2000` and pinned base profile via CLI.
+    let tune_plan_path = dir.join("tune-2000-plan.json");
+    let mut plan_out = Vec::new();
+    let mut plan_err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "plan",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--mode",
+            "tune",
+            "--run-id",
+            "r6-conns-2000",
+            "--shards",
+            "1",
+            "--points",
+            "4",
+            "--runner",
+            "ubuntu-24.04",
+            "--profile",
+            quic_base_path.to_str().unwrap(),
+            "--expected-conns",
+            "2000",
+            "--min-shards-per-class",
+            "1",
+            "-o",
+            tune_plan_path.to_str().unwrap(),
+        ],
+        &mut plan_out,
+        &mut plan_err,
+    )
+    .unwrap();
+    let tune_plan = PlanManifest::from_file(&tune_plan_path).unwrap();
+    assert_eq!(tune_plan.expected_connections, 2_000);
+    assert!(tune_plan.committed_profile_sha256.is_some());
+
+    // Explore with a DIFFERENT base profile fails closed with Integrity!
+    let mut tune_cap = DetailedCaptureExecutor {
+        inner: SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneMultiClass),
+        captured: Vec::new(),
+    };
+    let explore_dir = dir.join("tune-explore");
+    fs::create_dir_all(&explore_dir).unwrap();
+    assert!(matches!(
+        run_explore(
+            &harness,
+            &tune_plan,
+            &ExploreOptions {
+                shard: 0,
+                runner_arch: "X64".to_owned(),
+                base_profile: Some(quic_base_alt.clone()),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(explore_dir.join("trials-0-X64.jsonl")),
+                ..ExploreOptions::default()
+            },
+            &mut tune_cap,
+        ),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // Explore with identical copy at a different path succeeds AND uses expected_connections = 2000!
+    let _ = run_explore(
+        &harness,
+        &tune_plan,
+        &ExploreOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            base_profile: Some(quic_base_copy.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(explore_dir.join("trials-0-X64.jsonl")),
+            ..ExploreOptions::default()
+        },
+        &mut tune_cap,
+    )
+    .unwrap();
+    let host_page_size = HostKernelCaps::detect_page_size();
+    let explore_cand_reqs: Vec<_> = tune_cap
+        .captured
+        .iter()
+        .filter(|t| !t.is_baseline)
+        .collect();
+    assert!(!explore_cand_reqs.is_empty());
+    for t in &explore_cand_reqs {
+        assert_eq!(t.expected_connections, 2_000);
+        let expected_udp = derive_trial_sysctls_for_profile(
+            t.profile.as_ref().expect("candidate profile"),
+            &intel,
+            host_page_size,
+            2_000,
+            &BTreeMap::new(),
+        )
+        .unwrap()
+        .remove("net.ipv4.udp_mem")
+        .unwrap();
+        assert_eq!(
+            t.sysctls.get("net.ipv4.udp_mem"),
+            Some(&expected_udp),
+            "explore trials must derive udp_mem for plan.expected_connections = 2000"
+        );
+    }
+
+    let fit_path = dir.join("tune-2000-fit.json");
+    let fit_res = run_fit(
+        &harness,
+        &tune_plan,
+        &FitOptions {
+            trials_dir: Some(explore_dir),
+            out_path: Some(fit_path.clone()),
+            ..FitOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Confirm with a different base profile fails closed with Integrity!
+    let tune_confirm_dir = dir.join("tune-confirm");
+    fs::create_dir_all(&tune_confirm_dir).unwrap();
+    assert!(matches!(
+        run_confirm(
+            &harness,
+            &tune_plan,
+            Some(&fit_res),
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                profile_path: Some(quic_base_alt.clone()),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(tune_confirm_dir.join("confirm-0-X64.jsonl")),
+                ..ConfirmOptions::default()
+            },
+            &mut tune_cap,
+        ),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // Confirm with matching base profile runs with expected_connections = 2000!
+    tune_cap.captured.clear();
+    let _ = run_confirm(
+        &harness,
+        &tune_plan,
+        Some(&fit_res),
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(quic_base_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(tune_confirm_dir.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut tune_cap,
+    )
+    .unwrap();
+    let mut confirm_udp_by_cand: BTreeMap<String, String> = BTreeMap::new();
+    for t in tune_cap.captured.iter().filter(|t| !t.is_baseline) {
+        assert_eq!(t.expected_connections, 2_000);
+        let expected_udp = derive_trial_sysctls_for_profile(
+            t.profile.as_ref().expect("candidate profile"),
+            &intel,
+            host_page_size,
+            2_000,
+            &BTreeMap::new(),
+        )
+        .unwrap()
+        .remove("net.ipv4.udp_mem")
+        .unwrap();
+        assert_eq!(t.sysctls.get("net.ipv4.udp_mem"), Some(&expected_udp));
+        confirm_udp_by_cand.insert(t.candidate_id.clone(), expected_udp);
+    }
+
+    // Emit with a DIFFERENT base profile (or modified on disk) fails closed with Integrity!
+    let tune_out_dir = dir.join("tune-2000-out");
+    let mut emit_bad_base = EmitOptions::new(PipelineMode::Tune, "quic-api");
+    emit_bad_base.confirm_dir = Some(tune_confirm_dir.clone());
+    emit_bad_base.fit_path = Some(fit_path.clone());
+    emit_bad_base.profile_path = Some(quic_base_alt.clone());
+    emit_bad_base.out_dir = Some(tune_out_dir.clone());
+    assert!(matches!(
+        run_emit(&harness, &tune_plan, &emit_bad_base),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // Emit with mismatched `--expected-conns 4000` fails closed with InvalidInput!
+    let mut emit_bad_conns = EmitOptions::new(PipelineMode::Tune, "quic-api");
+    emit_bad_conns.confirm_dir = Some(tune_confirm_dir.clone());
+    emit_bad_conns.fit_path = Some(fit_path.clone());
+    emit_bad_conns.profile_path = Some(quic_base_path.clone());
+    emit_bad_conns.expected_connections = Some(4_000);
+    emit_bad_conns.out_dir = Some(tune_out_dir.clone());
+    assert!(matches!(
+        run_emit(&harness, &tune_plan, &emit_bad_conns),
+        Err(PipelineError::InvalidInput { .. })
+    ));
+
+    // Emit inheriting `plan.expected_connections` (None) succeeds and emits the
+    // EXACT same `net.ipv4.udp_mem` that confirmation measured for the winning candidate!
+    let mut emit_match = EmitOptions::new(PipelineMode::Tune, "quic-api");
+    emit_match.confirm_dir = Some(tune_confirm_dir.clone());
+    emit_match.fit_path = Some(fit_path.clone());
+    emit_match.profile_path = Some(quic_base_copy);
+    emit_match.host_caps.page_size_bytes = host_page_size;
+    emit_match.out_dir = Some(tune_out_dir.clone());
+    let emitted = run_emit(&harness, &tune_plan, &emit_match).unwrap();
+    assert!(emitted.report.overall_passed);
+    let emitted_conf = fs::read_to_string(tune_out_dir.join("sysctl/99-quic-api.conf")).unwrap();
+    let winner_id = &emitted.report.per_class[&intel_class].selected_candidate_id;
+    let measured_udp = confirm_udp_by_cand
+        .get(winner_id)
+        .cloned()
+        .unwrap_or_else(|| {
+            derive_trial_sysctls_for_profile(
+                &quic_prof,
+                &intel,
+                host_page_size,
+                2_000,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .remove("net.ipv4.udp_mem")
+            .unwrap()
+        });
+    assert!(
+        emitted_conf.contains(&format!("net.ipv4.udp_mem = {measured_udp}")),
+        "emitted sysctl conf must match confirmation's exact udp_mem (`{measured_udp}`):\n{emitted_conf}"
+    );
+
+    // Tune plan built WITHOUT a base profile MUST reject an unplanned `--profile`
+    // injected in explore, confirm, or emit!
+    let nobase_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r6-no-base".to_owned(),
+            shards: 1,
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: None,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(nobase_plan.committed_profile_sha256.is_none());
+    assert!(matches!(
+        run_explore(
+            &harness,
+            &nobase_plan,
+            &ExploreOptions {
+                shard: 0,
+                runner_arch: "X64".to_owned(),
+                base_profile: Some(quic_base_path),
+                ..ExploreOptions::default()
+            },
+            &mut tune_cap,
+        ),
+        Err(PipelineError::Integrity { .. })
+    ));
 
     let _ = fs::remove_dir_all(&dir);
 }
