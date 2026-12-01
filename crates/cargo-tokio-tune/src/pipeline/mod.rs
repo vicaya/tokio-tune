@@ -432,6 +432,14 @@ impl PlanManifest {
                 reason: "plan must contain at least one confirm shard".to_owned(),
             });
         }
+        validate_unique_expected_shards(
+            "plan.expected_explore_shards",
+            &self.expected_explore_shards,
+        )?;
+        validate_unique_expected_shards(
+            "plan.expected_confirm_shards",
+            &self.expected_confirm_shards,
+        )?;
         Ok(())
     }
 
@@ -458,6 +466,35 @@ impl PlanManifest {
         plan.validate()?;
         Ok(plan)
     }
+}
+
+fn validate_unique_expected_shards(
+    field: &str,
+    shards: &[ExpectedShard],
+) -> Result<(), PipelineError> {
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_files = std::collections::BTreeSet::new();
+    for s in shards {
+        if !seen_ids.insert(s.shard_id.as_str()) {
+            return Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!(
+                    "colliding shard_id `{}` across planned matrix jobs (each runner label must map to a unique arch)",
+                    s.shard_id
+                ),
+            });
+        }
+        if !seen_files.insert(s.expected_file.as_str()) {
+            return Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!(
+                    "colliding expected artifact filename `{}` across planned matrix jobs",
+                    s.expected_file
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Record of an expected shard missing from ingested `trials-*.jsonl` or

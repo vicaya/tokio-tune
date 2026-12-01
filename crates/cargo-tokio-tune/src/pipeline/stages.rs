@@ -33,7 +33,7 @@ use crate::stats::{
     GuardVerdict, KneeCalibrationConfig, KneeProbeResult, NetworkHealthInput, PairedSample,
     PairedSummary, Regime, RegimeSchedule, TrialRecord, TrialStatus, append_trial_jsonl_to_writer,
     calibrate_knee, evaluate_idle_cpu_guard, evaluate_latency_equivalence,
-    evaluate_network_health_guard, evaluate_overload_guard, open_trial_jsonl_append_nofollow,
+    evaluate_network_health_guard, evaluate_overload_guard, open_regular_file_nofollow,
     rank_candidates, read_trials_jsonl,
 };
 use crate::sysctl::{
@@ -131,12 +131,22 @@ pub fn build_plan(
         opts.runners.clone()
     };
     let mut seen_runners = BTreeSet::new();
+    let mut seen_arches: BTreeMap<String, &str> = BTreeMap::new();
     for runner in &runners {
         validate_safe_identifier("runners", runner)?;
         if !seen_runners.insert(runner.as_str()) {
             return Err(PipelineError::InvalidInput {
                 field: "runners".to_owned(),
                 reason: format!("duplicate runner label `{runner}`"),
+            });
+        }
+        let arch = infer_runner_arch(runner);
+        if let Some(prev) = seen_arches.insert(arch.clone(), runner.as_str()) {
+            return Err(PipelineError::InvalidInput {
+                field: "runners".to_owned(),
+                reason: format!(
+                    "runner labels `{prev}` and `{runner}` both map to architecture `{arch}`, which would collide on `shard-<N>-{arch}` and `<stage>-<N>-{arch}.jsonl`; supply at most one runner label per architecture"
+                ),
             });
         }
     }
@@ -346,8 +356,9 @@ pub struct ExploreOptions {
     /// Optional pre-calibrated baseline knee per scenario (skips live calibration
     /// when supplied for every scenario).
     pub fixed_knee_rps: BTreeMap<String, f64>,
-    /// Optional output JSONL path (`trials-<shard>-<arch>.jsonl`), pinned via
-    /// [`open_trial_jsonl_append_nofollow`] before executing any trials.
+    /// Optional output JSONL path (`trials-<shard>-<arch>.jsonl`), pinned
+    /// without following symlinks and truncated for a fresh attempt before
+    /// executing any trials.
     pub out_path: Option<PathBuf>,
 }
 
@@ -450,8 +461,10 @@ pub fn run_explore<E: TrialExecutor>(
         harness,
     )?;
 
+    // Pin and truncate `out_path` cleanly before starting trials so retrying
+    // an interrupted shard never duplicates records into `fit`.
     let mut pinned_out = match opts.out_path.as_ref() {
-        Some(p) => Some((p.clone(), open_trial_jsonl_append_nofollow(p)?)),
+        Some(p) => Some((p.clone(), open_regular_file_nofollow(p, false)?)),
         None => None,
     };
 
@@ -1159,8 +1172,9 @@ pub struct ConfirmOptions {
     /// Also run paired candidate-vs-baseline knee calibration (`Regime::Knee`)
     /// per replicate when `true`.
     pub measure_knee: bool,
-    /// Optional output JSONL path (`confirm-<shard>-<arch>.jsonl`), pinned via
-    /// [`open_trial_jsonl_append_nofollow`] before executing any trials.
+    /// Optional output JSONL path (`confirm-<shard>-<arch>.jsonl`), pinned
+    /// without following symlinks and truncated for a fresh attempt before
+    /// executing any trials.
     pub out_path: Option<PathBuf>,
 }
 
@@ -1320,8 +1334,10 @@ pub fn run_confirm<E: TrialExecutor>(
         }
     };
 
+    // Pin and truncate `out_path` cleanly before starting trials so retrying
+    // an interrupted confirm shard never produces duplicate `(shard_id, pair_index)` records.
     let mut pinned_out = match opts.out_path.as_ref() {
-        Some(p) => Some((p.clone(), open_trial_jsonl_append_nofollow(p)?)),
+        Some(p) => Some((p.clone(), open_regular_file_nofollow(p, false)?)),
         None => None,
     };
 
@@ -1427,7 +1443,11 @@ pub fn run_confirm<E: TrialExecutor>(
                     );
                     let run_paired_knee =
                         |executor: &mut E, is_base: bool| -> Result<TrialRecord, PipelineError> {
-                            let mut last_valid: Option<TrialRecord> = None;
+                            // Track the highest-rate SLO-passing probe so binary
+                            // refinement probes that exceed the knee (and fail SLO)
+                            // never overwrite the selected passing record's authentic
+                            // measured goodput, latency, error_rate, and counters.
+                            let mut best_passing: Option<(f64, TrialRecord)> = None;
                             let cal = calibrate_knee(&knee_cfg, |offered_rps| {
                                 let req = TrialRequest {
                                     run_id: plan.run_id.clone(),
@@ -1477,19 +1497,26 @@ pub fn run_confirm<E: TrialExecutor>(
                                     error_rate: rec.error_rate,
                                     valid: matches!(rec.status, TrialStatus::Valid),
                                 };
-                                if probe.valid {
-                                    last_valid = Some(rec);
+                                if probe.within_slo(&knee_cfg)
+                                    && best_passing
+                                        .as_ref()
+                                        .is_none_or(|(best_rps, _)| offered_rps >= *best_rps)
+                                {
+                                    best_passing = Some((offered_rps, rec));
                                 }
                                 Ok(probe)
                             })?;
-                            let mut rec =
-                                last_valid.ok_or_else(|| PipelineError::InvalidInput {
+                            let (selected_rps, mut rec) =
+                                best_passing.ok_or_else(|| PipelineError::InvalidInput {
                                     field: "knee".to_owned(),
-                                    reason: "knee calibration produced no valid trial record"
+                                    reason: "knee calibration produced no passing trial record"
                                         .to_owned(),
                                 })?;
-                            rec.offered_rps = cal.knee_rps;
-                            rec.goodput_rps = cal.knee_rps;
+                            debug_assert!(
+                                (selected_rps - cal.knee_rps).abs() <= 1e-6 * cal.knee_rps.max(1.0),
+                                "selected passing probe rate {selected_rps} must match calibrated knee {}",
+                                cal.knee_rps
+                            );
                             rec.pair_index = Some(pair_index);
                             rec.ab_order = Some(ab_order);
                             Ok(rec)
@@ -2081,6 +2108,23 @@ pub fn run_emit(
             })
         }
         PipelineMode::Tune => {
+            if per_class_reports.is_empty() {
+                return Err(PipelineError::InvalidInput {
+                    field: "confirm".to_owned(),
+                    reason: "cannot emit tuning bundle: zero confirm trial records were ingested"
+                        .to_owned(),
+                });
+            }
+
+            // Only promote shared knobs/sysctls into the unconditional base
+            // profile and base `99-<svc>.conf` when EVERY observed class adopted
+            // and NO planned confirm shard is missing. Otherwise keep the base
+            // profile/sysctls untouched for non-adopting classes and scope all
+            // adopted settings strictly to exact full-class `[[...when]]` blocks
+            // and `sysctl/99-<svc>.<class>.conf` companions.
+            let promote_shared_to_base =
+                adopted_by_class.len() == per_class_reports.len() && missing_shards.is_empty();
+
             let meta = Meta {
                 generated_by: Some(format!("cargo-tokio-tune {}", env!("CARGO_PKG_VERSION"))),
                 git_rev: opts.git_rev.clone(),
@@ -2090,30 +2134,34 @@ pub fn run_emit(
                 workflow_run: opts.workflow_run.clone(),
                 validated_on: Vec::new(),
             };
-            let emitted_profile =
-                synthesize_emitted_profile(&committed_or_base, &adopted_by_class, meta)?;
+            let emitted_profile = synthesize_emitted_profile(
+                &committed_or_base,
+                &adopted_by_class,
+                promote_shared_to_base,
+                meta,
+            )?;
 
-            if per_class_reports.is_empty() {
-                return Err(PipelineError::InvalidInput {
-                    field: "confirm".to_owned(),
-                    reason: "cannot emit tuning bundle: zero confirm trial records were ingested"
-                        .to_owned(),
-                });
-            }
-
-            // Build searched sysctls from adopted knobs + verify §7.2 coherence
-            // across every observed host class BEFORE emitting any files,
-            // taking the element-wise maximum of derived buffer floors so the
-            // emitted `99-<svc>.conf` satisfies all class `[[...when]]` overrides.
-            let searched = extract_searched_sysctls(&adopted_by_class, &per_class_reports);
+            // Parse per-class and universally shared searched sysctls (failing
+            // closed if any adopted `sysctl.*` key cannot be represented) and
+            // verify §7.2 coherence across every observed host class BEFORE
+            // emitting any files.
+            let (shared_searched, per_class_searched) = extract_searched_sysctls_by_class(
+                &adopted_by_class,
+                &per_class_reports,
+                promote_shared_to_base,
+            )?;
             let mut all_coherence_errors = Vec::new();
             let mut merged_derived = DerivedOverrides::default();
             for cls_report in per_class_reports.values_mut() {
+                let cls_searched = per_class_searched
+                    .get(&cls_report.host_class)
+                    .cloned()
+                    .unwrap_or_else(|| shared_searched.clone());
                 let (errs, warns, cls_plan) = check_profile_coherence(
                     &emitted_profile,
                     &cls_report.host_fingerprint,
                     opts,
-                    searched.clone(),
+                    cls_searched,
                 )?;
                 merge_derived_max(&mut merged_derived, &cls_plan);
                 cls_report.coherence_warnings = warns;
@@ -2135,8 +2183,9 @@ pub fn run_emit(
                 });
             }
 
-            // Render the companion sysctl bundle using the merged worst-case
-            // derived buffer ceilings across all observed host classes.
+            // Render the base companion sysctl bundle using universally shared
+            // searched sysctls and the merged worst-case derived buffer ceilings
+            // across all observed host classes.
             let rep_fp = per_class_reports
                 .values()
                 .next()
@@ -2145,11 +2194,32 @@ pub fn run_emit(
             let resolved_for_bundle = resolve_profile_for_emit(&emitted_profile, &rep_fp, opts)?;
             let mut sysctl_opts = build_sysctl_emit_options(
                 opts,
-                searched,
+                shared_searched.clone(),
                 per_class_reports.keys().cloned().collect(),
             );
             sysctl_opts.derived_overrides = merged_derived;
             let bundle = emit_bundle(&resolved_for_bundle, &sysctl_opts)?;
+
+            // Build class-specific companion sysctl bundles for any adopting
+            // class whose searched sysctls differ from `shared_searched` so
+            // divergent or class-scoped sysctls are NEVER silently dropped.
+            let mut class_bundles = Vec::new();
+            for (host_class, cls_searched) in &per_class_searched {
+                if cls_searched == &shared_searched {
+                    continue;
+                }
+                validate_safe_identifier("host_class", host_class)?;
+                let cls_fp = &per_class_reports[host_class].host_fingerprint;
+                let resolved_cls = resolve_profile_for_emit(&emitted_profile, cls_fp, opts)?;
+                let cls_sysctl_opts =
+                    build_sysctl_emit_options(opts, cls_searched.clone(), vec![host_class.clone()]);
+                let cls_bundle = emit_bundle(&resolved_cls, &cls_sysctl_opts)?;
+                notes.push(format!(
+                    "emitted class-specific sysctl companion `sysctl/99-{}.{host_class}.conf` for `{host_class}`",
+                    opts.service
+                ));
+                class_bundles.push((host_class.clone(), cls_bundle));
+            }
 
             let mut report = EmitReport {
                 schema_version: PIPELINE_SCHEMA_VERSION,
@@ -2180,8 +2250,9 @@ pub fn run_emit(
                 write_regular_file_nofollow(&profile_path, profile_toml.as_bytes())?;
                 report.written_files.push(profile_path);
 
-                // Write companion sysctl/99-<svc>.conf, 3-bucket k8s YAML, host-notes.md
-                // using symlink-safe `write_regular_file_nofollow`.
+                // Write base companion sysctl/99-<svc>.conf, 3-bucket k8s YAML,
+                // host-notes.md, and any class-specific companions using
+                // symlink-safe `write_regular_file_nofollow`.
                 let mut sysctl_files: Vec<(PathBuf, &[u8])> = vec![
                     (
                         out_dir.join(format!("sysctl/99-{}.conf", opts.service)),
@@ -2205,6 +2276,36 @@ pub fn run_emit(
                 if let Some(ref node_yaml) = bundle.k8s_node_sysctls_yaml {
                     sysctl_files
                         .push((out_dir.join("k8s-node-sysctls.yaml"), node_yaml.as_bytes()));
+                }
+                for (host_class, cls_bundle) in &class_bundles {
+                    sysctl_files.push((
+                        out_dir.join(format!("sysctl/99-{}.{host_class}.conf", opts.service)),
+                        cls_bundle.sysctl_conf.as_bytes(),
+                    ));
+                    if cls_bundle.k8s_sysctls_yaml != bundle.k8s_sysctls_yaml {
+                        sysctl_files.push((
+                            out_dir.join(format!("k8s-sysctls.{host_class}.yaml")),
+                            cls_bundle.k8s_sysctls_yaml.as_bytes(),
+                        ));
+                    }
+                    if cls_bundle.k8s_unsafe_sysctls_yaml.as_deref()
+                        != bundle.k8s_unsafe_sysctls_yaml.as_deref()
+                        && let Some(ref unsafe_yaml) = cls_bundle.k8s_unsafe_sysctls_yaml
+                    {
+                        sysctl_files.push((
+                            out_dir.join(format!("k8s-unsafe-sysctls.{host_class}.yaml")),
+                            unsafe_yaml.as_bytes(),
+                        ));
+                    }
+                    if cls_bundle.k8s_node_sysctls_yaml.as_deref()
+                        != bundle.k8s_node_sysctls_yaml.as_deref()
+                        && let Some(ref node_yaml) = cls_bundle.k8s_node_sysctls_yaml
+                    {
+                        sysctl_files.push((
+                            out_dir.join(format!("k8s-node-sysctls.{host_class}.yaml")),
+                            node_yaml.as_bytes(),
+                        ));
+                    }
                 }
                 for (path, content) in sysctl_files {
                     write_regular_file_nofollow(&path, content)?;
@@ -2540,7 +2641,10 @@ fn evaluate_paired_candidate(
             any_sig_improvement = true;
         }
 
-        // Optional paired knee evaluation (`Regime::Knee`).
+        // Optional paired knee evaluation (`Regime::Knee`), comparing the
+        // selected passing probe's offered rate (`offered_rps`, which equals
+        // the calibrated sustainable knee) while keeping its authentic measured
+        // `goodput_rps`, latency, error_rate, and counters intact.
         let knee_pairs = cand_by_sr
             .get(&(scen.as_str(), Regime::Knee))
             .map(Vec::as_slice)
@@ -2553,8 +2657,8 @@ fn evaluate_paired_candidate(
                     PairedSample::new(
                         i,
                         c.ab_order.unwrap_or(AbOrder::Ab),
-                        b.goodput_rps,
-                        c.goodput_rps,
+                        b.offered_rps,
+                        c.offered_rps,
                     )
                 })
                 .collect();
@@ -2745,140 +2849,172 @@ fn merge_derived_max(acc: &mut DerivedOverrides, plan: &SysctlPlan) {
     }
 }
 
-fn extract_searched_sysctls(
-    adopted_by_class: &BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)>,
-    reports: &BTreeMap<String, ClassEmitReport>,
-) -> SearchedSysctls {
-    let mut searched = SearchedSysctls::default();
-    if adopted_by_class.is_empty() {
-        return searched;
+fn parse_searched_u32(key: &str, val: &KnobValue) -> Result<u32, PipelineError> {
+    match val {
+        KnobValue::Int(i) => u32::try_from(*i).map_err(|_| PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!("sysctl value {i} out of u32 range"),
+        }),
+        _ => Err(PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!("expected non-negative integer for `{key}`, got {val:?}"),
+        }),
+    }
+}
+
+fn parse_searched_u8_flag(key: &str, val: &KnobValue) -> Result<u8, PipelineError> {
+    match val {
+        KnobValue::Int(i) => u8::try_from(*i).map_err(|_| PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!("sysctl value {i} out of u8 range"),
+        }),
+        KnobValue::Bool(b) => Ok(u8::from(*b)),
+        _ => Err(PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!("expected boolean or 0/1 integer for `{key}`, got {val:?}"),
+        }),
+    }
+}
+
+fn parse_searched_sysctls_map(
+    sysctls: &BTreeMap<String, KnobValue>,
+    busy_poll_rejected_reason: Option<&str>,
+) -> Result<SearchedSysctls, PipelineError> {
+    let mut searched = SearchedSysctls {
+        busy_poll_rejected_reason: busy_poll_rejected_reason.map(str::to_owned),
+        ..SearchedSysctls::default()
+    };
+    if sysctls.is_empty() {
+        return Ok(searched);
     }
 
-    // Collect sysctl keys shared across all adopted classes.
-    let mut shared_sysctls: BTreeMap<String, KnobValue> = BTreeMap::new();
-    let mut all_sys_keys = BTreeSet::new();
-    for (_, knobs) in adopted_by_class.values() {
-        for k in knobs.keys() {
-            if let Some(sk) = k.strip_prefix("sysctl.") {
-                all_sys_keys.insert(sk.to_owned());
-            }
-        }
-    }
-    for sk in all_sys_keys {
-        let full = format!("sysctl.{sk}");
-        let mut uniq = BTreeSet::new();
-        let mut sample = None;
-        let mut all_present = true;
-        for (_, knobs) in adopted_by_class.values() {
-            if let Some(v) = knobs.get(&full) {
-                uniq.insert(serde_json::to_string(v).unwrap_or_default());
-                sample = Some(v.clone());
-            } else {
-                all_present = false;
-            }
-        }
-        if all_present
-            && uniq.len() == 1
-            && let Some(v) = sample
-        {
-            shared_sysctls.insert(sk, v);
-        }
-    }
-
-    if !shared_sysctls.is_empty() {
-        searched.cpu_guard_passed = Some(true);
-    }
-
-    for (key, val) in &shared_sysctls {
+    searched.cpu_guard_passed = Some(true);
+    for (key, val) in sysctls {
         match key.as_str() {
-            "net.core.default_qdisc" => {
-                if let KnobValue::String(q) = val {
+            "net.core.default_qdisc" => match val {
+                KnobValue::String(q) => {
                     searched.default_qdisc = Some(VerifiedQdisc {
                         qdisc: q.clone(),
                         verified_active: true,
                         observed_packets: Some(1),
                     });
                 }
-            }
-            "net.ipv4.tcp_congestion_control" => {
-                if let KnobValue::String(cc) = val {
+                _ => {
+                    return Err(PipelineError::InvalidInput {
+                        field: format!("sysctl.{key}"),
+                        reason: format!("expected qdisc string for `{key}`, got {val:?}"),
+                    });
+                }
+            },
+            "net.ipv4.tcp_congestion_control" => match val {
+                KnobValue::String(cc) => {
                     searched.tcp_congestion_control = Some(cc.clone());
                 }
-            }
+                _ => {
+                    return Err(PipelineError::InvalidInput {
+                        field: format!("sysctl.{key}"),
+                        reason: format!(
+                            "expected congestion-control string for `{key}`, got {val:?}"
+                        ),
+                    });
+                }
+            },
             "net.ipv4.tcp_notsent_lowat" => {
-                if let KnobValue::Int(i) = val
-                    && let Ok(u) = u32::try_from(*i)
-                {
-                    searched.tcp_notsent_lowat = Some(u);
-                }
+                searched.tcp_notsent_lowat = Some(parse_searched_u32(key, val)?);
             }
-            "net.ipv4.tcp_slow_start_after_idle" => match val {
-                KnobValue::Int(i) => {
-                    if let Ok(u) = u8::try_from(*i) {
-                        searched.tcp_slow_start_after_idle = Some(u);
-                    }
-                }
-                KnobValue::Bool(b) => {
-                    searched.tcp_slow_start_after_idle = Some(u8::from(*b));
-                }
-                _ => {}
-            },
-            "net.ipv4.tcp_autocorking" => match val {
-                KnobValue::Int(i) => {
-                    if let Ok(u) = u8::try_from(*i) {
-                        searched.tcp_autocorking = Some(u);
-                    }
-                }
-                KnobValue::Bool(b) => {
-                    searched.tcp_autocorking = Some(u8::from(*b));
-                }
-                _ => {}
-            },
+            "net.ipv4.tcp_slow_start_after_idle" => {
+                searched.tcp_slow_start_after_idle = Some(parse_searched_u8_flag(key, val)?);
+            }
+            "net.ipv4.tcp_autocorking" => {
+                searched.tcp_autocorking = Some(parse_searched_u8_flag(key, val)?);
+            }
             "net.core.busy_poll" => {
-                if let KnobValue::Int(i) = val
-                    && let Ok(u) = u32::try_from(*i)
-                {
-                    searched.busy_poll = Some(u);
-                }
+                searched.busy_poll = Some(parse_searched_u32(key, val)?);
             }
             "net.core.busy_read" => {
-                if let KnobValue::Int(i) = val
-                    && let Ok(u) = u32::try_from(*i)
-                {
-                    searched.busy_read = Some(u);
-                }
+                searched.busy_read = Some(parse_searched_u32(key, val)?);
             }
             "net.core.netdev_max_backlog" => {
-                if let KnobValue::Int(i) = val
-                    && let Ok(u) = u32::try_from(*i)
-                {
-                    searched.netdev_max_backlog = Some(u);
-                }
+                searched.netdev_max_backlog = Some(parse_searched_u32(key, val)?);
             }
             "net.core.netdev_budget" => {
-                if let KnobValue::Int(i) = val
-                    && let Ok(u) = u32::try_from(*i)
-                {
-                    searched.netdev_budget = Some(u);
-                }
+                searched.netdev_budget = Some(parse_searched_u32(key, val)?);
             }
-            _ => {}
+            other => {
+                return Err(PipelineError::InvalidInput {
+                    field: format!("sysctl.{other}"),
+                    reason: format!(
+                        "adopted sysctl `{other}` cannot be represented in companion sysctl bundle; refusing to drop it silently"
+                    ),
+                });
+            }
         }
     }
+    Ok(searched)
+}
 
+fn extract_searched_sysctls_by_class(
+    adopted_by_class: &BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)>,
+    reports: &BTreeMap<String, ClassEmitReport>,
+    promote_shared_to_base: bool,
+) -> Result<(SearchedSysctls, BTreeMap<String, SearchedSysctls>), PipelineError> {
     // Record rejected busy_poll reason if any class rejected busy_poll > 0.
+    let mut busy_poll_rejected_reason = None;
     for cls in reports.values() {
         for rej in &cls.rejected {
             if let Some(KnobValue::Int(bp)) = rej.knobs.get("sysctl.net.core.busy_poll")
                 && *bp > 0
                 && let Some(reason) = rej.reasons.iter().find(|r| r.contains("idle CPU"))
             {
-                searched.busy_poll_rejected_reason = Some(reason.clone());
+                busy_poll_rejected_reason = Some(reason.clone());
             }
         }
     }
 
-    searched
+    let mut per_class_raw: BTreeMap<String, BTreeMap<String, KnobValue>> = BTreeMap::new();
+    let mut per_class_searched = BTreeMap::new();
+    let mut all_sys_keys = BTreeSet::new();
+    for (host_class, (_, knobs)) in adopted_by_class {
+        let mut class_sys = BTreeMap::new();
+        for (k, v) in knobs {
+            if let Some(sk) = k.strip_prefix("sysctl.") {
+                all_sys_keys.insert(sk.to_owned());
+                class_sys.insert(sk.to_owned(), v.clone());
+            }
+        }
+        let parsed = parse_searched_sysctls_map(&class_sys, busy_poll_rejected_reason.as_deref())?;
+        per_class_raw.insert(host_class.clone(), class_sys);
+        per_class_searched.insert(host_class.clone(), parsed);
+    }
+
+    // Only promote identical sysctls into the shared base `99-<svc>.conf` when
+    // every observed class adopted and no planned shard is missing.
+    let mut shared_raw: BTreeMap<String, KnobValue> = BTreeMap::new();
+    if promote_shared_to_base && !per_class_raw.is_empty() {
+        for sk in &all_sys_keys {
+            let mut uniq = BTreeSet::new();
+            let mut sample = None;
+            let mut all_present = true;
+            for sys_map in per_class_raw.values() {
+                if let Some(v) = sys_map.get(sk) {
+                    uniq.insert(serde_json::to_string(v).unwrap_or_default());
+                    sample = Some(v.clone());
+                } else {
+                    all_present = false;
+                }
+            }
+            if all_present
+                && uniq.len() == 1
+                && let Some(v) = sample
+            {
+                shared_raw.insert(sk.clone(), v);
+            }
+        }
+    }
+
+    let shared_searched =
+        parse_searched_sysctls_map(&shared_raw, busy_poll_rejected_reason.as_deref())?;
+    Ok((shared_searched, per_class_searched))
 }
 
 // ============================================================================
@@ -3180,6 +3316,14 @@ pub fn render_emit_report_md(report: &EmitReport) -> String {
                     rej.reasons.join("; ")
                 );
             }
+        }
+        out.push('\n');
+    }
+
+    if !report.notes.is_empty() {
+        let _ = writeln!(out, "### Notes\n");
+        for note in &report.notes {
+            let _ = writeln!(out, "- {note}");
         }
         out.push('\n');
     }

@@ -798,16 +798,26 @@ fn escape_regex_literal(raw: &str) -> String {
     escaped
 }
 
-/// Synthesize a validated Schema v2 [`Profile`] from a base profile, optional
-/// shared/global knobs, and per-host-class adopted knob maps.
+/// Synthesize a validated Schema v2 [`Profile`] from a base profile and
+/// per-host-class adopted knob maps.
 ///
-/// Knobs identical across all adopted classes (or adopted when only one class
-/// adopted) are emitted into the base section; class-specific differences are
-/// emitted into exact full-class `[[<family>.<section>.when]]` blocks matching
-/// `{cpu_vendor, cpu_model, arch, cpus}`.
+/// When `promote_shared_to_base` is `true` (every observed host class adopted
+/// and no planned confirm shards are missing), knobs identical across all
+/// adopting classes are emitted into the base section while class-specific
+/// differences go into exact full-class `[[<family>.<section>.when]]` blocks
+/// matching `{cpu_vendor, cpu_model, arch, cpus}`.
+///
+/// When `promote_shared_to_base` is `false` (for example, when any observed
+/// class received [`crate::pipeline::ClassVerdict::KeepDefaults`] or
+/// [`crate::pipeline::ClassVerdict::InsufficientCoverage`], or a planned shard
+/// is missing), **no** adopted knobs are promoted into the unconditional base
+/// section; every adopting class's knobs are emitted exclusively inside exact
+/// full-class `[[...when]]` overrides so non-adopting classes retain the
+/// untouched base profile.
 pub fn synthesize_emitted_profile(
     base: &Profile,
     adopted_by_class: &BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)>,
+    promote_shared_to_base: bool,
     meta: Meta,
 ) -> Result<Profile, PipelineError> {
     let mut profile = base.clone();
@@ -835,32 +845,35 @@ pub fn synthesize_emitted_profile(
         class_profile_knobs.insert(class_id.as_str(), (fp, filtered));
     }
 
-    // Any knob with an identical value across ALL adopted classes goes into
-    // the base profile; divergent knobs go into exact per-class `[[...when]]`
-    // blocks so no class silently receives another class's tuning.
+    // Only promote identical knobs into the unconditional base profile when
+    // `promote_shared_to_base` is true (confirmed across every affected class).
+    // Otherwise emit all adopted knobs inside exact full-class `[[...when]]`
+    // blocks so non-adopting classes keep their untouched baseline.
     let mut shared_knobs = BTreeMap::new();
-    let mut divergent_keys = BTreeSet::new();
+    let mut when_keys = BTreeSet::new();
     for key in &all_keys {
-        let mut unique_json = BTreeSet::new();
-        let mut sample_val: Option<&KnobValue> = None;
-        let mut present_in_all = true;
-        for (_, knobs) in class_profile_knobs.values() {
-            if let Some(v) = knobs.get(key) {
-                let encoded = serde_json::to_string(v).unwrap_or_default();
-                unique_json.insert(encoded);
-                sample_val = Some(v);
-            } else {
-                present_in_all = false;
+        if promote_shared_to_base {
+            let mut unique_json = BTreeSet::new();
+            let mut sample_val: Option<&KnobValue> = None;
+            let mut present_in_all = true;
+            for (_, knobs) in class_profile_knobs.values() {
+                if let Some(v) = knobs.get(key) {
+                    let encoded = serde_json::to_string(v).unwrap_or_default();
+                    unique_json.insert(encoded);
+                    sample_val = Some(v);
+                } else {
+                    present_in_all = false;
+                }
+            }
+            if present_in_all
+                && unique_json.len() == 1
+                && let Some(val) = sample_val
+            {
+                shared_knobs.insert(key.clone(), val.clone());
+                continue;
             }
         }
-        if present_in_all
-            && unique_json.len() == 1
-            && let Some(val) = sample_val
-        {
-            shared_knobs.insert(key.clone(), val.clone());
-        } else {
-            divergent_keys.insert(key.clone());
-        }
+        when_keys.insert(key.clone());
     }
 
     // Apply shared knobs onto base profile.
@@ -869,12 +882,12 @@ pub fn synthesize_emitted_profile(
         profile = mat.profile;
     }
 
-    // Emit per-class `[[...when]]` overrides for divergent knobs.
-    if !divergent_keys.is_empty() {
+    // Emit per-class `[[...when]]` overrides for all class-scoped knobs.
+    if !when_keys.is_empty() {
         for (fp, knobs) in class_profile_knobs.values() {
             let class_diff: BTreeMap<String, KnobValue> = knobs
                 .iter()
-                .filter(|(k, _)| divergent_keys.contains(k.as_str()))
+                .filter(|(k, _)| when_keys.contains(k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             if class_diff.is_empty() {
