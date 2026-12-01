@@ -11,9 +11,9 @@ spec:
   securityContext:
     sysctls:
       - name: "net.ipv4.tcp_rmem"
-        value: "4096 131072 20971520"
+        value: "4096 131072 6291456"
       - name: "net.ipv4.tcp_wmem"
-        value: "4096 16384 20971520"
+        value: "4096 16384 5242880"
       - name: "net.ipv4.ip_local_port_range"
         value: "10240 65535"
 
@@ -24,8 +24,8 @@ spec:
 #   net.ipv4.tcp_mtu_probing = 1
 
 # Host-only node sysctls (cannot be set in pod securityContext; see k8s-node-sysctls.yaml):
-#   net.core.rmem_max = 16777216
-#   net.core.wmem_max = 16777216
-#   net.ipv4.udp_mem = 2441407 4882813 9765625
+#   net.core.rmem_max = 4194304
+#   net.core.wmem_max = 4194304
+#   net.ipv4.udp_mem = 610352 1220704 2441407
 #   net.core.optmem_max = 65536
 #   net.core.netdev_max_backlog = 16384

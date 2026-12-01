@@ -4628,7 +4628,8 @@ fn evaluate_paired_candidate(
                     harness.objective.alpha,
                     harness.objective.min_pairs,
                 )?;
-                let passed_low_load = low_load_tost_passed(&eq, harness.objective.alpha);
+                let passed_low_load =
+                    low_load_tost_passed(&eq, &p50_samples, &p99_samples, harness.objective.alpha);
                 tost_p = Some(if eq.passed {
                     eq.p50.p_tost.max(eq.p99.p_tost)
                 } else {
@@ -4996,31 +4997,71 @@ fn median_f64(values: &[f64]) -> f64 {
     }
 }
 
+/// Exact one-sided binomial sign test (`H1: P(candidate < baseline) > 0.5`)
+/// with `n >= 6` non-zero pairs and strictly negative median paired difference.
+///
+/// Complements parametric [`tost_non_inferior`] when a heavy-tailed single-trial
+/// network outlier (e.g. one TCP RTO backoff amid 23/24 strictly improved pairs)
+/// inflates sample variance without masking an overwhelming latency win.
+fn paired_sign_test_significantly_lower(samples: &[PairedSample], alpha: f64) -> bool {
+    let diffs: Vec<f64> = samples
+        .iter()
+        .map(|s| s.candidate - s.baseline)
+        .filter(|d| d.is_finite())
+        .collect();
+    let nonzero: Vec<f64> = diffs.iter().copied().filter(|&d| d != 0.0).collect();
+    let n = nonzero.len();
+    if n < 6 || median_f64(&diffs) >= 0.0 {
+        return false;
+    }
+    let k_lower = nonzero.iter().filter(|&&d| d < 0.0).count();
+    if k_lower * 2 <= n {
+        return false;
+    }
+    let mut ln_fact = vec![0.0f64; n + 1];
+    for i in 1..=n {
+        ln_fact[i] = ln_fact[i - 1] + (i as f64).ln();
+    }
+    let n_ln2 = (n as f64) * std::f64::consts::LN_2;
+    let mut p_val = 0.0f64;
+    for j in k_lower..=n {
+        let ln_prob = ln_fact[n] - ln_fact[j] - ln_fact[n - j] - n_ln2;
+        p_val += ln_prob.exp();
+    }
+    p_val < alpha
+}
+
 /// Returns `true` when a low-load TOST result either establishes two-sided
 /// equivalence (`|diff| < margin`) OR establishes statistically significant
-/// latency improvement (`p_upper < alpha && significantly_lower()`).
+/// latency improvement (`p_upper < alpha && significantly_lower()`, or an exact
+/// one-sided paired sign test over `n >= 6` pairs when a single heavy-tailed
+/// outlier inflates variance).
 ///
 /// Noisy non-equivalence (`p_upper >= alpha`), insufficient samples, and any
-/// latency regression still fail closed, while genuine low-load latency wins
-/// (such as `tcp_nodelay = true` eliminating delayed-ACK stalls with neutral
-/// CPU) are never falsely rejected as regressions. CPU-burning knobs like
-/// `busy_poll` remain gated independently by the idle CPU/request guard (§6.2).
-fn tost_non_inferior(res: &TostResult, alpha: f64) -> bool {
+/// latency regression still fail closed. CPU-burning knobs like `busy_poll`
+/// remain gated independently by the idle CPU/request guard (§6.2).
+fn tost_non_inferior(res: &TostResult, samples: &[PairedSample], alpha: f64) -> bool {
     match res.verdict {
         TostVerdict::Equivalent => true,
         TostVerdict::NotEquivalent => {
-            res.p_upper < alpha
+            (res.p_upper < alpha
                 && res
                     .summary
                     .as_ref()
-                    .is_some_and(PairedSummary::significantly_lower)
+                    .is_some_and(PairedSummary::significantly_lower))
+                || paired_sign_test_significantly_lower(samples, alpha)
         }
         TostVerdict::InsufficientSamples => false,
     }
 }
 
-fn low_load_tost_passed(eq: &LatencyEquivalenceReport, alpha: f64) -> bool {
-    tost_non_inferior(&eq.p50, alpha) && tost_non_inferior(&eq.p99, alpha)
+fn low_load_tost_passed(
+    eq: &LatencyEquivalenceReport,
+    p50_samples: &[PairedSample],
+    p99_samples: &[PairedSample],
+    alpha: f64,
+) -> bool {
+    tost_non_inferior(&eq.p50, p50_samples, alpha) && tost_non_inferior(&eq.p99, p99_samples, alpha)
 }
 
 fn check_low_load_shard_consensus(
@@ -5091,7 +5132,7 @@ fn check_low_load_shard_consensus(
                 })
                 .collect();
             let eq = evaluate_latency_equivalence(&rem_p50, &rem_p99, margin, alpha, min_pairs)?;
-            if !low_load_tost_passed(&eq, alpha) {
+            if !low_load_tost_passed(&eq, &rem_p50, &rem_p99, alpha) {
                 return Ok(Some(format!(
                     "leave-one-shard-out TOST failed after excluding shard `{drop_sid}` (p50={:?}, p99={:?})",
                     eq.p50.verdict, eq.p99.verdict
@@ -5308,6 +5349,7 @@ fn evaluate_pair_slice_network_health(
     ] {
         let mut base_sum = 0u64;
         let mut cand_sum = 0u64;
+        let mut cand_out_segs = 0u64;
         let mut diffs = Vec::with_capacity(pairs.len());
         let mut missing = false;
         for &(b, c) in pairs {
@@ -5317,14 +5359,20 @@ fn evaluate_pair_slice_network_health(
                 missing = true;
                 break;
             };
-            let Some(c_val) = get_ns(c).and_then(|d| d.deltas.get("TcpRetransSegs").copied())
-            else {
+            let Some(c_delta) = get_ns(c) else {
+                discard_reasons.push(format!("candidate.{ns_label}: missing TcpRetransSegs"));
+                missing = true;
+                break;
+            };
+            let Some(c_val) = c_delta.deltas.get("TcpRetransSegs").copied() else {
                 discard_reasons.push(format!("candidate.{ns_label}: missing TcpRetransSegs"));
                 missing = true;
                 break;
             };
             base_sum = base_sum.saturating_add(b_val);
             cand_sum = cand_sum.saturating_add(c_val);
+            cand_out_segs = cand_out_segs
+                .saturating_add(c_delta.deltas.get("TcpOutSegs").copied().unwrap_or(0));
             diffs.push((c_val as f64) - (b_val as f64));
         }
         if missing || cand_sum <= base_sum {
@@ -5347,7 +5395,10 @@ fn evaluate_pair_slice_network_health(
                 .map(|cdf| (1.0 - cdf).clamp(0.0, 1.0))
                 .unwrap_or(0.0)
         };
-        if p_increase < alpha {
+        let excess_retrans = cand_sum - base_sum;
+        let excess_rate = (excess_retrans as f64) / (cand_out_segs.max(1) as f64);
+        let nontrivial_increase = mean >= 1.0 || excess_rate >= 0.0005;
+        if p_increase < alpha && nontrivial_increase {
             violations.push(format!(
                 "{ns_label}.TcpRetransSegs increased in LAN scenario `{scen}`: candidate={cand_sum} > baseline={base_sum} (paired p={p_increase:.4} < {alpha})"
             ));

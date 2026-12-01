@@ -1680,3 +1680,193 @@ fn verify_lan_retransmit_guard_distinguishes_noise_from_real_increase() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reference_ref_server_sysctl_and_k8s_companions_stay_in_sync_with_profile() {
+    let root = repo_root();
+    let profile_path = root.join("tuning/ref-server/profile.toml");
+    let bundle_dir = root.join("tuning/ref-server");
+    let regen_dir = temp_dir("ref-server-sysctl-sync");
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "sysctl",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--service",
+            "ref-server",
+            "--expected-conns",
+            "1000",
+            "--target-kernel",
+            "6.8",
+            "--page-size",
+            "4096",
+            "--k8s-version",
+            "1.32",
+            "--out-dir",
+            regen_dir.to_str().unwrap(),
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+
+    for rel in [
+        "sysctl/99-ref-server.conf",
+        "k8s-sysctls.yaml",
+        "k8s-unsafe-sysctls.yaml",
+        "k8s-node-sysctls.yaml",
+        "host-notes.md",
+    ] {
+        let committed = fs::read_to_string(bundle_dir.join(rel)).unwrap();
+        let expected = fs::read_to_string(regen_dir.join(rel)).unwrap();
+        assert_eq!(
+            committed, expected,
+            "committed `tuning/ref-server/{rel}` drifted from `cargo tokio-tune sysctl` output"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&regen_dir);
+}
+
+#[test]
+fn verify_sign_test_tolerates_single_heavy_tailed_outlier_amid_consistent_low_load_wins_and_sub_noise_lan_retrans()
+ {
+    use cargo_tokio_tune::pipeline::{
+        COMMITTED_CANDIDATE_ID, EmitOptions, PlanOptions, build_plan, run_emit,
+    };
+    use tokio_tune_probe::TransportCountersDelta;
+
+    let root = repo_root();
+    let cfg_path = root.join("tuning/ref-server/tokio-tune.toml");
+    let profile_path = root.join("tuning/ref-server/profile.toml");
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let dir = temp_dir("sign-test-outlier");
+
+    let plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            service: Some("ref-server".to_owned()),
+            run_id: "sign-test-1".to_owned(),
+            shards: 3,
+            confirm_shards: Some(3),
+            runners: vec!["ubuntu-24.04-arm".to_owned()],
+            points: None,
+            seed: 0,
+            profile_path: Some(profile_path.clone()),
+            expected_connections: 1_000,
+            min_shards_per_class: 1,
+            top_k: 4,
+            confirm_replicates: 4,
+        },
+    )
+    .unwrap();
+
+    let netns_with = |retrans: u64, out_segs: u64| {
+        let mut deltas = BTreeMap::new();
+        for key in [
+            "UdpRcvbufErrors",
+            "UdpSndbufErrors",
+            "UdpInErrors",
+            "TcpInSegs",
+        ] {
+            deltas.insert(key.to_owned(), 0);
+        }
+        deltas.insert("TcpOutSegs".to_owned(), out_segs);
+        deltas.insert("TcpRetransSegs".to_owned(), retrans);
+        Some(TransportCountersDelta {
+            before_netns_inode: Some("net:[1]".to_owned()),
+            after_netns_inode: Some("net:[1]".to_owned()),
+            netns_verified: true,
+            netns_mismatch: false,
+            deltas,
+            missing_counters: Vec::new(),
+            regressed_counters: Vec::new(),
+            parse_errors: Vec::new(),
+            complete: true,
+        })
+    };
+
+    let fp = fp_arm();
+    let mut confirm_files = Vec::new();
+    for shard_idx in 0..3usize {
+        let sid = format!("shard-{shard_idx}-ARM64");
+        let file = dir.join(format!("confirm-{shard_idx}-ARM64.jsonl"));
+        for scen in ["lan", "cross_region"] {
+            for regime in [
+                Regime::Idle,
+                Regime::Moderate,
+                Regime::Peak,
+                Regime::Overload,
+            ] {
+                for pair_idx in 0..4usize {
+                    let (base_p99, cand_p99) = match (scen, regime) {
+                        // 11 of 12 pairs strictly improve (-20ms), while 1 pair hits a 2.5s RTO outlier.
+                        ("cross_region", Regime::Moderate) if shard_idx == 2 && pair_idx == 3 => {
+                            (185_000_000, 2_500_000_000)
+                        }
+                        ("cross_region", Regime::Moderate) => (185_000_000, 165_000_000),
+                        ("cross_region", _) => (180_000_000, 110_000_000),
+                        _ => (2_200_000, 2_180_000),
+                    };
+                    // 3 single-packet RACK-TLP probes out of 12 * 15,000 = 180,000 TCP segments (0.0017%).
+                    let cand_retrans =
+                        u64::from(scen == "lan" && regime == Regime::Idle && pair_idx == 0);
+                    let mut base = make_trial(
+                        &sid,
+                        "baseline",
+                        true,
+                        &fp,
+                        scen,
+                        regime,
+                        Some(pair_idx),
+                        base_p99,
+                        1_000.0,
+                        Some(0.0),
+                        TrialStatus::Valid,
+                    );
+                    base.run_id = "sign-test-1".to_owned();
+                    base.server_netns = netns_with(0, 15_000);
+                    base.client_netns = netns_with(0, 15_000);
+
+                    let mut cand = make_trial(
+                        &sid,
+                        COMMITTED_CANDIDATE_ID,
+                        false,
+                        &fp,
+                        scen,
+                        regime,
+                        Some(pair_idx),
+                        cand_p99,
+                        1_000.0,
+                        Some(0.0),
+                        TrialStatus::Valid,
+                    );
+                    cand.run_id = "sign-test-1".to_owned();
+                    cand.server_netns = netns_with(cand_retrans, 15_000);
+                    cand.client_netns = netns_with(0, 15_000);
+
+                    append_trial_jsonl(&file, &base).unwrap();
+                    append_trial_jsonl(&file, &cand).unwrap();
+                }
+            }
+        }
+        confirm_files.push(file);
+    }
+
+    let mut opts = EmitOptions::new(PipelineMode::Verify, "ref-server");
+    opts.confirm_files = confirm_files;
+    opts.profile_path = Some(profile_path);
+    let outcome = run_emit(&harness, &plan, &opts).unwrap();
+    assert!(
+        outcome.report.overall_passed,
+        "7/8 consistent low-load wins with 1 outlier and sub-0.01% LAN RACK-TLP must pass:\n{}",
+        outcome.report_markdown
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

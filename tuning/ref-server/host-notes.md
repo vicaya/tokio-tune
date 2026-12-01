@@ -3,7 +3,7 @@
 These items live outside `sysctl.d` (NIC/driver or live qdisc state) and are
 advisory only. Validate changes under load before rolling out fleet-wide.
 
-- **Design envelope:** `target_rtt = 80ms`, `target_bandwidth = 1Gbit` (`bdp ~= 10000000B`)
+- **Design envelope:** `target_rtt = 80ms`, `target_bandwidth = 250Mbit` (`bdp ~= 2500000B`)
 - **Target kernel:** `6.8.0`
 - **Target kernel page size:** `4KiB` (4096 bytes)
 - **Target Kubernetes version:** `1.32`
@@ -37,7 +37,7 @@ HTTP/2 flow-control windows live in userspace and are intentionally **not** coup
 
 | Section | Expected conns | Connection window | Worst-case userspace memory | Mode |
 |---|---:|---:|---:|---|
-| `h2.grpc` | 1000 | 40000000B | 39062500KiB | static |
+| `h2.grpc` | 1000 | 10000000B | 9765625KiB | static |
 
 ## Kubernetes deployment summary
 

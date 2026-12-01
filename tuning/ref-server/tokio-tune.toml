@@ -56,7 +56,9 @@ max_error_rate = "1%"
 # 200us absolute floor accommodates 2-vCPU GitHub Actions scheduling jitter on
 # ~1.7ms LAN p50 during 5s PR smoke trials while keeping a tight 5% WAN bound.
 equivalence_margin = { rel = "5%", abs = "200us" }
-cpu_guard_idle = 1.05
+# 1.10 accommodates 10ms `/proc/self/stat` jiffy quantization on 5s PR smoke
+# `idle` trials (~0.11s total CPU) while still rejecting busy-polling (+38%).
+cpu_guard_idle = 1.10
 aggregate = "minimax_regret"
 alpha = 0.05
 min_pairs = 4
