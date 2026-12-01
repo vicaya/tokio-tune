@@ -19,13 +19,18 @@ use crate::harness_config::{
     ConfigError, CpuAllocation, HarnessConfig, ReadyProbe, ScenarioConfig, default_scenarios,
 };
 use crate::netns_runner::{
-    ContaminationThresholds, DEFAULT_ENDPOINT_QDISC, DEFAULT_SERVER_IP, LocalNetns,
-    LocalNetnsConfig, TrialExecutionSpec, WorkloadPrivilegePolicy, allocate_byte_budget,
-    build_loadgen_args, detect_host_allowed_cpus, probe_ready_once, run_local_netns_trial,
-    split_qdisc_and_sysctls, validate_qdisc_name, validate_supported_ready_probe,
+    BarrierPrivilegePlan, ContaminationThresholds, DEFAULT_ENDPOINT_QDISC, DEFAULT_SERVER_IP,
+    LocalNetns, LocalNetnsConfig, TrialExecutionSpec, WorkloadPrivilegePolicy,
+    allocate_byte_budget, build_loadgen_args, detect_current_uid_gid, detect_host_allowed_cpus,
+    detect_sudo_uid_gid, lock_file_acquire_direct, lock_file_release_direct,
+    lock_file_verify_direct, probe_ready_once, resolve_workload_uid_gid_from,
+    run_local_netns_trial, select_lock_dir, split_qdisc_and_sysctls, validate_qdisc_name,
+    validate_supported_ready_probe,
 };
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
-use crate::stats::{Regime, StatsError, append_trial_jsonl};
+use crate::stats::{
+    Regime, StatsError, append_trial_jsonl_to_writer, open_trial_jsonl_append_nofollow,
+};
 use crate::sysctl::{
     DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError, HostKernelCaps, K8sVersion,
     SearchedSysctls, SysctlEmitOptions, emit_bundle, parse_target_kernel, plan_sysctls,
@@ -110,6 +115,9 @@ pub enum Command {
     /// Internal readiness probe helper invoked inside `netns: server`.
     #[command(name = "internal-probe-ready", hide = true)]
     InternalProbeReady(InternalProbeReadyArgs),
+    /// Internal privileged lock helper invoked via `sudo -n` by non-root `--sudo` runs.
+    #[command(name = "__internal-lock", hide = true)]
+    InternalLock(InternalLockArgs),
 }
 
 /// Arguments for `cargo tokio-tune explain`.
@@ -460,6 +468,40 @@ pub struct InternalProbeReadyArgs {
     pub timeout_ms: u64,
 }
 
+/// Hidden helper arguments for `cargo-tokio-tune __internal-lock`.
+#[derive(Debug, Args)]
+pub struct InternalLockArgs {
+    /// Lock action (`acquire`, `release`, or `verify`).
+    #[arg(value_enum)]
+    pub action: InternalLockAction,
+    /// Directory storing `<name>.lock`.
+    #[arg(long)]
+    pub lock_dir: PathBuf,
+    /// Lock resource name (prefix or `__host_sysctls__`).
+    #[arg(long)]
+    pub name: String,
+    /// Run ID recorded in or checked against the lockfile.
+    #[arg(long)]
+    pub run_id: Option<String>,
+    /// PID of the invoking controller process that owns the lease.
+    #[arg(long)]
+    pub holder_pid: u32,
+    /// Whether the invoking controller already tracks ownership in-process.
+    #[arg(long)]
+    pub owned_in_process: bool,
+}
+
+/// Supported actions for `cargo-tokio-tune __internal-lock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InternalLockAction {
+    /// Atomically acquire `<lock_dir>/<name>.lock`.
+    Acquire,
+    /// Release `<lock_dir>/<name>.lock` if owned by `(holder_pid, run_id)` or stale.
+    Release,
+    /// Verify `<lock_dir>/<name>.lock` is absent, stale, or owned by caller.
+    Verify,
+}
+
 /// Normalize Cargo subcommand invocation (`cargo tokio-tune ...` passes
 /// `"tokio-tune"` as `argv[1]`) so both `cargo tokio-tune <cmd>` and
 /// `cargo-tokio-tune <cmd>` work identically.
@@ -519,6 +561,7 @@ where
         Command::Env(args) => run_env(args, stdout),
         Command::Run(args) => run_trial_cmd(args, stdout, stderr),
         Command::InternalProbeReady(args) => run_internal_probe_ready(args),
+        Command::InternalLock(args) => run_internal_lock(args, stderr),
     }
 }
 
@@ -784,6 +827,7 @@ fn run_env<W: Write>(args: EnvArgs, stdout: &mut W) -> Result<(), CliError> {
                 mtu: setup.mtu,
                 use_sudo: setup.sudo,
                 default_qdisc: setup.qdisc.clone(),
+                lock_dir: select_lock_dir(setup.sudo),
                 ..LocalNetnsConfig::default()
             })?;
 
@@ -840,6 +884,7 @@ fn run_env<W: Write>(args: EnvArgs, stdout: &mut W) -> Result<(), CliError> {
             let provider = LocalNetns::new(LocalNetnsConfig {
                 prefix: td.prefix.clone(),
                 use_sudo: td.sudo,
+                lock_dir: select_lock_dir(td.sudo),
                 ..LocalNetnsConfig::default()
             })?;
             let names = provider.names()?;
@@ -951,7 +996,7 @@ fn run_trial_cmd<W1: Write, W2: Write>(
         use_sudo: args.sudo,
         default_qdisc: effective_qdisc.clone(),
         privilege_policy,
-        ..LocalNetnsConfig::default()
+        lock_dir: select_lock_dir(args.sudo),
     })?;
 
     if args.dry_run {
@@ -996,6 +1041,13 @@ fn run_trial_cmd<W1: Write, W2: Write>(
         return Ok(());
     }
 
+    // Reject unachievable privilege transitions (e.g. non-root `--run-as`
+    // without `--sudo`) before acquiring leases or touching namespaces.
+    let current_uid_gid = detect_current_uid_gid();
+    let resolved_drop_to =
+        resolve_workload_uid_gid_from(privilege_policy, current_uid_gid, detect_sudo_uid_gid())?;
+    let _ = BarrierPrivilegePlan::resolve(current_uid_gid, resolved_drop_to, args.sudo)?;
+
     // Hold an exclusive prefix lease across the ENTIRE trial operation
     // (whether provisioning fresh namespaces or reusing an existing `env setup`
     // topology), including any requested `--teardown`.
@@ -1005,6 +1057,25 @@ fn run_trial_cmd<W1: Write, W2: Write>(
         (nodes, lease)
     } else {
         provider.attach_existing_topology(&topology)?
+    };
+
+    // Pin `--out` with `O_NOFOLLOW` BEFORE launching any config-controlled
+    // target or loadgen workload so a dropped-privilege workload cannot swap
+    // `out_path` with a symlink mid-trial to redirect post-trial root writes.
+    let mut pinned_out = match args.out.as_ref() {
+        Some(out_path) => match open_trial_jsonl_append_nofollow(out_path) {
+            Ok(file) => Some((out_path.clone(), file)),
+            Err(err) => {
+                if args.teardown
+                    && let Err(td_err) = provider.teardown(&args.run_id)
+                {
+                    writeln!(stderr, "warning: teardown failed: {td_err}")?;
+                }
+                drop(_prefix_lease);
+                return Err(err.into());
+            }
+        },
+        None => None,
     };
 
     let spec = TrialExecutionSpec {
@@ -1044,9 +1115,9 @@ fn run_trial_cmd<W1: Write, W2: Write>(
     drop(_prefix_lease);
     let outcome = trial_res?;
 
-    if let Some(ref out_path) = args.out {
+    if let Some((out_path, ref mut out_file)) = pinned_out {
         for attempt in &outcome.attempts {
-            append_trial_jsonl(out_path, attempt)?;
+            append_trial_jsonl_to_writer(out_file, &out_path, attempt)?;
         }
         writeln!(
             stdout,
@@ -1076,5 +1147,38 @@ fn run_internal_probe_ready(args: InternalProbeReadyArgs) -> Result<(), CliError
         }));
     };
     probe_ready_once(&probe, timeout)?;
+    Ok(())
+}
+
+fn run_internal_lock<W: Write>(args: InternalLockArgs, stderr: &mut W) -> Result<(), CliError> {
+    let res = match args.action {
+        InternalLockAction::Acquire => {
+            let run_id = args.run_id.as_deref().ok_or_else(|| {
+                CliError::Provider(ProviderError::InvalidInput {
+                    field: "run_id".to_owned(),
+                    reason: "`__internal-lock acquire` requires `--run-id`".to_owned(),
+                })
+            })?;
+            lock_file_acquire_direct(&args.lock_dir, &args.name, run_id, args.holder_pid)
+                .map(|_| ())
+        }
+        InternalLockAction::Release => lock_file_release_direct(
+            &args.lock_dir,
+            &args.name,
+            args.run_id.as_deref(),
+            args.holder_pid,
+        ),
+        InternalLockAction::Verify => lock_file_verify_direct(
+            &args.lock_dir,
+            &args.name,
+            args.run_id.as_deref(),
+            args.holder_pid,
+            args.owned_in_process,
+        ),
+    };
+    if let Err(ProviderError::Conflict { ref reason, .. }) = res {
+        let _ = writeln!(stderr, "LOCK_CONFLICT: {reason}");
+    }
+    res?;
     Ok(())
 }

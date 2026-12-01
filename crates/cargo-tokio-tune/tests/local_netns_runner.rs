@@ -1141,7 +1141,17 @@ fn sysctl_scope_split_and_transaction_lifecycle() {
             "4096 131072 16777216".to_owned(),
         ),
     ]);
-    let tx = SysctlTransaction::apply(&mock, false, "tt-server", Some(&k68), &entries).unwrap();
+    let lock_dir_lifecycle = temp_dir("sysctl-lifecycle-lock");
+    let tx = SysctlTransaction::apply_with_lock_dir(
+        &mock,
+        false,
+        "tt-server",
+        Some(&k68),
+        &entries,
+        &lock_dir_lifecycle,
+        false,
+    )
+    .unwrap();
     assert_eq!(
         tx.applied_keys(),
         vec![
@@ -1151,6 +1161,7 @@ fn sysctl_scope_split_and_transaction_lifecycle() {
         ]
     );
     tx.restore().unwrap();
+    let _ = std::fs::remove_dir_all(&lock_dir_lifecycle);
 
     let cmds: Vec<String> = log.lock().unwrap().iter().map(cmd_str).collect();
     assert_eq!(
@@ -1175,6 +1186,7 @@ fn sysctl_scope_split_and_transaction_lifecycle() {
 #[test]
 fn sysctl_transaction_drop_rollback_and_restore_error_aggregation() {
     let k68 = Version::new(6, 8, 0);
+    let lock_dir = temp_dir("sysctl-drop-rollback-lock");
 
     // 1. Drop auto-restores without explicit restore()
     let (mock_drop, log_drop) = MockRunner::with_responder(|req| {
@@ -1191,8 +1203,16 @@ fn sysctl_transaction_drop_rollback_and_restore_error_aggregation() {
     });
     {
         let entries = BTreeMap::from([("net.core.rmem_max".to_owned(), "8388608".to_owned())]);
-        let _tx =
-            SysctlTransaction::apply(&mock_drop, false, "tt-server", Some(&k68), &entries).unwrap();
+        let _tx = SysctlTransaction::apply_with_lock_dir(
+            &mock_drop,
+            false,
+            "tt-server",
+            Some(&k68),
+            &entries,
+            &lock_dir,
+            false,
+        )
+        .unwrap();
     }
     let drop_cmds: Vec<String> = log_drop.lock().unwrap().iter().map(cmd_str).collect();
     assert_eq!(
@@ -1227,7 +1247,18 @@ fn sysctl_transaction_drop_rollback_and_restore_error_aggregation() {
         ("net.core.rmem_max".to_owned(), "8388608".to_owned()),
         ("net.ipv4.tcp_notsent_lowat".to_owned(), "131072".to_owned()),
     ]);
-    assert!(SysctlTransaction::apply(&mock_rb, false, "tt-server", Some(&k68), &entries).is_err());
+    assert!(
+        SysctlTransaction::apply_with_lock_dir(
+            &mock_rb,
+            false,
+            "tt-server",
+            Some(&k68),
+            &entries,
+            &lock_dir,
+            false,
+        )
+        .is_err()
+    );
     let rb_cmds: Vec<String> = log_rb.lock().unwrap().iter().map(cmd_str).collect();
     assert_eq!(rb_cmds.last().unwrap(), "sysctl -w net.core.rmem_max=100");
 
@@ -1254,7 +1285,16 @@ fn sysctl_transaction_drop_rollback_and_restore_error_aggregation() {
             stderr: String::new(),
         })
     });
-    let tx = SysctlTransaction::apply(&mock_rf, false, "tt-server", Some(&k68), &entries).unwrap();
+    let tx = SysctlTransaction::apply_with_lock_dir(
+        &mock_rf,
+        false,
+        "tt-server",
+        Some(&k68),
+        &entries,
+        &lock_dir,
+        false,
+    )
+    .unwrap();
     let err = tx.restore().unwrap_err();
     assert!(err.to_string().contains("failed to restore 2 sysctl(s)"));
     let rf_cmds: Vec<String> = log_rf.lock().unwrap().iter().map(cmd_str).collect();
@@ -1263,6 +1303,7 @@ fn sysctl_transaction_drop_rollback_and_restore_error_aggregation() {
         2,
         "must attempt every key during restore"
     );
+    let _ = std::fs::remove_dir_all(&lock_dir);
 }
 
 // ============================================================================
@@ -2746,7 +2787,7 @@ fn loadgen_worker_pool_cancels_and_joins_workers_on_early_drop() {
     use cargo_tokio_tune::netns_runner::{BarrierDirGuard, LoadgenWorkerPool};
     use std::time::Instant;
 
-    let barrier = BarrierDirGuard::create("pool-drop", 0, None).unwrap();
+    let barrier = BarrierDirGuard::create("pool-drop", 0, None, false).unwrap();
     let pid_file = barrier.markers_dir().join("worker.pid");
     let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
     let req = ExecRequest::new("sh").args(["-c", &script]);
@@ -2890,7 +2931,7 @@ fn wrap_node_exec_forwards_untrusted_env_strictly_after_setpriv_when_root_or_net
 fn barrier_dirs_separate_gate_from_markers_and_reject_symlinks() {
     use cargo_tokio_tune::netns_runner::{BarrierDirGuard, write_gate_file_atomic_nofollow};
 
-    let barrier = BarrierDirGuard::create("symlink-test", 0, None).unwrap();
+    let barrier = BarrierDirGuard::create("symlink-test", 0, None, false).unwrap();
     let gate_dir = barrier.gate_dir().to_path_buf();
     let markers_dir = barrier.markers_dir().to_path_buf();
     assert_ne!(gate_dir, markers_dir);
@@ -3019,6 +3060,486 @@ fn attach_existing_topology_and_cli_default_run_hold_exclusive_prefix_lease() {
     drop(_active_holder);
     let _ = std::fs::remove_dir_all(&lock_dir);
     let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[test]
+fn sysctl_transaction_serializes_host_scoped_overrides_across_prefixes() {
+    let lock_dir = temp_dir("host-sysctl-lock");
+    let (runner, _rec) = MockRunner::with_responder(|req| {
+        if req.program == "sysctl" && req.args.iter().any(|a| a == "-n") {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "212992\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if req.program == "ip" && req.args.iter().any(|a| a == "-n") {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "4294967295\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    });
+    let kernel = Version::new(6, 8, 0);
+
+    // 1. Netns-only overrides on distinct prefixes do NOT contend on the host lock.
+    let netns_only =
+        BTreeMap::from([("net.ipv4.tcp_notsent_lowat".to_owned(), "131072".to_owned())]);
+    let tx_ns_a = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "a-server",
+        Some(&kernel),
+        &netns_only,
+        &lock_dir,
+        false,
+    )
+    .unwrap();
+    let tx_ns_b = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "b-server",
+        Some(&kernel),
+        &netns_only,
+        &lock_dir,
+        false,
+    )
+    .unwrap();
+    tx_ns_a.restore().unwrap();
+    tx_ns_b.restore().unwrap();
+
+    // 2. Host-scoped overrides (`net.core.rmem_max`) MUST serialize across
+    //    distinct prefixes until restored.
+    let host_override = BTreeMap::from([("net.core.rmem_max".to_owned(), "16777216".to_owned())]);
+    let tx_host_a = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "a-server",
+        Some(&kernel),
+        &host_override,
+        &lock_dir,
+        false,
+    )
+    .unwrap();
+    let conflict = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "b-server",
+        Some(&kernel),
+        &host_override,
+        &lock_dir,
+        false,
+    );
+    assert!(
+        matches!(conflict, Err(ProviderError::Conflict { .. })),
+        "second prefix overriding host-scoped sysctl while first is active MUST fail with Conflict"
+    );
+
+    // Restoring the first transaction releases the host lease so the second succeeds.
+    tx_host_a.restore().unwrap();
+    let tx_host_b = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "b-server",
+        Some(&kernel),
+        &host_override,
+        &lock_dir,
+        false,
+    )
+    .unwrap();
+    tx_host_b.restore().unwrap();
+    let _ = std::fs::remove_dir_all(&lock_dir);
+}
+
+#[test]
+fn barrier_privilege_plan_supports_sudo_run_as_and_rejects_unprivileged_uid_switch() {
+    use cargo_tokio_tune::netns_runner::BarrierPrivilegePlan;
+
+    let markers = PathBuf::from("/tmp/tokio-tune-markers-test");
+
+    // 1. Same UID (non-root invoker dropping to self): 0700 direct, no setpriv.
+    let same = BarrierPrivilegePlan::resolve(Some((1000, 1000)), Some((1000, 1000)), true).unwrap();
+    assert_eq!(same.gate_dir_mode, 0o700);
+    assert!(!same.world_readable_gate);
+    assert_eq!(same.markers_drop_to, None);
+    assert!(same.markers_mkdir_command(&markers).is_none());
+    assert!(same.markers_rm_command(&markers).is_none());
+
+    // 2. Root controller dropping to 1001:1001: gate 0755, markers 0700 via setpriv.
+    let root_drop = BarrierPrivilegePlan::resolve(Some((0, 0)), Some((1001, 1001)), false).unwrap();
+    assert_eq!(root_drop.gate_dir_mode, 0o755);
+    assert!(root_drop.world_readable_gate);
+    assert_eq!(root_drop.markers_drop_to, Some((1001, 1001)));
+    assert_eq!(root_drop.markers_dir_mode, "700");
+    assert!(!root_drop.use_sudo_for_markers);
+    let root_mk = root_drop.markers_mkdir_command(&markers).unwrap();
+    assert_eq!(root_mk.program, "setpriv");
+    assert!(root_mk.args.windows(2).any(|w| w == ["-m", "700"]));
+
+    // 3. Non-root controller with `--sudo --run-as 1001:1001`: gate 0755,
+    //    markers 0711 via `sudo -n setpriv` so workload writes markers and
+    //    non-root controller can `symlink_metadata` known marker filenames.
+    let sudo_drop =
+        BarrierPrivilegePlan::resolve(Some((1000, 1000)), Some((1001, 1001)), true).unwrap();
+    assert_eq!(sudo_drop.gate_dir_mode, 0o755);
+    assert!(sudo_drop.world_readable_gate);
+    assert_eq!(sudo_drop.markers_drop_to, Some((1001, 1001)));
+    assert_eq!(sudo_drop.markers_dir_mode, "711");
+    assert!(sudo_drop.use_sudo_for_markers);
+    let sudo_mk = sudo_drop.markers_mkdir_command(&markers).unwrap();
+    assert_eq!(sudo_mk.program, "sudo");
+    assert_eq!(sudo_mk.args[0], "-n");
+    assert_eq!(sudo_mk.args[1], "setpriv");
+    assert!(sudo_mk.args.windows(2).any(|w| w == ["--reuid", "1001"]));
+    assert!(sudo_mk.args.windows(2).any(|w| w == ["-m", "711"]));
+    let sudo_rm = sudo_drop.markers_rm_command(&markers).unwrap();
+    assert_eq!(sudo_rm.program, "sudo");
+    assert!(sudo_rm.args.windows(2).any(|w| w == ["rm", "-rf"]));
+
+    // 4. Non-root controller attempting `--run-as 1001:1001` WITHOUT `--sudo`
+    //    must fail closed before starting a trial.
+    assert!(matches!(
+        BarrierPrivilegePlan::resolve(Some((1000, 1000)), Some((1001, 1001)), false),
+        Err(ProviderError::InvalidInput { .. })
+    ));
+}
+
+#[test]
+fn internal_lock_cli_roundtrip_and_conflict_reporting() {
+    use cargo_tokio_tune::cli::run_with_args;
+
+    let lock_dir = temp_dir("internal-lock-cli");
+    let pid_s = std::process::id().to_string();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+
+    // 1. Acquire lock via hidden `__internal-lock acquire`.
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "acquire",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "priv0",
+            "--run-id",
+            "run-1",
+            "--holder-pid",
+            &pid_s,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert!(lock_dir.join("priv0.lock").exists());
+
+    // 2. Second acquire fails with Conflict and prints `LOCK_CONFLICT:` on stderr.
+    err.clear();
+    let dup = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "acquire",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "priv0",
+            "--run-id",
+            "run-2",
+            "--holder-pid",
+            &pid_s,
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert!(matches!(
+        dup,
+        Err(cargo_tokio_tune::cli::CliError::Provider(
+            ProviderError::Conflict { .. }
+        ))
+    ));
+    assert!(String::from_utf8_lossy(&err).contains("LOCK_CONFLICT:"));
+
+    // 3. Verify passes for owning run-id and rejects mismatched run-id.
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "verify",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "priv0",
+            "--run-id",
+            "run-1",
+            "--holder-pid",
+            &pid_s,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert!(
+        run_with_args(
+            [
+                "cargo-tokio-tune",
+                "__internal-lock",
+                "verify",
+                "--lock-dir",
+                lock_dir.to_str().unwrap(),
+                "--name",
+                "priv0",
+                "--run-id",
+                "other-run",
+                "--holder-pid",
+                &pid_s,
+            ],
+            &mut out,
+            &mut err,
+        )
+        .is_err()
+    );
+
+    // 4. Release cleans up lockfile cleanly.
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "release",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "priv0",
+            "--run-id",
+            "run-1",
+            "--holder-pid",
+            &pid_s,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert!(!lock_dir.join("priv0.lock").exists());
+
+    // 5. Validation & symlink/conflict edge cases.
+    assert!(cargo_tokio_tune::netns_runner::validate_lock_name("").is_err());
+    assert!(cargo_tokio_tune::netns_runner::validate_lock_name("../escape").is_err());
+    assert!(
+        cargo_tokio_tune::netns_runner::select_lock_dir(true).ends_with("tokio-tune-locks")
+            || cargo_tokio_tune::netns_runner::select_lock_dir(true)
+                .ends_with("tokio-tune-netns-locks")
+    );
+    assert!(
+        run_with_args(
+            [
+                "cargo-tokio-tune",
+                "__internal-lock",
+                "acquire",
+                "--lock-dir",
+                lock_dir.to_str().unwrap(),
+                "--name",
+                "priv0",
+                "--holder-pid",
+                &pid_s,
+            ],
+            &mut out,
+            &mut err,
+        )
+        .is_err(),
+        "acquire without --run-id must fail"
+    );
+    #[cfg(unix)]
+    {
+        let sym_lock_dir = lock_dir.join("sym-lock-dir");
+        std::os::unix::fs::symlink(&lock_dir, &sym_lock_dir).unwrap();
+        assert!(
+            cargo_tokio_tune::netns_runner::lock_file_acquire_direct(
+                &sym_lock_dir,
+                "priv0",
+                "run-sym",
+                std::process::id(),
+            )
+            .is_err(),
+            "symlink lock_dir must be rejected"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&lock_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn trial_jsonl_output_pinned_with_nofollow_blocks_preexisting_and_mid_trial_symlinks() {
+    use cargo_tokio_tune::cli::run_with_args;
+    use cargo_tokio_tune::stats::{
+        append_trial_jsonl_to_writer, open_trial_jsonl_append_nofollow, read_trials_jsonl,
+    };
+
+    let dir = temp_dir("out-nofollow");
+    let victim = dir.join("victim.sh");
+    std::fs::write(&victim, b"# untouched\n").unwrap();
+
+    // 0. Non-regular path (directory) is rejected.
+    assert!(open_trial_jsonl_append_nofollow(&dir).is_err());
+
+    // 1. Pre-existing symlink at `--out` is rejected atomically via O_NOFOLLOW.
+    let pre_link = dir.join("pre_link.jsonl");
+    std::os::unix::fs::symlink(&victim, &pre_link).unwrap();
+    assert!(open_trial_jsonl_append_nofollow(&pre_link).is_err());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "# untouched\n");
+
+    // 2. Mid-trial symlink swap after pinning descriptor writes ONLY to the
+    //    original unlinked inode and never touches the symlink target.
+    let out_path = dir.join("trials.jsonl");
+    let mut pinned = open_trial_jsonl_append_nofollow(&out_path).unwrap();
+    std::fs::remove_file(&out_path).unwrap();
+    std::os::unix::fs::symlink(&victim, &out_path).unwrap();
+
+    let eval = evaluate_trial_observation(
+        &make_trial_spec(),
+        &HostFingerprint::detect(),
+        &make_clean_observation(),
+    )
+    .unwrap();
+    append_trial_jsonl_to_writer(&mut pinned, &out_path, &eval.record).unwrap();
+    drop(pinned);
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "# untouched\n",
+        "symlink swap after pinning MUST NOT redirect writes to victim"
+    );
+
+    // 3. Normal non-symlink output appends and round-trips cleanly.
+    let clean_path = dir.join("clean.jsonl");
+    let mut clean_file = open_trial_jsonl_append_nofollow(&clean_path).unwrap();
+    append_trial_jsonl_to_writer(&mut clean_file, &clean_path, &eval.record).unwrap();
+    assert_eq!(read_trials_jsonl(&clean_path).unwrap().len(), 1);
+
+    // 4. End-to-end CLI `run --out <symlink>` fails before launching workload.
+    let cfg_path = dir.join("tokio-tune.toml");
+    std::fs::write(&cfg_path, SAMPLE_HARNESS_TOML).unwrap();
+    let cli_prefix = format!("o{:05x}", std::process::id() & 0xfffff);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let res = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "run",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--prefix",
+            &cli_prefix,
+            "--out",
+            pre_link.to_str().unwrap(),
+            "--rate",
+            "100",
+            "--duration",
+            "1s",
+            "--warmup",
+            "0s",
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert!(
+        res.is_err(),
+        "CLI `run --out <symlink>` must fail immediately"
+    );
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "# untouched\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_stale_unix_socket_rejects_live_datagram_and_enforces_owned_inode() {
+    use cargo_tokio_tune::netns_runner::{
+        ProbeSocketCleanupGuard, cleanup_stale_unix_socket, cleanup_stale_unix_socket_for_workload,
+    };
+    use std::os::unix::net::{UnixDatagram, UnixListener};
+
+    let dir = temp_dir("probe-dgram-inode");
+
+    // 1. Live Unix DATAGRAM socket returns EPROTOTYPE on UnixStream::connect;
+    //    cleanup MUST refuse to unlink it and leave the live socket intact!
+    let dgram_path = dir.join("live.dgram.sock");
+    let _dgram = UnixDatagram::bind(&dgram_path).unwrap();
+    assert!(
+        cleanup_stale_unix_socket(&dgram_path).is_err(),
+        "live Unix datagram socket must NEVER be treated as stale"
+    );
+    assert!(
+        dgram_path.exists(),
+        "live Unix datagram socket must remain on disk"
+    );
+
+    // 2. Stale stream socket with mismatched expected UID is rejected.
+    let stale_path = dir.join("stale.stream.sock");
+    {
+        let _listener = UnixListener::bind(&stale_path).unwrap();
+    }
+    assert!(
+        cleanup_stale_unix_socket_for_workload(&stale_path, None, Some((65534, 65534)), false)
+            .is_err()
+    );
+    assert!(stale_path.exists());
+
+    // 3. ProbeSocketCleanupGuard without `record_created_socket()` does NOT
+    //    remove a pre-existing socket on drop.
+    {
+        let _unrecorded = ProbeSocketCleanupGuard::new(Some(stale_path.clone()), None, false);
+    }
+    assert!(
+        stale_path.exists(),
+        "unrecorded ProbeSocketCleanupGuard must not unlink pre-existing socket"
+    );
+
+    // 4. ProbeSocketCleanupGuard with `record_created_socket()` refuses to
+    //    unlink if the socket was replaced with a different inode.
+    let mut swapped_guard = ProbeSocketCleanupGuard::new(Some(stale_path.clone()), None, false);
+    swapped_guard.record_created_socket();
+    let orig_inode = swapped_guard.owned_inode().expect("recorded inode");
+    // Bind a distinct socket path BEFORE replacing `stale_path` so tmpfs/ext4
+    // cannot immediately reuse the freed inode number.
+    let replacement_tmp = dir.join("replacement.stream.sock");
+    {
+        let _replacement = UnixListener::bind(&replacement_tmp).unwrap();
+    }
+    std::fs::rename(&replacement_tmp, &stale_path).unwrap();
+    {
+        use std::os::unix::fs::MetadataExt;
+        let new_meta = std::fs::symlink_metadata(&stale_path).unwrap();
+        assert_ne!(
+            (new_meta.dev(), new_meta.ino()),
+            orig_inode,
+            "replacement socket must have a distinct inode"
+        );
+    }
+    drop(swapped_guard);
+    assert!(
+        stale_path.exists(),
+        "guard must not unlink socket whose inode changed from {orig_inode:?}"
+    );
+
+    // 5. ProbeSocketCleanupGuard with matching recorded inode removes stale
+    //    stream socket cleanly on drop.
+    {
+        let mut owned_guard = ProbeSocketCleanupGuard::new(Some(stale_path.clone()), None, false);
+        owned_guard.record_created_socket();
+        assert!(owned_guard.owned_inode().is_some());
+    }
+    assert!(
+        !stale_path.exists(),
+        "guard must remove owned stale stream socket with matching inode on drop"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -1933,11 +1933,16 @@ impl TrialRecord {
     }
 }
 
-/// Append a single [`TrialRecord`] as one newline-terminated JSON line to `path`.
-pub fn append_trial_jsonl(path: &Path, record: &TrialRecord) -> Result<(), StatsError> {
-    if let Err(reason) = record.validate() {
-        return Err(invalid_input("record", reason));
-    }
+/// Open (or create) a JSONL output file for appending without following a
+/// symlink at the final path component (`O_NOFOLLOW` on Unix), and verify the
+/// resulting descriptor refers to a regular file (never a FIFO, socket, or
+/// device node).
+///
+/// Callers launching untrusted or dropped-privilege workloads should call this
+/// **before** spawning any workload process and then write records through
+/// [`append_trial_jsonl_to_writer`] using the pinned [`fs::File`] handle so a
+/// post-spawn symlink swap at `path` cannot redirect writes.
+pub fn open_trial_jsonl_append_nofollow(path: &Path) -> Result<fs::File, StatsError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1946,20 +1951,64 @@ pub fn append_trial_jsonl(path: &Path, record: &TrialRecord) -> Result<(), Stats
             source,
         })?;
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|source| StatsError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let line = serde_json::to_string(record).map_err(|e| invalid_input("record", e.to_string()))?;
-    writeln!(file, "{line}").map_err(|source| StatsError::Io {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|source| StatsError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    let meta = file.metadata().map_err(|source| StatsError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(invalid_input(
+            "out",
+            format!(
+                "refusing to write trial JSONL to non-regular file `{}`",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+/// Validate and write a single [`TrialRecord`] as one newline-terminated JSON
+/// line to an already-open writer (such as a [`fs::File`] pinned by
+/// [`open_trial_jsonl_append_nofollow`]).
+pub fn append_trial_jsonl_to_writer<W: Write>(
+    writer: &mut W,
+    path_for_err: &Path,
+    record: &TrialRecord,
+) -> Result<(), StatsError> {
+    if let Err(reason) = record.validate() {
+        return Err(invalid_input("record", reason));
+    }
+    let line = serde_json::to_string(record).map_err(|e| invalid_input("record", e.to_string()))?;
+    writeln!(writer, "{line}").map_err(|source| StatsError::Io {
+        path: path_for_err.to_path_buf(),
+        source,
+    })?;
+    writer.flush().map_err(|source| StatsError::Io {
+        path: path_for_err.to_path_buf(),
+        source,
+    })?;
     Ok(())
+}
+
+/// Append a single [`TrialRecord`] as one newline-terminated JSON line to `path`
+/// without following a symlink at `path`.
+pub fn append_trial_jsonl(path: &Path, record: &TrialRecord) -> Result<(), StatsError> {
+    if let Err(reason) = record.validate() {
+        return Err(invalid_input("record", reason));
+    }
+    let mut file = open_trial_jsonl_append_nofollow(path)?;
+    append_trial_jsonl_to_writer(&mut file, path, record)
 }
 
 /// Overwrite `path` with a slice of [`TrialRecord`]s in JSONL format.
