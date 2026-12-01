@@ -28,9 +28,10 @@ use crate::netns_runner::{
     host_sysctl_lock_acquire_direct, host_sysctl_lock_begin_recovery_direct,
     host_sysctl_lock_finish_recovery_direct, host_sysctl_lock_record_originals_direct,
     host_sysctl_lock_release_with_dirty_direct, lock_file_acquire_direct, lock_file_release_direct,
-    lock_file_verify_direct, probe_ready_once, resolve_workload_uid_gid_for_mode,
-    run_local_netns_trial, select_lock_dir, split_qdisc_and_sysctls, stat_owned_unix_socket,
-    validate_qdisc_name, validate_supported_ready_probe,
+    lock_file_verify_direct, probe_ready_once, resolve_loadgen_bin,
+    resolve_workload_uid_gid_for_mode, run_local_netns_trial, select_lock_dir,
+    split_qdisc_and_sysctls, stat_owned_unix_socket, validate_qdisc_name,
+    validate_supported_ready_probe,
 };
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
 use crate::stats::{
@@ -425,9 +426,11 @@ pub struct RunArgs {
     #[arg(long)]
     pub allow_root_workload: bool,
 
-    /// Path to `tokio-tune-loadgen` executable.
-    #[arg(long, default_value = "tokio-tune-loadgen")]
-    pub loadgen_bin: PathBuf,
+    /// Path to `tokio-tune-loadgen` executable (defaults to sibling
+    /// `tokio-tune-loadgen` installed alongside `cargo-tokio-tune`, falling
+    /// back to `tokio-tune-loadgen` on the restricted system `PATH`).
+    #[arg(long)]
+    pub loadgen_bin: Option<PathBuf>,
 
     /// Optional PEM CA certificate path forwarded to `quinn` workloads (`--ca-cert`).
     #[arg(long)]
@@ -1062,6 +1065,7 @@ fn run_trial_cmd<W1: Write, W2: Write>(
         let byte_allocs = args
             .max_bytes
             .map(|b| allocate_byte_budget(b.as_bytes(), &shares));
+        let resolved_loadgen = resolve_loadgen_bin(args.loadgen_bin.as_deref());
         let mut loadgen_plans = Vec::with_capacity(harness.workloads.len());
         for (idx, (w, &share)) in harness.workloads.iter().zip(shares.iter()).enumerate() {
             let lg_args = build_loadgen_args(
@@ -1075,7 +1079,7 @@ fn run_trial_cmd<W1: Write, W2: Write>(
             )?;
             loadgen_plans.push(serde_json::json!({
                 "workload": w.name,
-                "program": args.loadgen_bin.display().to_string(),
+                "program": resolved_loadgen.display().to_string(),
                 "args": lg_args,
             }));
         }

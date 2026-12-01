@@ -296,7 +296,7 @@ fn make_trial_spec() -> TrialExecutionSpec {
         qdisc: "fq".to_owned(),
         sysctls: BTreeMap::new(),
         knobs: BTreeMap::new(),
-        loadgen_bin: PathBuf::from("tokio-tune-loadgen"),
+        loadgen_bin: Some(PathBuf::from("tokio-tune-loadgen")),
         quinn_ca_cert: None,
         max_bytes: None,
         probe_ready_helper: None,
@@ -4739,6 +4739,230 @@ fn trial_jsonl_output_pinned_with_nofollow_blocks_preexisting_and_mid_trial_syml
     );
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "# untouched\n");
 
+    // 5. Symlinked ancestor directory (`results -> victim_dir`) is rejected
+    //    both for direct children and nested non-existent subdirectories, and
+    //    in `write_trials_jsonl` as well as `open_trial_jsonl_append_nofollow`.
+    use cargo_tokio_tune::stats::write_trials_jsonl;
+    let victim_dir = dir.join("victim_dir");
+    std::fs::create_dir_all(&victim_dir).unwrap();
+    let sym_results = dir.join("results");
+    std::os::unix::fs::symlink(&victim_dir, &sym_results).unwrap();
+
+    let via_sym = sym_results.join("pwn.jsonl");
+    assert!(
+        open_trial_jsonl_append_nofollow(&via_sym).is_err(),
+        "symlink ancestor directory must be rejected"
+    );
+    assert!(!victim_dir.join("pwn.jsonl").exists());
+
+    let nested_via_sym = sym_results.join("deep/nested/pwn.jsonl");
+    assert!(
+        open_trial_jsonl_append_nofollow(&nested_via_sym).is_err(),
+        "nested path beneath symlink ancestor must fail without creating subdirectories"
+    );
+    assert!(!victim_dir.join("deep").exists());
+
+    assert!(
+        write_trials_jsonl(&via_sym, std::slice::from_ref(&eval.record)).is_err(),
+        "write_trials_jsonl must also reject symlink ancestor directories"
+    );
+    assert!(!victim_dir.join("pwn.jsonl").exists());
+
+    // Dangling symlink ancestor must also fail closed.
+    let dangling_parent = dir.join("dangling_results");
+    std::os::unix::fs::symlink(dir.join("does_not_exist"), &dangling_parent).unwrap();
+    assert!(open_trial_jsonl_append_nofollow(&dangling_parent.join("out.jsonl")).is_err());
+
+    // Invalid path endings (empty, trailing slash, `.`, `..`) fail closed.
+    for bad in ["", ".", "..", "foo/", "foo/.", "foo/.."] {
+        assert!(
+            open_trial_jsonl_append_nofollow(Path::new(bad)).is_err(),
+            "invalid output path `{bad}` must fail"
+        );
+    }
+
+    // Legitimate nested non-symlink subdirectories are created and written cleanly.
+    let nested_clean = dir.join("nested/sub/trials.jsonl");
+    write_trials_jsonl(&nested_clean, std::slice::from_ref(&eval.record)).unwrap();
+    assert_eq!(read_trials_jsonl(&nested_clean).unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ipc_namespaced_sysctls_classify_as_host_scoped_and_serialize_exclusively() {
+    let k68 = Version::new(6, 8, 0);
+
+    // `kernel.shm_rmid_forced` is IPC-namespaced (NOT network-namespaced), so
+    // `ip netns exec` does not isolate it; LocalNetns MUST treat it as Host.
+    assert_eq!(
+        classify_sysctl_scope("kernel.shm_rmid_forced", Some(&k68)),
+        SysctlScope::Host
+    );
+    assert_eq!(
+        classify_sysctl_scope("kernel.shm_rmid_forced", None),
+        SysctlScope::Host
+    );
+    assert_eq!(
+        classify_sysctl_scope("kernel.msgmni", Some(&k68)),
+        SysctlScope::Host
+    );
+    // Network-namespaced `net.*` sysctls remain Netns on modern kernels.
+    assert_eq!(
+        classify_sysctl_scope("net.ipv4.tcp_notsent_lowat", Some(&k68)),
+        SysctlScope::Netns
+    );
+    assert_eq!(
+        classify_sysctl_scope("net.core.somaxconn", Some(&k68)),
+        SysctlScope::Netns
+    );
+
+    // Applying `kernel.shm_rmid_forced` via `SysctlTransaction` MUST take the
+    // exclusive host-sysctl lease and invoke global `sysctl` (never `ip netns exec`).
+    let lock_dir = temp_dir("ipc-sysctl-host-lock");
+    let (runner, calls) = MockRunner::with_responder(|req| {
+        if req.program == "sysctl" && req.args.first().map(String::as_str) == Some("-n") {
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "0\n".to_owned(),
+                stderr: String::new(),
+            })
+        } else {
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    });
+    let mut sysctls = BTreeMap::new();
+    sysctls.insert("kernel.shm_rmid_forced".to_owned(), "1".to_owned());
+
+    let tx = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "tt-server",
+        Some(&k68),
+        &sysctls,
+        &lock_dir,
+        false,
+    )
+    .unwrap();
+    // An exclusive host-sysctl lease MUST block concurrent baseline trials!
+    let concurrent = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "tt2-server",
+        Some(&k68),
+        &BTreeMap::new(),
+        &lock_dir,
+        false,
+    );
+    assert!(
+        matches!(concurrent, Err(ProviderError::Conflict { .. })),
+        "exclusive host lease for IPC sysctl must block concurrent trials: {:?}",
+        concurrent.err()
+    );
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded.iter().all(|c| c.program == "sysctl"),
+        "IPC sysctl must run via global `sysctl`, never `ip netns exec`: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|c| c.args == vec!["-w", "kernel.shm_rmid_forced=1"])
+    );
+    tx.restore().unwrap();
+    let _ = std::fs::remove_dir_all(&lock_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn default_loadgen_bin_resolves_installed_sibling_and_honors_explicit_override() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use cargo_tokio_tune::cli::run_with_args;
+    use cargo_tokio_tune::netns_runner::{DEFAULT_LOADGEN_BIN, resolve_loadgen_bin_with_exe};
+
+    let dir = temp_dir("loadgen-sibling");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let cargo_exe = bin_dir.join("cargo-tokio-tune");
+    let sibling_loadgen = bin_dir.join("tokio-tune-loadgen");
+    std::fs::write(&cargo_exe, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&cargo_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Without a sibling binary, default falls back to bare `tokio-tune-loadgen`.
+    assert_eq!(
+        resolve_loadgen_bin_with_exe(None, Some(&cargo_exe)),
+        PathBuf::from(DEFAULT_LOADGEN_BIN)
+    );
+
+    // 2. Non-executable sibling file is ignored.
+    std::fs::write(&sibling_loadgen, b"not executable").unwrap();
+    std::fs::set_permissions(&sibling_loadgen, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        resolve_loadgen_bin_with_exe(None, Some(&cargo_exe)),
+        PathBuf::from(DEFAULT_LOADGEN_BIN)
+    );
+
+    // 3. Executable sibling resolves to its canonical absolute path so the
+    //    restricted wrapper PATH still launches `./bin/tokio-tune-loadgen`.
+    std::fs::set_permissions(&sibling_loadgen, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let expected_abs = std::fs::canonicalize(&sibling_loadgen).unwrap();
+    assert_eq!(
+        resolve_loadgen_bin_with_exe(None, Some(&cargo_exe)),
+        expected_abs
+    );
+
+    // 4. Symlinked `cargo-tokio-tune` in another dir still locates the sibling
+    //    next to the canonical executable.
+    let link_dir = dir.join("links");
+    std::fs::create_dir_all(&link_dir).unwrap();
+    let linked_exe = link_dir.join("cargo-tokio-tune");
+    std::os::unix::fs::symlink(&cargo_exe, &linked_exe).unwrap();
+    assert_eq!(
+        resolve_loadgen_bin_with_exe(None, Some(&linked_exe)),
+        expected_abs
+    );
+
+    // 5. Explicit `--loadgen-bin` is ALWAYS honored verbatim (both custom paths
+    //    and explicit bare name).
+    assert_eq!(
+        resolve_loadgen_bin_with_exe(Some(Path::new("/opt/custom/loadgen")), Some(&cargo_exe)),
+        PathBuf::from("/opt/custom/loadgen")
+    );
+    assert_eq!(
+        resolve_loadgen_bin_with_exe(Some(Path::new("tokio-tune-loadgen")), Some(&cargo_exe)),
+        PathBuf::from("tokio-tune-loadgen")
+    );
+
+    // 6. CLI `run --dry-run --loadgen-bin /opt/custom/loadgen` reflects explicit override.
+    let cfg_path = dir.join("tokio-tune.toml");
+    std::fs::write(&cfg_path, SAMPLE_HARNESS_TOML).unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "run",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--loadgen-bin",
+            "/opt/custom/loadgen",
+            "--dry-run",
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let plan: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        plan["loadgen_invocations"][0]["program"].as_str(),
+        Some("/opt/custom/loadgen")
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5524,7 +5748,7 @@ max_error_rate = "5%"
                     "131072".to_owned(),
                 )]),
                 knobs: BTreeMap::new(),
-                loadgen_bin: loadgen_bin.clone(),
+                loadgen_bin: Some(loadgen_bin.clone()),
                 quinn_ca_cert: Some(ca_cert.clone()),
                 max_bytes: None,
                 probe_ready_helper: Some(cargo_bin.clone()),

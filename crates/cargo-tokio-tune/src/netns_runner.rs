@@ -813,11 +813,20 @@ pub enum SysctlScope {
     Host,
 }
 
-/// Classify whether a Linux sysctl key is netns-scoped or host-scoped on
-/// `kernel`, reusing [`crate::sysctl::classify_k8s_sysctl`] as single source of
-/// truth.
+/// Classify whether a Linux sysctl key is network-namespaced (`SysctlScope::Netns`)
+/// or host-scoped (`SysctlScope::Host`) for `LocalNetns` on `kernel`.
+///
+/// Only `net.*` sysctls are isolated by `ip netns exec`: non-`net.*` keys
+/// (such as IPC-namespaced `kernel.shm_rmid_forced`, which Kubernetes treats as
+/// pod-namespaced via the IPC namespace) are not isolated by a network
+/// namespace alone and therefore fail closed to [`SysctlScope::Host`] so they
+/// are serialized under the exclusive host-sysctl lease and snapshotted/restored
+/// globally.
 #[must_use]
 pub fn classify_sysctl_scope(key: &str, kernel: Option<&Version>) -> SysctlScope {
+    if !key.starts_with("net.") {
+        return SysctlScope::Host;
+    }
     match classify_k8s_sysctl(key, K8sVersion::DEFAULT, kernel) {
         K8sSysctlBucket::SafeNamespaced | K8sSysctlBucket::UnsafeNamespaced => SysctlScope::Netns,
         K8sSysctlBucket::HostOnly => SysctlScope::Host,
@@ -4109,8 +4118,11 @@ pub struct TrialExecutionSpec {
     pub sysctls: BTreeMap<String, String>,
     /// Flat candidate knob values recorded into `TrialRecord::knobs`.
     pub knobs: BTreeMap<String, KnobValue>,
-    /// Path to `tokio-tune-loadgen` binary (default `"tokio-tune-loadgen"`).
-    pub loadgen_bin: PathBuf,
+    /// Optional explicit path to `tokio-tune-loadgen` binary. When `None`,
+    /// resolves to the installed sibling `tokio-tune-loadgen` next to the
+    /// running `cargo-tokio-tune` executable (falling back to
+    /// [`DEFAULT_LOADGEN_BIN`] on the restricted system `PATH`).
+    pub loadgen_bin: Option<PathBuf>,
     /// Optional CA PEM path passed to `quinn` workloads via `--ca-cert`.
     pub quinn_ca_cert: Option<PathBuf>,
     /// Optional application-layer byte cap split across workloads (`--max-bytes`).
@@ -4121,6 +4133,87 @@ pub struct TrialExecutionSpec {
     pub contamination: ContaminationThresholds,
     /// Maximum re-queues when a trial is discarded due to contamination/qdisc/nstat.
     pub max_retries: usize,
+}
+
+/// Default `tokio-tune-loadgen` executable name when no sibling binary is
+/// installed next to `cargo-tokio-tune` and no explicit `--loadgen-bin` is set.
+pub const DEFAULT_LOADGEN_BIN: &str = "tokio-tune-loadgen";
+
+/// Resolve the `tokio-tune-loadgen` executable path before building a workload
+/// [`ExecRequest`] whose `PATH` is restricted to system directories
+/// ([`crate::provider::TRUSTED_WRAPPER_PATH`]).
+///
+/// - When `explicit` is `Some(path)`, honors the operator-supplied path.
+/// - When `explicit` is `None`, locates an executable sibling
+///   `tokio-tune-loadgen` in the same directory as the running
+///   `cargo-tokio-tune` binary and returns its absolute path (so bundled
+///   `./bin/{cargo-tokio-tune,tokio-tune-loadgen}` layouts work under the
+///   restricted wrapper `PATH`), falling back to [`DEFAULT_LOADGEN_BIN`].
+#[must_use]
+pub fn resolve_loadgen_bin(explicit: Option<&Path>) -> PathBuf {
+    let current_exe = std::env::current_exe().ok();
+    resolve_loadgen_bin_with_exe(explicit, current_exe.as_deref())
+}
+
+/// Deterministic helper backing [`resolve_loadgen_bin`] with an injectable
+/// `current_exe` path for unit tests.
+#[must_use]
+pub fn resolve_loadgen_bin_with_exe(
+    explicit: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    let bin_name = format!("{DEFAULT_LOADGEN_BIN}{}", std::env::consts::EXE_SUFFIX);
+    if let Some(exe) = current_exe {
+        let mut candidate_dirs = Vec::new();
+        if let Some(parent) = exe.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            candidate_dirs.push(parent.to_path_buf());
+        }
+        if let Ok(canon_exe) = fs::canonicalize(exe)
+            && let Some(parent) = canon_exe.parent()
+            && !candidate_dirs.iter().any(|d| d == parent)
+        {
+            candidate_dirs.push(parent.to_path_buf());
+        }
+        for dir in candidate_dirs {
+            let sibling = dir.join(&bin_name);
+            if is_executable_file(&sibling) {
+                if let Ok(canon) = fs::canonicalize(&sibling) {
+                    return canon;
+                }
+                if sibling.is_absolute() {
+                    return sibling;
+                }
+                if let Ok(cwd) = std::env::current_dir() {
+                    return cwd.join(sibling);
+                }
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Complete diagnostic outcome of executing one trial (including any discarded
@@ -6466,6 +6559,14 @@ pub fn run_local_netns_trial(
     let byte_allocs = spec
         .max_bytes
         .map(|total| allocate_byte_budget(total, &shares));
+    let resolved_loadgen_bin = if let Some(ref helper) = spec.probe_ready_helper
+        && spec.loadgen_bin.is_none()
+    {
+        resolve_loadgen_bin_with_exe(None, Some(helper))
+    } else {
+        resolve_loadgen_bin(spec.loadgen_bin.as_deref())
+    };
+    let loadgen_program = resolved_loadgen_bin.display().to_string();
     let load_timeout = spec.warmup + spec.duration + Duration::from_secs(60);
     let mut base_loadgen_args = Vec::with_capacity(harness.workloads.len());
     for (idx, (w_spec, &share)) in harness.workloads.iter().zip(shares.iter()).enumerate() {
@@ -6480,7 +6581,7 @@ pub fn run_local_netns_trial(
             spec.quinn_ca_cert.as_deref(),
             w_max_bytes,
         )?;
-        let dry_req = ExecRequest::new(spec.loadgen_bin.display().to_string())
+        let dry_req = ExecRequest::new(loadgen_program.clone())
             .args(args.clone())
             .cpus(client_node.allowed_cpus.clone())
             .timeout(load_timeout);
@@ -6593,7 +6694,7 @@ pub fn run_local_netns_trial(
                 .join(format!("measure-{idx}.done"));
             let mut args = base_args.clone();
             append_loadgen_barrier_args(&mut args, &w_done, &go_file, &m_done);
-            let req = ExecRequest::new(spec.loadgen_bin.display().to_string())
+            let req = ExecRequest::new(loadgen_program.clone())
                 .args(args)
                 .cpus(client_node.allowed_cpus.clone())
                 .timeout(load_timeout);
