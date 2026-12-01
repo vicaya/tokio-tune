@@ -954,7 +954,7 @@ fn workflow_static_security_checker_passes_real_workflow_and_rejects_violations(
     // 2. Negative mutation tests: EVERY security/isolation violation MUST fail closed.
     let base_yaml = fs::read_to_string(&workflow).unwrap();
 
-    let mutations: [(&str, String, &str); 9] = [
+    let mutations: [(&str, String, &str); 11] = [
         (
             "top-level-write-perms",
             base_yaml.replacen("permissions:\n  contents: read", "permissions:\n  contents: write", 1),
@@ -973,6 +973,24 @@ fn workflow_static_security_checker_passes_real_workflow_and_rejects_violations(
                 1,
             ),
             "disallowed runner",
+        ),
+        (
+            "dynamic-runner-matrix",
+            base_yaml.replacen(
+                "      matrix:\n        # Hard-coded ephemeral hosted runners only: never allow planner output\n        # or PR-built binaries to influence `runs-on` (§9.5).\n        runner: [ubuntu-24.04, ubuntu-24.04-arm]\n        shard: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}",
+                "      matrix: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}",
+                1,
+            ),
+            "hard-code an allowlisted `matrix.runner`",
+        ),
+        (
+            "binary-stdout-to-github-output",
+            base_yaml.replacen(
+                "./bin/cargo-tokio-tune plan \"$@\" > /dev/null",
+                "./bin/cargo-tokio-tune plan \"$@\" >> \"$GITHUB_OUTPUT\"",
+                1,
+            ),
+            "GITHUB_OUTPUT",
         ),
         (
             "run-expression-injection",
@@ -995,7 +1013,7 @@ fn workflow_static_security_checker_passes_real_workflow_and_rejects_violations(
         (
             "target-cpu-native",
             base_yaml.replacen(
-                "unset RUSTFLAGS",
+                "export RUSTFLAGS=\"--cfg tokio_unstable\"",
                 "export RUSTFLAGS=\"-C target-cpu=native\"",
                 1,
             ),
@@ -1166,4 +1184,31 @@ fn reference_ref_server_tuning_bundle_passes_check_and_plan_modes() {
     assert_eq!(kv.get("mode").copied(), Some("tune"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn relativize_path_for_workload_uid_handles_cwd_and_external_paths() {
+    use cargo_tokio_tune::netns_runner::relativize_path_for_workload_uid;
+
+    // Already relative paths are returned unchanged.
+    assert_eq!(
+        relativize_path_for_workload_uid(Path::new("./bin/cargo-tokio-tune")),
+        PathBuf::from("./bin/cargo-tokio-tune")
+    );
+
+    // An absolute path inside CWD becomes `./<rel>` so dropped UID 65534
+    // avoids traversing restrictive `0750` ancestor home directories.
+    let cwd = std::env::current_dir().unwrap();
+    let inside = cwd.join("bin/cargo-tokio-tune");
+    assert_eq!(
+        relativize_path_for_workload_uid(&inside),
+        PathBuf::from("./bin/cargo-tokio-tune")
+    );
+
+    // An absolute path outside CWD (e.g. `/usr/local/bin/...`) stays absolute.
+    let outside = Path::new("/usr/local/bin/cargo-tokio-tune");
+    assert_eq!(
+        relativize_path_for_workload_uid(outside),
+        PathBuf::from("/usr/local/bin/cargo-tokio-tune")
+    );
 }

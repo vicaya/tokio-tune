@@ -144,30 +144,55 @@ for job_name, job in jobs.items():
         errors.append(f"job `{job_name}` must be a mapping")
         continue
 
-    check_runs_on(job_name, job.get("runs-on"))
+    runs_on = job.get("runs-on")
+    check_runs_on(job_name, runs_on)
+    uses_matrix_runner = any(
+        "matrix.runner" in str(item)
+        for item in (runs_on if isinstance(runs_on, list) else [runs_on])
+    )
 
-    # Inspect matrix runner labels if explicitly listed (including `matrix.include`).
+    # Inspect matrix runner labels; any job with `runs-on: ${{ matrix.runner }}`
+    # MUST declare a static allowlisted `matrix.runner` list in YAML so planner
+    # outputs or PR-built binaries can NEVER select `self-hosted` (§9.5).
     strat = job.get("strategy")
-    if isinstance(strat, dict):
-        matrix = strat.get("matrix")
-        if isinstance(matrix, dict):
+    matrix = strat.get("matrix") if isinstance(strat, dict) else None
+    if uses_matrix_runner:
+        if not isinstance(matrix, dict):
+            errors.append(
+                f"job `{job_name}` uses `matrix.runner` in `runs-on` but `strategy.matrix` is dynamic ({matrix!r}); hard-code an allowlisted `matrix.runner` list in YAML (§9.5)"
+            )
+        else:
             runners = matrix.get("runner")
-            if isinstance(runners, list):
-                for r in runners:
-                    rs = str(r).strip()
+            includes = matrix.get("include")
+            has_static_runners = isinstance(runners, list) and len(runners) > 0
+            has_static_include_runners = (
+                isinstance(includes, list)
+                and len(includes) > 0
+                and all(isinstance(inc, dict) and "runner" in inc for inc in includes)
+            )
+            if not (has_static_runners or has_static_include_runners):
+                errors.append(
+                    f"job `{job_name}` uses `matrix.runner` in `runs-on` without a static YAML allowlist of hosted runners (§9.5)"
+                )
+
+    if isinstance(matrix, dict):
+        runners = matrix.get("runner")
+        if isinstance(runners, list):
+            for r in runners:
+                rs = str(r).strip()
+                if "self-hosted" in rs.lower() or rs not in ALLOWED_GH_RUNNERS:
+                    errors.append(
+                        f"job `{job_name}` matrix.runner contains disallowed runner `{rs}`"
+                    )
+        includes = matrix.get("include")
+        if isinstance(includes, list):
+            for inc in includes:
+                if isinstance(inc, dict) and "runner" in inc:
+                    rs = str(inc["runner"]).strip()
                     if "self-hosted" in rs.lower() or rs not in ALLOWED_GH_RUNNERS:
                         errors.append(
-                            f"job `{job_name}` matrix.runner contains disallowed runner `{rs}`"
+                            f"job `{job_name}` matrix.include runner contains disallowed runner `{rs}`"
                         )
-            includes = matrix.get("include")
-            if isinstance(includes, list):
-                for inc in includes:
-                    if isinstance(inc, dict) and "runner" in inc:
-                        rs = str(inc["runner"]).strip()
-                        if "self-hosted" in rs.lower() or rs not in ALLOWED_GH_RUNNERS:
-                            errors.append(
-                                f"job `{job_name}` matrix.include runner contains disallowed runner `{rs}`"
-                            )
 
     job_env = job.get("env") or {}
     if isinstance(job_env, dict):
@@ -231,7 +256,8 @@ for job_name, job in jobs.items():
                     f"job `{job_name}` ({step_label}) interpolates `{m.group(0)}` directly inside `run:` (pass via `env:` instead)"
                 )
 
-            # 4. Zero `target-cpu=native` in build/run commands (ignore comment lines).
+            # 4. Zero `target-cpu=native` in build/run commands (ignore comment lines)
+            #    and never pipe PR-built `./bin/` stdout directly to GITHUB_OUTPUT.
             for raw_line in run_script.splitlines():
                 stripped = raw_line.strip()
                 if stripped.startswith("#"):
@@ -239,6 +265,10 @@ for job_name, job in jobs.items():
                 if "target-cpu=native" in stripped:
                     errors.append(
                         f"job `{job_name}` ({step_label}) must not pass `target-cpu=native` (§9.4)"
+                    )
+                if "./bin/" in stripped and "GITHUB_OUTPUT" in stripped:
+                    errors.append(
+                        f"job `{job_name}` ({step_label}) must not redirect built binary stdout directly to GITHUB_OUTPUT (§9.5)"
                     )
 
             if re.search(r"\btar\b.*\s-cf\s+bin\.tar\b", run_script):

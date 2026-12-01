@@ -79,8 +79,10 @@ jobs:
       - name: Build release binaries with generic target-cpu
         run: |
           # Generic target-cpu (§9.4): never enable target-cpu=native so all
-          # CPU classes execute identical codegen.
-          unset RUSTFLAGS
+          # CPU classes execute identical codegen. Enable `--cfg tokio_unstable`
+          # strictly in tuning builds (§13 Q6) so `disable_lifo_slot` and full
+          # `RuntimeMetrics` are active during exploration and confirmation.
+          export RUSTFLAGS="--cfg tokio_unstable"
           if [ -f Cargo.lock ]; then
             set -- --locked
           else
@@ -116,8 +118,8 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      confirm_matrix: ${{ steps.plan.outputs.confirm_matrix }}
+      explore_shards: ${{ steps.plan.outputs.explore_shards }}
+      confirm_shards: ${{ steps.plan.outputs.confirm_shards }}
       mode: ${{ steps.plan.outputs.mode }}
       run_id: ${{ steps.plan.outputs.run_id }}
       service: ${{ steps.plan.outputs.service }}
@@ -202,6 +204,11 @@ jobs:
             exit 1
           fi
 
+          if ! printf '%s' "$RUN_ID" | grep -Eq '^[0-9A-Za-z._-]+$'; then
+            echo "invalid run_id: $RUN_ID" >&2
+            exit 1
+          fi
+
           CONFIG="tuning/${SERVICE}/tokio-tune.toml"
           PROFILE="tuning/${SERVICE}/profile.toml"
           if [ ! -f "$CONFIG" ]; then
@@ -222,8 +229,9 @@ jobs:
             --confirm-shards "$CONFIRM_SHARDS" \
             --min-shards-per-class "$MIN_SHARDS" \
             --confirm-replicates "$REPLICATES" \
-            --out plan.json \
-            --gha-output
+            --runner ubuntu-24.04 \
+            --runner ubuntu-24.04-arm \
+            --out plan.json
 
           if [ -f "$PROFILE" ]; then
             set -- "$@" --profile "$PROFILE"
@@ -237,7 +245,31 @@ jobs:
             set -- "$@" --points "$INPUT_POINTS"
           fi
 
-          ./bin/cargo-tokio-tune plan "$@" >> "$GITHUB_OUTPUT"
+          # Never pipe built binary stdout into $GITHUB_OUTPUT (§9.5): runner
+          # labels are hard-coded statically in YAML below, and shard index
+          # arrays are constructed directly from the validated integers above.
+          ./bin/cargo-tokio-tune plan "$@" > /dev/null
+
+          make_shard_json() {
+            n="$1"
+            i=0
+            out="["
+            while [ "$i" -lt "$n" ]; do
+              if [ "$i" -gt 0 ]; then
+                out="${out},"
+              fi
+              out="${out}${i}"
+              i=$((i + 1))
+            done
+            printf '%s]' "$out"
+          }
+
+          EXPLORE_SHARDS_JSON="$(make_shard_json "$SHARDS")"
+          CONFIRM_SHARDS_JSON="$(make_shard_json "$CONFIRM_SHARDS")"
+          printf 'explore_shards=%s\n' "$EXPLORE_SHARDS_JSON" >> "$GITHUB_OUTPUT"
+          printf 'confirm_shards=%s\n' "$CONFIRM_SHARDS_JSON" >> "$GITHUB_OUTPUT"
+          printf 'mode=%s\n' "$MODE" >> "$GITHUB_OUTPUT"
+          printf 'run_id=%s\n' "$RUN_ID" >> "$GITHUB_OUTPUT"
           printf 'service=%s\n' "$SERVICE" >> "$GITHUB_OUTPUT"
           printf 'duration=%s\n' "$DURATION" >> "$GITHUB_OUTPUT"
 
@@ -255,7 +287,11 @@ jobs:
     if: needs.plan.outputs.mode == 'tune'
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix:
+        # Hard-coded ephemeral hosted runners only: never allow planner output
+        # or PR-built binaries to influence `runs-on` (§9.5).
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        shard: ${{ fromJSON(needs.plan.outputs.explore_shards) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 350
     steps:
@@ -406,7 +442,11 @@ jobs:
       (needs.plan.outputs.mode == 'verify' || needs.fit.result == 'success')
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.confirm_matrix) }}
+      matrix:
+        # Hard-coded ephemeral hosted runners only: never allow planner output
+        # or PR-built binaries to influence `runs-on` (§9.5).
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        shard: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 350
     steps:

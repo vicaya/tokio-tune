@@ -2383,6 +2383,32 @@ fn resolve_lock_helper_exe() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cargo-tokio-tune"))
 }
 
+/// Convert an absolute helper/binary path located inside the current working
+/// directory into a CWD-relative `./...` path so dropped-privilege workloads
+/// (such as UID `65534:65534` under non-root `--sudo`) can execute it via the
+/// inherited CWD file descriptor without traversing restrictive ancestor home
+/// directories (for example, Ubuntu 24.04's `0750` `/home/<user>`).
+#[must_use]
+pub fn relativize_path_for_workload_uid(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Ok(rel) = path.strip_prefix(&cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            return Path::new(".").join(rel);
+        }
+        if let (Ok(canon_cwd), Ok(canon_path)) = (fs::canonicalize(&cwd), fs::canonicalize(path))
+            && let Ok(rel) = canon_path.strip_prefix(&canon_cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            return Path::new(".").join(rel);
+        }
+    }
+    path.to_path_buf()
+}
+
 fn run_sudo_lock_helper(
     action: &str,
     lock_dir: &Path,
@@ -5004,9 +5030,11 @@ pub fn cleanup_stale_unix_socket_for_workload_with_runner(
                 }
             }
 
-            let exe = helper_override
-                .map(Path::to_path_buf)
-                .unwrap_or_else(resolve_lock_helper_exe);
+            let exe = relativize_path_for_workload_uid(
+                &helper_override
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(resolve_lock_helper_exe),
+            );
             let mut helper_args = vec![
                 "__internal-probe-socket-cleanup".to_owned(),
                 "--socket".to_owned(),
@@ -5511,9 +5539,11 @@ pub fn fetch_probe_snapshot_unix_for_workload_with_runner(
     if !needs_uid_switch {
         return fetch_probe_snapshot_unix(path);
     }
-    let exe = helper_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(resolve_lock_helper_exe);
+    let exe = relativize_path_for_workload_uid(
+        &helper_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(resolve_lock_helper_exe),
+    );
     let req = build_workload_helper_request(
         &exe.display().to_string(),
         vec![
@@ -6593,13 +6623,14 @@ pub fn run_local_netns_trial(
     let byte_allocs = spec
         .max_bytes
         .map(|total| allocate_byte_budget(total, &shares));
-    let resolved_loadgen_bin = if let Some(ref helper) = spec.probe_ready_helper
+    let resolved_loadgen_bin = relativize_path_for_workload_uid(&if let Some(ref helper) =
+        spec.probe_ready_helper
         && spec.loadgen_bin.is_none()
     {
         resolve_loadgen_bin_with_exe(None, Some(helper))
     } else {
         resolve_loadgen_bin(spec.loadgen_bin.as_deref())
-    };
+    });
     let loadgen_program = resolved_loadgen_bin.display().to_string();
     let load_timeout = spec.warmup + spec.duration + Duration::from_secs(60);
     let mut base_loadgen_args = Vec::with_capacity(harness.workloads.len());
@@ -6936,13 +6967,17 @@ fn wait_for_target_ready(
     validate_supported_ready_probe(ready)?;
     let deadline = Instant::now() + timeout;
     let poll_timeout = Duration::from_millis(250);
-    let helper_exe = helper_override.map(Path::to_path_buf).or_else(|| {
-        std::env::current_exe().ok().filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "cargo-tokio-tune" || n == "cargo-tokio-tune.exe")
+    let helper_exe = helper_override
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::current_exe().ok().filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "cargo-tokio-tune" || n == "cargo-tokio-tune.exe")
+            })
         })
-    });
+        .map(|p| relativize_path_for_workload_uid(&p));
+    let mut last_probe_err: Option<String> = None;
 
     loop {
         if let Some(code) = target_guard.has_exited() {
@@ -6970,12 +7005,26 @@ fn wait_for_target_ready(
                         ])
                         .timeout(Duration::from_secs(2));
                     match provider.exec(server_node, &req) {
-                        Ok(out) => check_ready_helper_output(&out)?,
+                        Ok(out) => {
+                            let ok = check_ready_helper_output(&out)?;
+                            if !ok {
+                                let msg = out.stderr.trim();
+                                last_probe_err = Some(if msg.is_empty() {
+                                    format!("exit {:?}", out.exit_code)
+                                } else {
+                                    msg.to_owned()
+                                });
+                            }
+                            ok
+                        }
                         Err(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 } else {
                     match probe_ready_once(ready, poll_timeout) {
@@ -6984,7 +7033,10 @@ fn wait_for_target_ready(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 }
             }
@@ -6994,12 +7046,26 @@ fn wait_for_target_ready(
                         .args(["internal-probe-ready", "--tcp", addr])
                         .timeout(Duration::from_secs(2));
                     match provider.exec(server_node, &req) {
-                        Ok(out) => check_ready_helper_output(&out)?,
+                        Ok(out) => {
+                            let ok = check_ready_helper_output(&out)?;
+                            if !ok {
+                                let msg = out.stderr.trim();
+                                last_probe_err = Some(if msg.is_empty() {
+                                    format!("exit {:?}", out.exit_code)
+                                } else {
+                                    msg.to_owned()
+                                });
+                            }
+                            ok
+                        }
                         Err(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 } else {
                     match probe_ready_once(ready, poll_timeout) {
@@ -7008,7 +7074,10 @@ fn wait_for_target_ready(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 }
             }
@@ -7018,12 +7087,26 @@ fn wait_for_target_ready(
                         .args(["internal-probe-ready", "--http", url])
                         .timeout(Duration::from_secs(2));
                     match provider.exec(server_node, &req) {
-                        Ok(out) => check_ready_helper_output(&out)?,
+                        Ok(out) => {
+                            let ok = check_ready_helper_output(&out)?;
+                            if !ok {
+                                let msg = out.stderr.trim();
+                                last_probe_err = Some(if msg.is_empty() {
+                                    format!("exit {:?}", out.exit_code)
+                                } else {
+                                    msg.to_owned()
+                                });
+                            }
+                            ok
+                        }
                         Err(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 } else {
                     match probe_ready_once(ready, poll_timeout) {
@@ -7032,7 +7115,10 @@ fn wait_for_target_ready(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 }
             }
@@ -7041,8 +7127,21 @@ fn wait_for_target_ready(
             return Ok(());
         }
         if Instant::now() >= deadline {
+            let mut detail_parts = Vec::new();
+            if let Some(ref probe_err) = last_probe_err {
+                detail_parts.push(format!("last probe: {probe_err}"));
+            }
+            let target_stderr = target_guard.captured_stderr();
+            if !target_stderr.is_empty() {
+                detail_parts.push(format!("target stderr: {target_stderr}"));
+            }
+            let detail = if detail_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", detail_parts.join("; "))
+            };
             return Err(ProviderError::Timeout {
-                command: format!("target readiness probe ({ready:?})"),
+                command: format!("target readiness probe ({ready:?}){detail}"),
                 timeout,
             });
         }
