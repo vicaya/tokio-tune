@@ -39,9 +39,9 @@ use crate::stats::{
     rank_candidates, read_trials_jsonl,
 };
 use crate::sysctl::{
-    BaselineSysctls, DEFAULT_EXPECTED_CONNECTIONS, DerivedOverrides, HostKernelCaps, K8sVersion,
-    SearchedSysctls, SysctlEmitOptions, SysctlPlan, SysctlTier, VerifiedQdisc, emit_bundle,
-    plan_sysctls, validate_service_name,
+    BaselineSysctls, DEFAULT_EXPECTED_CONNECTIONS, DEFAULT_PAGE_SIZE_BYTES, DerivedOverrides,
+    HostKernelCaps, K8sVersion, SearchedSysctls, SysctlEmitOptions, SysctlPlan, SysctlTier,
+    VerifiedQdisc, emit_bundle, plan_sysctls, validate_service_name,
 };
 
 // ============================================================================
@@ -493,7 +493,7 @@ pub fn run_explore<E: TrialExecutor>(
     )?;
     let host_fp = executor.fingerprint()?;
     let host_class = host_fp.class_id();
-    let host_page_size = HostKernelCaps::detect_page_size();
+    let host_page_size = executor.page_size_bytes();
 
     let base_profile = load_base_profile_optional(opts.base_profile.as_deref(), plan, harness)?;
 
@@ -552,7 +552,7 @@ pub fn run_explore<E: TrialExecutor>(
                 knobs: BTreeMap::new(),
             };
             let rec = executor.execute_trial(harness, &req)?;
-            emit_record(&mut pinned_out, &mut records, rec)?;
+            emit_record(&mut pinned_out, &mut records, rec, host_page_size)?;
         }
 
         // Assigned shard candidate passes across all 4 fixed regimes.
@@ -590,7 +590,7 @@ pub fn run_explore<E: TrialExecutor>(
                     knobs: cand.knobs.clone(),
                 };
                 let rec = executor.execute_trial(harness, &req)?;
-                emit_record(&mut pinned_out, &mut records, rec)?;
+                emit_record(&mut pinned_out, &mut records, rec, host_page_size)?;
             }
         }
     }
@@ -607,8 +607,12 @@ pub fn run_explore<E: TrialExecutor>(
 fn emit_record(
     pinned_out: &mut Option<(PathBuf, fs::File)>,
     records: &mut Vec<TrialRecord>,
-    rec: TrialRecord,
+    mut rec: TrialRecord,
+    worker_page_size: Option<u64>,
 ) -> Result<(), PipelineError> {
+    if rec.host_page_size_bytes.is_none() {
+        rec.host_page_size_bytes = worker_page_size;
+    }
     if let Some((path, file)) = pinned_out.as_mut() {
         append_trial_jsonl_to_writer(file, path, &rec)?;
     }
@@ -844,9 +848,9 @@ fn read_regular_file_nofollow(path: &Path) -> Result<Vec<u8>, PipelineError> {
     Ok(buf)
 }
 
-fn read_committed_sysctl_companions(
+fn list_committed_sysctl_companion_paths(
     profile_path: &Path,
-) -> Result<BTreeMap<String, Vec<u8>>, PipelineError> {
+) -> Result<BTreeMap<String, PathBuf>, PipelineError> {
     let sysctl_dir = bundle_dir_for_profile(profile_path).join("sysctl");
     match fs::symlink_metadata(&sysctl_dir) {
         Ok(meta) => {
@@ -872,7 +876,7 @@ fn read_committed_sysctl_companions(
         path: sysctl_dir.clone(),
         source,
     })?;
-    let mut files = BTreeMap::new();
+    let mut paths = BTreeMap::new();
     for entry in entries {
         let entry = entry.map_err(|source| PipelineError::Io {
             path: sysctl_dir.clone(),
@@ -885,8 +889,31 @@ fn read_committed_sysctl_companions(
         if !name.starts_with("99-") || !name.ends_with(".conf") {
             continue;
         }
+        paths.insert(name.to_owned(), path);
+    }
+    Ok(paths)
+}
+
+fn companion_belongs_to_service(name: &str, pinned_service: Option<&str>) -> bool {
+    match (pinned_service, parse_sysctl_companion_filename(name)) {
+        (Some(pinned), Some((svc, _))) => svc == pinned,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+fn read_committed_sysctl_companions(
+    profile_path: &Path,
+    pinned_service: Option<&str>,
+) -> Result<BTreeMap<String, Vec<u8>>, PipelineError> {
+    let paths = list_committed_sysctl_companion_paths(profile_path)?;
+    let mut files = BTreeMap::new();
+    for (name, path) in paths {
+        if !companion_belongs_to_service(&name, pinned_service) {
+            continue;
+        }
         let bytes = read_regular_file_nofollow(&path)?;
-        files.insert(name.to_owned(), bytes);
+        files.insert(name, bytes);
     }
     Ok(files)
 }
@@ -910,9 +937,9 @@ fn collect_committed_sysctl_hashes(
     profile_path: &Path,
     explicit_service: Option<&str>,
 ) -> Result<(Option<String>, BTreeMap<String, String>), PipelineError> {
-    let files = read_committed_sysctl_companions(profile_path)?;
+    let all_paths = list_committed_sysctl_companion_paths(profile_path)?;
     let mut all_services: BTreeSet<&str> = BTreeSet::new();
-    for name in files.keys() {
+    for name in all_paths.keys() {
         if let Some((svc, _)) = parse_sysctl_companion_filename(name) {
             all_services.insert(svc);
         }
@@ -930,7 +957,7 @@ fn collect_committed_sysctl_hashes(
             }
             _ => {
                 let svcs: Vec<&str> = all_services.into_iter().collect();
-                let names: Vec<&str> = files.keys().map(String::as_str).collect();
+                let names: Vec<&str> = all_paths.keys().map(String::as_str).collect();
                 return Err(PipelineError::Integrity {
                     reason: format!(
                         "ambiguous committed sysctl companion files for multiple services ({}) next to `{}` ({}); pass `--service <name>` to `plan` to pin one service identity",
@@ -944,25 +971,18 @@ fn collect_committed_sysctl_hashes(
     };
 
     let mut hashes = BTreeMap::new();
-    for (name, bytes) in files {
-        let belongs_to_pinned = match (
-            pinned_service.as_deref(),
-            parse_sysctl_companion_filename(&name),
-        ) {
-            (Some(pinned), Some((svc, _))) => svc == pinned,
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
-        if belongs_to_pinned {
-            let text =
-                String::from_utf8(bytes.clone()).map_err(|e| PipelineError::InvalidInput {
-                    field: "sysctl".to_owned(),
-                    reason: format!("committed sysctl companion `{name}` is not valid UTF-8: {e}"),
-                })?;
-            // Validate every pinned-service companion upfront so malformed
-            // derived/searched/baseline sysctls fail fast during `plan`.
-            let _ = parse_searched_sysctl_conf_str(&name, &text)?;
+    for (name, path) in all_paths {
+        if !companion_belongs_to_service(&name, pinned_service.as_deref()) {
+            continue;
         }
+        let bytes = read_regular_file_nofollow(&path)?;
+        let text = String::from_utf8(bytes.clone()).map_err(|e| PipelineError::InvalidInput {
+            field: "sysctl".to_owned(),
+            reason: format!("committed sysctl companion `{name}` is not valid UTF-8: {e}"),
+        })?;
+        // Validate every pinned-service companion upfront so malformed
+        // derived/searched/baseline sysctls fail fast during `plan`.
+        let _ = parse_searched_sysctl_conf_str(&name, &text)?;
         hashes.insert(name, sha256_hex(&bytes));
     }
     Ok((pinned_service, hashes))
@@ -970,15 +990,17 @@ fn collect_committed_sysctl_hashes(
 
 fn verify_and_read_committed_sysctl_files(
     profile_path: &Path,
+    pinned_service: Option<&str>,
     expected_hashes: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Vec<u8>>, PipelineError> {
-    let files = read_committed_sysctl_companions(profile_path)?;
+    let files = read_committed_sysctl_companions(profile_path, pinned_service)?;
     let mut actual_hashes = BTreeMap::new();
     for (name, bytes) in &files {
         actual_hashes.insert(name.clone(), sha256_hex(bytes));
     }
 
-    // Enforce exact match between on-disk `sysctl/99-*.conf` files and `plan.json`.
+    // Enforce exact match between on-disk `sysctl/99-<svc>[.<class>].conf` files
+    // belonging to the pinned service and `plan.json`.
     for (expected_name, expected_sha) in expected_hashes {
         match actual_hashes.get(expected_name) {
             Some(actual_sha) if actual_sha == expected_sha => {}
@@ -1078,21 +1100,24 @@ fn select_committed_searched_sysctls(
     parse_searched_sysctl_conf_str(name, &text)
 }
 
-/// Load and integrity-verify the committed searched sysctls and qdisc for
+/// Load and integrity-verify the committed companion sysctls and qdisc for
 /// `host_class` from `<bundle_dir>/sysctl/99-<svc>[.<host_class>].conf`.
 ///
-/// Prefers an exact class-specific companion `99-<svc>.<host_class>.conf` when
-/// present, otherwise falls back to the base companion `99-<svc>.conf`.
-/// Verifies every `99-*.conf` file in `sysctl/` against `expected_hashes`
-/// pinned in `plan.json` (failing closed on missing, modified, added, or
-/// symlinked companions).
+/// Resolves the target service first (using `preferred_service` when pinned,
+/// otherwise requiring a unique service in `sysctl/`), then prefers an exact
+/// class-specific companion `99-<svc>.<host_class>.conf` before falling back
+/// to the base companion `99-<svc>.conf`. Verifies every `99-*.conf` file
+/// belonging to the selected service against `expected_hashes` pinned in
+/// `plan.json` (failing closed on missing, modified, added, or symlinked
+/// companions for that service).
 pub fn load_committed_searched_sysctls(
     profile_path: &Path,
     host_class: &str,
     preferred_service: Option<&str>,
     expected_hashes: &BTreeMap<String, String>,
 ) -> Result<CommittedSearchedSysctls, PipelineError> {
-    let files = verify_and_read_committed_sysctl_files(profile_path, expected_hashes)?;
+    let files =
+        verify_and_read_committed_sysctl_files(profile_path, preferred_service, expected_hashes)?;
     select_committed_searched_sysctls(profile_path, &files, host_class, preferred_service)
 }
 
@@ -2228,7 +2253,7 @@ pub fn run_confirm<E: TrialExecutor>(
     )?;
     let host_fp = executor.fingerprint()?;
     let host_class = host_fp.class_id();
-    let host_page_size = HostKernelCaps::detect_page_size();
+    let host_page_size = executor.page_size_bytes();
 
     let (prepared, used_global_fallback) = match plan.mode {
         PipelineMode::Verify => {
@@ -2420,15 +2445,15 @@ pub fn run_confirm<E: TrialExecutor>(
                     match ab_order {
                         AbOrder::Ab => {
                             let r_base = executor.execute_trial(harness, &base_req)?;
-                            emit_record(&mut pinned_out, &mut records, r_base)?;
+                            emit_record(&mut pinned_out, &mut records, r_base, host_page_size)?;
                             let r_cand = executor.execute_trial(harness, &cand_req)?;
-                            emit_record(&mut pinned_out, &mut records, r_cand)?;
+                            emit_record(&mut pinned_out, &mut records, r_cand, host_page_size)?;
                         }
                         AbOrder::Ba => {
                             let r_cand = executor.execute_trial(harness, &cand_req)?;
-                            emit_record(&mut pinned_out, &mut records, r_cand)?;
+                            emit_record(&mut pinned_out, &mut records, r_cand, host_page_size)?;
                             let r_base = executor.execute_trial(harness, &base_req)?;
-                            emit_record(&mut pinned_out, &mut records, r_base)?;
+                            emit_record(&mut pinned_out, &mut records, r_base, host_page_size)?;
                         }
                     }
                 }
@@ -2529,15 +2554,15 @@ pub fn run_confirm<E: TrialExecutor>(
                     match ab_order {
                         AbOrder::Ab => {
                             let r_base = run_paired_knee(executor, true)?;
-                            emit_record(&mut pinned_out, &mut records, r_base)?;
+                            emit_record(&mut pinned_out, &mut records, r_base, host_page_size)?;
                             let r_cand = run_paired_knee(executor, false)?;
-                            emit_record(&mut pinned_out, &mut records, r_cand)?;
+                            emit_record(&mut pinned_out, &mut records, r_cand, host_page_size)?;
                         }
                         AbOrder::Ba => {
                             let r_cand = run_paired_knee(executor, false)?;
-                            emit_record(&mut pinned_out, &mut records, r_cand)?;
+                            emit_record(&mut pinned_out, &mut records, r_cand, host_page_size)?;
                             let r_base = run_paired_knee(executor, true)?;
-                            emit_record(&mut pinned_out, &mut records, r_base)?;
+                            emit_record(&mut pinned_out, &mut records, r_base, host_page_size)?;
                         }
                     }
                 }
@@ -2753,6 +2778,7 @@ pub fn run_emit(
                 load_and_verify_committed_profile(opts.profile_path.as_deref(), plan)?;
             let sysctl_files = verify_and_read_committed_sysctl_files(
                 &committed_path,
+                plan.service.as_deref(),
                 &plan.committed_sysctl_sha256,
             )?;
             (profile, Some((committed_path, sysctl_files)))
@@ -2794,13 +2820,18 @@ pub fn run_emit(
     let mut coverage_gaps = Vec::new();
     let mut adopted_by_class: BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)> =
         BTreeMap::new();
+    let mut class_page_sizes: BTreeMap<String, Option<u64>> = BTreeMap::new();
 
     for (host_class, class_records) in &by_class {
         let representative_fp = class_records[0].host_fingerprint.clone();
+        let mut observed_page_sizes = BTreeSet::new();
         let mut shards_observed = BTreeSet::new();
         let mut discarded_trials = 0usize;
         let mut valid_recs = Vec::new();
         for &rec in class_records {
+            if let Some(ps) = rec.host_page_size_bytes {
+                observed_page_sizes.insert(ps);
+            }
             shards_observed.insert(rec.shard_id.clone());
             if matches!(rec.status, TrialStatus::Valid) {
                 valid_recs.push(rec);
@@ -2808,6 +2839,20 @@ pub fn run_emit(
                 discarded_trials += 1;
             }
         }
+        if observed_page_sizes.len() > 1 {
+            let list: Vec<String> = observed_page_sizes
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            return Err(PipelineError::Integrity {
+                reason: format!(
+                    "host class `{host_class}` mixes multiple worker kernel page sizes ({} bytes); page-valued sysctls such as `net.ipv4.udp_mem` require a single consistent page size per class",
+                    list.join(", ")
+                ),
+            });
+        }
+        let class_page_size = observed_page_sizes.into_iter().next();
+        class_page_sizes.insert(host_class.clone(), class_page_size);
 
         // Index baseline records strictly by `(scenario, regime, shard_id, pair_index)`,
         // rejecting duplicate `(shard_id, pair_index)` within the same shard.
@@ -2899,6 +2944,7 @@ pub fn run_emit(
                     &representative_fp,
                     opts,
                     expected_connections,
+                    class_page_size,
                     committed_searched.derived_overrides,
                     committed_searched.baseline,
                     committed_searched.searched,
@@ -3063,7 +3109,9 @@ pub fn run_emit(
                     });
                 }
 
-                // Choose the top ranked eligible candidate ONLY if it beats
+                // Choose the top ranked eligible candidate ONLY if it meets the
+                // configured paired replicate AND independent shard coverage
+                // thresholds (`min_pairs` and `min_shards_per_class`), beats
                 // baseline (`mean_loss < 1.0`), improves significantly in at
                 // least one required scenario, and has zero significant regressions.
                 let mut chosen: Option<&PairedCandidateEvaluation> = None;
@@ -3076,6 +3124,18 @@ pub fn run_emit(
                             reasons: vec![format!(
                                 "insufficient valid paired replicates ({} < {})",
                                 eval.min_valid_pairs, harness.objective.min_pairs
+                            )],
+                        });
+                        continue;
+                    }
+                    if eval.complete_shards.len() < plan.min_shards_per_class {
+                        rejected.push(RejectedCandidateSummary {
+                            candidate_id: eval.candidate_id.clone(),
+                            knobs: eval.knobs.clone(),
+                            reasons: vec![format!(
+                                "insufficient independent confirm shard coverage ({} complete < {} required shards)",
+                                eval.complete_shards.len(),
+                                plan.min_shards_per_class
                             )],
                         });
                         continue;
@@ -3107,8 +3167,9 @@ pub fn run_emit(
                 } else {
                     evaluated
                         .values()
-                        .flat_map(|e| e.complete_shards.iter().cloned())
-                        .collect()
+                        .max_by_key(|e| e.complete_shards.len())
+                        .map(|e| e.complete_shards.clone())
+                        .unwrap_or_default()
                 };
                 if complete_shards.len() < plan.min_shards_per_class {
                     coverage_gaps.push(CoverageGap {
@@ -3143,12 +3204,15 @@ pub fn run_emit(
                             .map(|e| e.min_valid_pairs)
                             .max()
                             .unwrap_or(0);
+                        let max_complete_shards = complete_shards.len();
                         let fallback_scens = evaluated
                             .values()
                             .next()
                             .map(|e| e.scenarios.clone())
                             .unwrap_or_default();
-                        let v = if max_pairs < harness.objective.min_pairs && !evaluated.is_empty()
+                        let v = if !evaluated.is_empty()
+                            && (max_pairs < harness.objective.min_pairs
+                                || max_complete_shards < plan.min_shards_per_class)
                         {
                             ClassVerdict::InsufficientCoverage
                         } else {
@@ -3277,6 +3341,27 @@ pub fn run_emit(
                 meta,
             )?;
 
+            // Choose the base bundle's target page size from observed worker
+            // page sizes (preferring 4 KiB when mixed with larger page sizes so
+            // 64 KiB-page classes receive dedicated class-specific companions
+            // without inflating their `net.ipv4.udp_mem` thresholds 16×, while
+            // single-page-size 64 KiB runs emit 64 KiB directly in the base file).
+            let base_page_size_opt = {
+                let mut observed_ps = BTreeSet::new();
+                for ps in class_page_sizes.values().flatten() {
+                    observed_ps.insert(*ps);
+                }
+                if observed_ps.contains(&DEFAULT_PAGE_SIZE_BYTES) {
+                    Some(DEFAULT_PAGE_SIZE_BYTES)
+                } else {
+                    observed_ps
+                        .into_iter()
+                        .next()
+                        .or(opts.host_caps.page_size_bytes)
+                }
+            };
+            let base_effective_page_size = base_page_size_opt.unwrap_or(DEFAULT_PAGE_SIZE_BYTES);
+
             // Parse per-class and universally shared searched sysctls (failing
             // closed if any adopted `sysctl.*` key cannot be represented) and
             // verify §7.2 coherence across every observed host class BEFORE
@@ -3293,16 +3378,28 @@ pub fn run_emit(
                     .get(&cls_report.host_class)
                     .cloned()
                     .unwrap_or_else(|| shared_searched.clone());
+                let cls_page_size = class_page_sizes
+                    .get(&cls_report.host_class)
+                    .copied()
+                    .flatten();
+                let effective_cls_ps = cls_page_size
+                    .or(opts.host_caps.page_size_bytes)
+                    .unwrap_or(DEFAULT_PAGE_SIZE_BYTES);
                 let (errs, warns, cls_plan) = check_profile_coherence(
                     &emitted_profile,
                     &cls_report.host_fingerprint,
                     opts,
                     expected_connections,
+                    cls_page_size,
                     DerivedOverrides::default(),
                     BaselineSysctls::default(),
                     cls_searched,
                 )?;
-                merge_derived_max(&mut merged_derived, &cls_plan);
+                merge_derived_max(
+                    &mut merged_derived,
+                    &cls_plan,
+                    effective_cls_ps == base_effective_page_size,
+                );
                 cls_report.coherence_warnings = warns;
                 if !errs.is_empty() {
                     for e in &errs {
@@ -3334,27 +3431,45 @@ pub fn run_emit(
             let mut sysctl_opts = build_sysctl_emit_options(
                 opts,
                 expected_connections,
+                base_page_size_opt,
                 shared_searched.clone(),
                 per_class_reports.keys().cloned().collect(),
             );
             sysctl_opts.derived_overrides = merged_derived;
             let bundle = emit_bundle(&resolved_for_bundle, &sysctl_opts)?;
+            let base_has_udp_mem = bundle
+                .plan
+                .entries
+                .iter()
+                .any(|e| e.key == "net.ipv4.udp_mem");
 
-            // Build class-specific companion sysctl bundles for any adopting
-            // class whose searched sysctls differ from `shared_searched` so
-            // divergent or class-scoped sysctls are NEVER silently dropped.
+            // Build class-specific companion sysctl bundles for any observed
+            // class whose searched sysctls differ from `shared_searched` OR
+            // whose worker kernel page size differs from the base bundle's page
+            // size when page-denominated `net.ipv4.udp_mem` is emitted.
             let mut class_bundles = Vec::new();
-            for (host_class, cls_searched) in &per_class_searched {
-                if cls_searched == &shared_searched {
+            for (host_class, cls_report) in &per_class_reports {
+                let cls_searched = per_class_searched
+                    .get(host_class)
+                    .cloned()
+                    .unwrap_or_else(|| shared_searched.clone());
+                let cls_page_size = class_page_sizes.get(host_class).copied().flatten();
+                let effective_cls_ps = cls_page_size
+                    .or(opts.host_caps.page_size_bytes)
+                    .unwrap_or(DEFAULT_PAGE_SIZE_BYTES);
+                let needs_page_size_companion =
+                    base_has_udp_mem && effective_cls_ps != base_effective_page_size;
+                if cls_searched == shared_searched && !needs_page_size_companion {
                     continue;
                 }
                 validate_safe_identifier("host_class", host_class)?;
-                let cls_fp = &per_class_reports[host_class].host_fingerprint;
-                let resolved_cls = resolve_profile_for_emit(&emitted_profile, cls_fp, opts)?;
+                let resolved_cls =
+                    resolve_profile_for_emit(&emitted_profile, &cls_report.host_fingerprint, opts)?;
                 let cls_sysctl_opts = build_sysctl_emit_options(
                     opts,
                     expected_connections,
-                    cls_searched.clone(),
+                    cls_page_size,
+                    cls_searched,
                     vec![host_class.clone()],
                 );
                 let cls_bundle = emit_bundle(&resolved_cls, &cls_sysctl_opts)?;
@@ -4157,6 +4272,7 @@ fn resolve_profile_for_emit(
 fn build_sysctl_emit_options(
     opts: &EmitOptions,
     expected_connections: u64,
+    worker_page_size: Option<u64>,
     searched: SearchedSysctls,
     classes: Vec<String>,
 ) -> SysctlEmitOptions {
@@ -4164,6 +4280,7 @@ fn build_sysctl_emit_options(
     s.k8s_version = opts.k8s_version;
     s.target_kernel = opts.target_kernel.clone();
     s.expected_connections = expected_connections;
+    s.target_page_size_bytes = worker_page_size.or(opts.host_caps.page_size_bytes);
     s.host_caps = opts.host_caps.clone();
     s.searched = searched;
     s.git_rev = opts.git_rev.clone();
@@ -4178,13 +4295,19 @@ fn check_profile_coherence(
     fp: &HostFingerprint,
     opts: &EmitOptions,
     expected_connections: u64,
+    worker_page_size: Option<u64>,
     derived_overrides: DerivedOverrides,
     baseline: BaselineSysctls,
     searched: SearchedSysctls,
 ) -> Result<(Vec<String>, Vec<String>, SysctlPlan), PipelineError> {
     let resolved = resolve_profile_for_emit(profile, fp, opts)?;
-    let mut s_opts =
-        build_sysctl_emit_options(opts, expected_connections, searched, vec![fp.class_id()]);
+    let mut s_opts = build_sysctl_emit_options(
+        opts,
+        expected_connections,
+        worker_page_size,
+        searched,
+        vec![fp.class_id()],
+    );
     s_opts.derived_overrides = derived_overrides;
     s_opts.baseline = baseline;
     let sysctl_plan = plan_sysctls(&resolved, &s_opts)?;
@@ -4222,7 +4345,7 @@ fn merge_max_triple(slot: &mut Option<[u64; 3]>, val: [u64; 3]) {
     });
 }
 
-fn merge_derived_max(acc: &mut DerivedOverrides, plan: &SysctlPlan) {
+fn merge_derived_max(acc: &mut DerivedOverrides, plan: &SysctlPlan, include_udp_mem: bool) {
     for entry in &plan.entries {
         match entry.key.as_str() {
             "net.core.rmem_max" => {
@@ -4250,7 +4373,7 @@ fn merge_derived_max(acc: &mut DerivedOverrides, plan: &SysctlPlan) {
                     merge_max_triple(&mut acc.tcp_wmem, t);
                 }
             }
-            "net.ipv4.udp_mem" => {
+            "net.ipv4.udp_mem" if include_udp_mem => {
                 if let Some(t) = parse_u64_triple(&entry.value) {
                     merge_max_triple(&mut acc.udp_mem, t);
                 }
@@ -4672,6 +4795,7 @@ fn ingest_and_verify_records(
 
         let file_recs = read_trials_jsonl(path)?;
         let mut shard_fp: Option<HostFingerprint> = None;
+        let mut shard_page_size: Option<u64> = None;
         for rec in file_recs {
             if rec.run_id != expected_run_id {
                 return Err(PipelineError::Integrity {
@@ -4726,6 +4850,20 @@ fn ingest_and_verify_records(
                 }
             } else {
                 shard_fp = Some(rec.host_fingerprint.clone());
+            }
+            if let Some(ps) = rec.host_page_size_bytes {
+                if let Some(first_ps) = shard_page_size {
+                    if ps != first_ps {
+                        return Err(PipelineError::Integrity {
+                            reason: format!(
+                                "shard artifact {} mixes multiple worker kernel page sizes ({first_ps} vs {ps} bytes)",
+                                path.display(),
+                            ),
+                        });
+                    }
+                } else {
+                    shard_page_size = Some(ps);
+                }
             }
             if !allowed_scenarios.contains(rec.scenario.as_str()) {
                 return Err(PipelineError::Integrity {

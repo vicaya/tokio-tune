@@ -208,6 +208,7 @@ fn make_trial_record(candidate_id: &str, is_baseline: bool, regime: Regime) -> T
         is_baseline,
         host_class: "amd-epyc-7763-4vcpu-x86_64".to_owned(),
         host_fingerprint: sample_host_fingerprint(),
+        host_page_size_bytes: Some(4096),
         scenario: "cross_region".to_owned(),
         regime,
         pair_index: Some(0),

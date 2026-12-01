@@ -174,6 +174,7 @@ struct SyntheticExecutor {
     mode: SyntheticProfile,
     call_counter: usize,
     discard_every_n: Option<usize>,
+    page_size_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +185,8 @@ enum SyntheticProfile {
     /// - AMD prefers `event_interval >= 127` + `bbr` + `tcp_notsent_lowat = 131072`.
     /// - ARM shows negligible noise-only difference (so `emit` keeps defaults).
     TuneMultiClass,
+    /// Every non-baseline candidate improves peak p99 (-20%) on all host classes.
+    TuneAlwaysImprove,
     /// Committed profile passes all §6.2 guards and improves peak p99 (-20%).
     VerifyPass,
     /// Committed profile regresses peak p99 (+28%) and idle CPU (+22%), while
@@ -198,11 +201,17 @@ impl SyntheticExecutor {
             mode,
             call_counter: 0,
             discard_every_n: None,
+            page_size_bytes: HostKernelCaps::detect_page_size(),
         }
     }
 
     fn with_discard_every(mut self, n: usize) -> Self {
         self.discard_every_n = Some(n);
+        self
+    }
+
+    fn with_page_size(mut self, page_size_bytes: u64) -> Self {
+        self.page_size_bytes = Some(page_size_bytes);
         self
     }
 
@@ -212,7 +221,9 @@ impl SyntheticExecutor {
             return (1.0, 1.0, 1.0, 1.0);
         }
         match self.mode {
-            SyntheticProfile::VerifyPass => (0.80, 1.002, 1.00, 1.12),
+            SyntheticProfile::TuneAlwaysImprove | SyntheticProfile::VerifyPass => {
+                (0.80, 1.002, 1.00, 1.12)
+            }
             SyntheticProfile::VerifyRegress => {
                 if req.candidate_id == COMMITTED_CANDIDATE_ID {
                     (1.28, 1.08, 1.22, 0.82)
@@ -283,6 +294,10 @@ impl SyntheticExecutor {
 impl TrialExecutor for SyntheticExecutor {
     fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
         Ok(self.fp.clone())
+    }
+
+    fn page_size_bytes(&self) -> Option<u64> {
+        self.page_size_bytes
     }
 
     fn execute_trial(
@@ -372,6 +387,7 @@ impl TrialExecutor for SyntheticExecutor {
             is_baseline: req.is_baseline,
             host_class: self.fp.class_id(),
             host_fingerprint: self.fp.clone(),
+            host_page_size_bytes: self.page_size_bytes,
             scenario: req.scenario_name.clone(),
             regime: req.regime,
             pair_index: req.pair_index,
@@ -779,6 +795,8 @@ fn offline_e2e_tune_pipeline_multi_class_missing_shard_and_bundle_emission() {
             "--shards",
             "3",
             "--confirm-shards",
+            "4",
+            "--min-shards-per-class",
             "2",
             "--points",
             "9",
@@ -912,13 +930,18 @@ fn offline_e2e_tune_pipeline_multi_class_missing_shard_and_bundle_emission() {
     assert!(fit.total_discarded_trials > 0);
     assert!(!fit.global_top_k.is_empty());
 
-    // Step 4: Paired A/B/A/B `confirm` across all 3 host classes (2 shards × 2
-    // architectures; Intel on X64 shard 0, AMD on X64 shard 1, ARM on ARM64 shards 0 & 1).
+    // Step 4: Paired A/B/A/B `confirm` across all 3 host classes (4 shards × 2
+    // architectures so each class meets `--min-shards-per-class 2`: Intel on
+    // X64 shards 0 & 1, AMD on X64 shards 2 & 3, ARM on ARM64 shards 0..=3).
     let confirm_assignments = [
         (0usize, "X64", fp_intel()),
-        (1usize, "X64", fp_amd()),
+        (1usize, "X64", fp_intel()),
+        (2usize, "X64", fp_amd()),
+        (3usize, "X64", fp_amd()),
         (0usize, "ARM64", fp_arm()),
         (1usize, "ARM64", fp_arm()),
+        (2usize, "ARM64", fp_arm()),
+        (3usize, "ARM64", fp_arm()),
     ];
     for (shard, arch, fp) in confirm_assignments {
         let out_file = confirm_dir.join(format!("confirm-{shard}-{arch}.jsonl"));
@@ -1959,6 +1982,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
         &PlanOptions {
             mode: PipelineMode::Tune,
             run_id: "deep-run-1".to_owned(),
+            min_shards_per_class: 1,
             shards: 1,
             confirm_shards: Some(2),
             points: Some(2),
@@ -2067,6 +2091,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
         is_baseline: is_base,
         host_class: fp.class_id(),
         host_fingerprint: fp.clone(),
+        host_page_size_bytes: Some(4096),
         scenario: scen.to_owned(),
         regime,
         pair_index,
@@ -2844,6 +2869,7 @@ receive_window = "bdp"
                             is_baseline: is_base,
                             host_class: fp.class_id(),
                             host_fingerprint: fp.clone(),
+                            host_page_size_bytes: Some(4096),
                             scenario: scen.to_owned(),
                             regime,
                             pair_index: Some(rep),
@@ -2883,6 +2909,7 @@ receive_window = "bdp"
         &PlanOptions {
             mode: PipelineMode::Tune,
             run_id: "scope-run-1".to_owned(),
+            min_shards_per_class: 1,
             shards: 1,
             confirm_shards: Some(2),
             points: Some(2),
@@ -3012,6 +3039,7 @@ receive_window = "bdp"
         &PlanOptions {
             mode: PipelineMode::Tune,
             run_id: "div-sysctl-1".to_owned(),
+            min_shards_per_class: 1,
             shards: 1,
             confirm_shards: Some(2),
             points: Some(2),
@@ -3813,6 +3841,7 @@ max_buf_size = "32KiB"
         &PlanOptions {
             mode: PipelineMode::Tune,
             run_id: "retire-run-1".to_owned(),
+            min_shards_per_class: 1,
             shards: 1,
             confirm_shards: Some(2),
             points: Some(2),
@@ -3899,6 +3928,7 @@ max_buf_size = "32KiB"
                                     is_baseline: is_base,
                                     host_class: fp.class_id(),
                                     host_fingerprint: fp.clone(),
+                                    host_page_size_bytes: Some(4096),
                                     scenario: scen.to_owned(),
                                     regime,
                                     pair_index: Some(rep),
@@ -4265,6 +4295,7 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
                                 is_baseline: is_base,
                                 host_class: fp.class_id(),
                                 host_fingerprint: fp.clone(),
+                                host_page_size_bytes: Some(4096),
                                 scenario: scen.to_owned(),
                                 regime,
                                 pair_index: Some(rep),
@@ -4387,6 +4418,7 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
                 is_baseline: true,
                 host_class: intel.class_id(),
                 host_fingerprint: intel.clone(),
+                host_page_size_bytes: Some(4096),
                 scenario: "lan".to_owned(),
                 regime: Regime::Idle,
                 pair_index: Some(0),
@@ -4494,6 +4526,7 @@ fn round4_review_invariants_same_shard_fit_tune_verify_tune_retire_and_confirm_p
                 is_baseline: is_base,
                 host_class: intel.class_id(),
                 host_fingerprint: intel.clone(),
+                host_page_size_bytes: Some(4096),
                 scenario: scen.to_owned(),
                 regime,
                 pair_index: None,
@@ -4713,6 +4746,7 @@ fn round4_review_invariants_same_shard_fit_tune_verify_tune_retire_and_confirm_p
                                 is_baseline: is_base,
                                 host_class: fp.class_id(),
                                 host_fingerprint: fp.clone(),
+                                host_page_size_bytes: Some(4096),
                                 scenario: scen.to_owned(),
                                 regime,
                                 pair_index: Some(rep),
@@ -5174,6 +5208,9 @@ send_window = "bdp"
         fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
             self.inner.fingerprint()
         }
+        fn page_size_bytes(&self) -> Option<u64> {
+            self.inner.page_size_bytes()
+        }
         fn execute_trial(
             &mut self,
             harness: &HarnessConfig,
@@ -5311,6 +5348,7 @@ send_window = "bdp"
                             is_baseline: is_base,
                             host_class: intel.class_id(),
                             host_fingerprint: intel.clone(),
+                            host_page_size_bytes: Some(4096),
                             scenario: scen.to_owned(),
                             regime,
                             pair_index: None,
@@ -5587,6 +5625,9 @@ net.core.somaxconn = 4096
         fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
             self.inner.fingerprint()
         }
+        fn page_size_bytes(&self) -> Option<u64> {
+            self.inner.page_size_bytes()
+        }
         fn execute_trial(
             &mut self,
             harness: &HarnessConfig,
@@ -5828,7 +5869,7 @@ net.core.somaxconn = 4096
     fs::write(&intel_conf, &orig_intel_conf).unwrap();
 
     // Adding an unplanned `.conf` file after `plan` also fails closed with Integrity!
-    let extra_conf = sysctl_dir.join("99-extra.conf");
+    let extra_conf = sysctl_dir.join("99-api-server.unplanned.conf");
     fs::write(&extra_conf, "net.ipv4.tcp_congestion_control = reno\n").unwrap();
     assert!(matches!(
         run_emit(&harness, &verify_plan, &emit_ok),
@@ -5958,6 +5999,7 @@ net.core.somaxconn = 4096
                             is_baseline: is_base,
                             host_class: intel_class.clone(),
                             host_fingerprint: intel.clone(),
+                            host_page_size_bytes: Some(4096),
                             scenario: scen.to_owned(),
                             regime,
                             pair_index: Some(rep),
@@ -6361,6 +6403,9 @@ fn round7_review_invariants_baseline_derived_service_pinning_and_knee_min_pairs(
     impl TrialExecutor for ReqCaptureExecutor {
         fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
             self.inner.fingerprint()
+        }
+        fn page_size_bytes(&self) -> Option<u64> {
+            self.inner.page_size_bytes()
         }
         fn execute_trial(
             &mut self,
@@ -7053,6 +7098,7 @@ net.core.netdev_max_backlog = 24576
                     is_baseline: is_base,
                     host_class: intel_class.clone(),
                     host_fingerprint: intel.clone(),
+                    host_page_size_bytes: Some(4096),
                     scenario: scen.to_owned(),
                     regime,
                     pair_index: Some(pair_idx),
@@ -7255,6 +7301,582 @@ net.core.netdev_max_backlog = 24576
             .iter()
             .all(|s| s.knee_significantly_worse && s.candidate_knee_rps.is_some())
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round8_review_invariants_worker_page_size_service_hashing_and_shard_coverage() {
+    let dir = temp_dir("round8-review");
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let intel = fp_intel();
+    let arm = fp_arm();
+    let intel_class = intel.class_id();
+    let arm_class = arm.class_id();
+
+    // -------------------------------------------------------------------------
+    // 1. Codex Code P2 (4752003954):
+    //    Preserve worker kernel page sizes (e.g. 64 KiB ARM64) across trial
+    //    artifacts so `emit` running on a 4 KiB aggregate runner (without
+    //    `--check-host`) emits exact worker-measured `net.ipv4.udp_mem` page
+    //    thresholds instead of inflating them 16x!
+    // -------------------------------------------------------------------------
+    let quic_prof_path = dir.join("quic-profile.toml");
+    fs::write(&quic_prof_path, SAMPLE_COMMITTED_PROFILE).unwrap();
+
+    struct UdpCaptureExec {
+        inner: SyntheticExecutor,
+        udp_mem_by_cand: BTreeMap<String, String>,
+    }
+    impl TrialExecutor for UdpCaptureExec {
+        fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
+            self.inner.fingerprint()
+        }
+        fn page_size_bytes(&self) -> Option<u64> {
+            self.inner.page_size_bytes()
+        }
+        fn execute_trial(
+            &mut self,
+            harness: &HarnessConfig,
+            req: &TrialRequest,
+        ) -> Result<TrialRecord, PipelineError> {
+            if !req.is_baseline
+                && let Some(udp) = req.sysctls.get("net.ipv4.udp_mem")
+            {
+                self.udp_mem_by_cand
+                    .insert(req.candidate_id.clone(), udp.clone());
+            }
+            self.inner.execute_trial(harness, req)
+        }
+    }
+
+    // 1a. Single 64 KiB ARM64 worker emitted on default (4 KiB) aggregate runner.
+    let arm_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            service: Some("quic-arm".to_owned()),
+            run_id: "r8-arm-64k".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            min_shards_per_class: 1,
+            points: Some(2),
+            runners: vec!["ubuntu-24.04-arm".to_owned()],
+            profile_path: Some(quic_prof_path.clone()),
+            expected_connections: 2_000,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let arm_trials_dir = dir.join("r8-arm-trials");
+    let arm_confirm_dir = dir.join("r8-arm-confirm");
+    let arm_out_dir = dir.join("r8-arm-out");
+    fs::create_dir_all(&arm_trials_dir).unwrap();
+    fs::create_dir_all(&arm_confirm_dir).unwrap();
+
+    let mut arm_exec = UdpCaptureExec {
+        inner: SyntheticExecutor::new(arm.clone(), SyntheticProfile::TuneAlwaysImprove)
+            .with_page_size(65_536),
+        udp_mem_by_cand: BTreeMap::new(),
+    };
+    let arm_explore = run_explore(
+        &harness,
+        &arm_plan,
+        &ExploreOptions {
+            shard: 0,
+            runner_arch: "ARM64".to_owned(),
+            base_profile: Some(quic_prof_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(arm_trials_dir.join("trials-0-ARM64.jsonl")),
+            ..ExploreOptions::default()
+        },
+        &mut arm_exec,
+    )
+    .unwrap();
+    assert!(
+        arm_explore
+            .records
+            .iter()
+            .all(|r| r.host_page_size_bytes == Some(65_536)),
+        "explore records must preserve worker 64 KiB page size"
+    );
+
+    let arm_fit = run_fit(
+        &harness,
+        &arm_plan,
+        &FitOptions {
+            trials_dir: Some(arm_trials_dir),
+            ..FitOptions::default()
+        },
+    )
+    .unwrap();
+    let arm_fit_path = dir.join("r8-arm-fit.json");
+    arm_fit.write_to_file(&arm_fit_path).unwrap();
+
+    arm_exec.udp_mem_by_cand.clear();
+    let arm_confirm = run_confirm(
+        &harness,
+        &arm_plan,
+        Some(&arm_fit),
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "ARM64".to_owned(),
+            replicates: 4,
+            profile_path: Some(quic_prof_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(arm_confirm_dir.join("confirm-0-ARM64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut arm_exec,
+    )
+    .unwrap();
+    assert!(
+        arm_confirm
+            .records
+            .iter()
+            .all(|r| r.host_page_size_bytes == Some(65_536))
+    );
+
+    // Emit with default `HostKernelCaps::default()` (NO `--check-host`, simulating a
+    // 4 KiB x86_64 aggregate runner) -> MUST emit exact 64 KiB `net.ipv4.udp_mem`!
+    let mut arm_emit = EmitOptions::new(PipelineMode::Tune, "quic-arm");
+    arm_emit.confirm_dir = Some(arm_confirm_dir.clone());
+    arm_emit.fit_path = Some(arm_fit_path);
+    arm_emit.profile_path = Some(quic_prof_path.clone());
+    arm_emit.out_dir = Some(arm_out_dir.clone());
+    arm_emit.host_caps = HostKernelCaps::default();
+    let arm_emitted = run_emit(&harness, &arm_plan, &arm_emit).unwrap();
+    let arm_winner = &arm_emitted.report.per_class[&arm_class];
+    assert_eq!(arm_winner.verdict, ClassVerdict::Adopt);
+    let measured_64k_udp = &arm_exec.udp_mem_by_cand[&arm_winner.selected_candidate_id];
+    let arm_conf_text = fs::read_to_string(arm_out_dir.join("sysctl/99-quic-arm.conf")).unwrap();
+    assert!(
+        arm_conf_text.contains(&format!("net.ipv4.udp_mem = {measured_64k_udp}")),
+        "base sysctl conf must match 64 KiB worker udp_mem (`{measured_64k_udp}`), not 16x 4 KiB pages:\n{arm_conf_text}"
+    );
+    assert!(
+        arm_conf_text.contains("65536-byte"),
+        "base sysctl conf comment must reflect 64 KiB pages:\n{arm_conf_text}"
+    );
+
+    // 1b. Mixed 4 KiB Intel + 64 KiB ARM64 QUIC run (identical searched sysctls):
+    //     Base `99-quic-mixed.conf` gets 4 KiB `udp_mem` AND ARM64 automatically gets
+    //     `sysctl/99-quic-mixed.<arm_class>.conf` with its exact 64 KiB `udp_mem`!
+    let mixed_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            service: Some("quic-mixed".to_owned()),
+            run_id: "r8-mixed-pages".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            min_shards_per_class: 1,
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned(), "ubuntu-24.04-arm".to_owned()],
+            profile_path: Some(quic_prof_path.clone()),
+            expected_connections: 2_000,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let mixed_trials = dir.join("r8-mixed-trials");
+    let mixed_confirm = dir.join("r8-mixed-confirm");
+    let mixed_out = dir.join("r8-mixed-out");
+    fs::create_dir_all(&mixed_trials).unwrap();
+    fs::create_dir_all(&mixed_confirm).unwrap();
+
+    let mut intel_4k = UdpCaptureExec {
+        inner: SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneAlwaysImprove)
+            .with_page_size(4096),
+        udp_mem_by_cand: BTreeMap::new(),
+    };
+    let mut arm_64k = UdpCaptureExec {
+        inner: SyntheticExecutor::new(arm.clone(), SyntheticProfile::TuneAlwaysImprove)
+            .with_page_size(65_536),
+        udp_mem_by_cand: BTreeMap::new(),
+    };
+    for (arch, exec) in [("X64", &mut intel_4k), ("ARM64", &mut arm_64k)] {
+        let _ = run_explore(
+            &harness,
+            &mixed_plan,
+            &ExploreOptions {
+                shard: 0,
+                runner_arch: arch.to_owned(),
+                base_profile: Some(quic_prof_path.clone()),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(mixed_trials.join(format!("trials-0-{arch}.jsonl"))),
+                ..ExploreOptions::default()
+            },
+            exec,
+        )
+        .unwrap();
+    }
+    let mixed_fit = run_fit(
+        &harness,
+        &mixed_plan,
+        &FitOptions {
+            trials_dir: Some(mixed_trials),
+            ..FitOptions::default()
+        },
+    )
+    .unwrap();
+    let mixed_fit_path = dir.join("r8-mixed-fit.json");
+    mixed_fit.write_to_file(&mixed_fit_path).unwrap();
+
+    intel_4k.udp_mem_by_cand.clear();
+    arm_64k.udp_mem_by_cand.clear();
+    for (arch, exec) in [("X64", &mut intel_4k), ("ARM64", &mut arm_64k)] {
+        let _ = run_confirm(
+            &harness,
+            &mixed_plan,
+            Some(&mixed_fit),
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: arch.to_owned(),
+                replicates: 4,
+                profile_path: Some(quic_prof_path.clone()),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(mixed_confirm.join(format!("confirm-0-{arch}.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            exec,
+        )
+        .unwrap();
+    }
+    let mut mixed_emit = EmitOptions::new(PipelineMode::Tune, "quic-mixed");
+    mixed_emit.confirm_dir = Some(mixed_confirm);
+    mixed_emit.fit_path = Some(mixed_fit_path);
+    mixed_emit.profile_path = Some(quic_prof_path.clone());
+    mixed_emit.out_dir = Some(mixed_out.clone());
+    mixed_emit.host_caps = HostKernelCaps::default();
+    let mixed_res = run_emit(&harness, &mixed_plan, &mixed_emit).unwrap();
+    let intel_win_id = &mixed_res.report.per_class[&intel_class].selected_candidate_id;
+    let arm_win_id = &mixed_res.report.per_class[&arm_class].selected_candidate_id;
+    let intel_4k_udp = &intel_4k.udp_mem_by_cand[intel_win_id];
+    let arm_64k_udp = &arm_64k.udp_mem_by_cand[arm_win_id];
+    assert_ne!(
+        intel_4k_udp, arm_64k_udp,
+        "4 KiB and 64 KiB page counts must differ by ~16x"
+    );
+
+    let base_mixed_conf = fs::read_to_string(mixed_out.join("sysctl/99-quic-mixed.conf")).unwrap();
+    assert!(
+        base_mixed_conf.contains(&format!("net.ipv4.udp_mem = {intel_4k_udp}")),
+        "base mixed conf must use 4 KiB udp_mem (`{intel_4k_udp}`):\n{base_mixed_conf}"
+    );
+    let arm_mixed_conf_path = mixed_out.join(format!("sysctl/99-quic-mixed.{arm_class}.conf"));
+    assert!(
+        arm_mixed_conf_path.exists(),
+        "mixed page-size run must emit dedicated 64 KiB companion for ARM64"
+    );
+    let arm_mixed_conf = fs::read_to_string(&arm_mixed_conf_path).unwrap();
+    assert!(
+        arm_mixed_conf.contains(&format!("net.ipv4.udp_mem = {arm_64k_udp}")),
+        "ARM64 companion must match exact 64 KiB udp_mem (`{arm_64k_udp}`):\n{arm_mixed_conf}"
+    );
+
+    // 1c. Integrity: mixed page sizes within one shard or invalid page size fail closed!
+    let mut bad_ps_rec = arm_confirm.records[0].clone();
+    bad_ps_rec.host_page_size_bytes = Some(5_000);
+    assert!(bad_ps_rec.validate().is_err());
+
+    let mixed_shard_dir = dir.join("r8-mixed-shard-ps");
+    fs::create_dir_all(&mixed_shard_dir).unwrap();
+    let mixed_shard_file = mixed_shard_dir.join("confirm-0-ARM64.jsonl");
+    let mut rec_a = arm_confirm.records[0].clone();
+    rec_a.host_page_size_bytes = Some(4096);
+    let mut rec_b = arm_confirm.records[1].clone();
+    rec_b.host_page_size_bytes = Some(65_536);
+    append_trial_jsonl(&mixed_shard_file, &rec_a).unwrap();
+    append_trial_jsonl(&mixed_shard_file, &rec_b).unwrap();
+    let mut bad_emit = arm_emit.clone();
+    bad_emit.confirm_dir = Some(mixed_shard_dir);
+    bad_emit.out_dir = None;
+    assert!(matches!(
+        run_emit(&harness, &arm_plan, &bad_emit),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // -------------------------------------------------------------------------
+    // 2. Astra (4752038832):
+    //    Companion-file hashing and rechecking are strictly scoped to the
+    //    service selected in `plan.json`!
+    //    Modifying, adding, or deleting `99-worker*.conf` MUST NOT break
+    //    verification of `app`, while modifying, adding, or deleting any
+    //    `99-app*.conf` MUST fail closed with `PipelineError::Integrity`!
+    // -------------------------------------------------------------------------
+    let svc_bundle = dir.join("r8-service-scope");
+    fs::create_dir_all(svc_bundle.join("sysctl")).unwrap();
+    let svc_prof = svc_bundle.join("profile.toml");
+    fs::write(&svc_prof, SAMPLE_COMMITTED_PROFILE).unwrap();
+    let app_conf = svc_bundle.join("sysctl/99-app.conf");
+    let worker_conf = svc_bundle.join("sysctl/99-worker.conf");
+    fs::write(
+        &app_conf,
+        "# --- searched ---\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = cubic\n",
+    )
+    .unwrap();
+    fs::write(
+        &worker_conf,
+        "# --- searched ---\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n",
+    )
+    .unwrap();
+
+    let app_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            service: Some("app".to_owned()),
+            run_id: "r8-svc-scope".to_owned(),
+            shards: 1,
+            min_shards_per_class: 1,
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(svc_prof.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(app_plan.service.as_deref(), Some("app"));
+    assert_eq!(
+        app_plan.committed_sysctl_sha256.keys().collect::<Vec<_>>(),
+        vec!["99-app.conf"],
+        "plan.committed_sysctl_sha256 must pin ONLY companions belonging to `app`"
+    );
+
+    // Mutate `99-worker.conf` AND add `99-worker.<intel_class>.conf` after `plan`:
+    // verification of `app` MUST succeed completely undisturbed!
+    fs::write(
+        &worker_conf,
+        "# --- searched ---\nnet.ipv4.tcp_congestion_control = reno\n",
+    )
+    .unwrap();
+    fs::write(
+        svc_bundle.join(format!("sysctl/99-worker.{intel_class}.conf")),
+        "# --- searched ---\nnet.ipv4.tcp_congestion_control = bbr\n",
+    )
+    .unwrap();
+
+    let svc_confirm_dir = dir.join("r8-svc-confirm");
+    fs::create_dir_all(&svc_confirm_dir).unwrap();
+    let mut svc_exec = SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyPass);
+    let _ = run_confirm(
+        &harness,
+        &app_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(svc_prof.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(svc_confirm_dir.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut svc_exec,
+    )
+    .unwrap();
+    let mut svc_emit = EmitOptions::new(PipelineMode::Verify, "app");
+    svc_emit.confirm_dir = Some(svc_confirm_dir.clone());
+    svc_emit.profile_path = Some(svc_prof.clone());
+    let svc_out = run_emit(&harness, &app_plan, &svc_emit).unwrap();
+    assert!(svc_out.report.overall_passed);
+
+    // Delete `99-worker.conf`: verification of `app` STILL succeeds!
+    fs::remove_file(&worker_conf).unwrap();
+    assert!(
+        run_emit(&harness, &app_plan, &svc_emit)
+            .unwrap()
+            .report
+            .overall_passed
+    );
+
+    // Add an unplanned companion belonging to `app` (`99-app.<intel_class>.conf`):
+    // MUST fail closed with `Integrity`!
+    let app_cls_conf = svc_bundle.join(format!("sysctl/99-app.{intel_class}.conf"));
+    fs::write(
+        &app_cls_conf,
+        "# --- searched ---\nnet.ipv4.tcp_congestion_control = bbr\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        run_emit(&harness, &app_plan, &svc_emit),
+        Err(PipelineError::Integrity { .. })
+    ));
+    fs::remove_file(&app_cls_conf).unwrap();
+
+    // Modify `99-app.conf`: MUST fail closed with `Integrity`!
+    fs::write(
+        &app_conf,
+        "# --- searched ---\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        run_emit(&harness, &app_plan, &svc_emit),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // -------------------------------------------------------------------------
+    // 3. Codex Security P2 (4752062278):
+    //    Require independent shard coverage (`complete_shards >= min_shards_per_class`)
+    //    before adopting ANY winner in `tune` mode (even without `--strict-shards`)!
+    //    A single artifact with 4 winning pairs MUST return `InsufficientCoverage`
+    //    and leave base defaults untouched when `min_shards_per_class = 3`.
+    // -------------------------------------------------------------------------
+    let cov_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            service: Some("cov-gate".to_owned()),
+            run_id: "r8-cov-gate".to_owned(),
+            shards: 1,
+            confirm_shards: Some(3),
+            min_shards_per_class: 3,
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(quic_prof_path.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let cov_trials = dir.join("r8-cov-trials");
+    let cov_confirm = dir.join("r8-cov-confirm");
+    let cov_out_insufficient = dir.join("r8-cov-out-1");
+    let cov_out_sufficient = dir.join("r8-cov-out-3");
+    fs::create_dir_all(&cov_trials).unwrap();
+    fs::create_dir_all(&cov_confirm).unwrap();
+
+    let mut cov_exec = SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneAlwaysImprove);
+    let _ = run_explore(
+        &harness,
+        &cov_plan,
+        &ExploreOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            base_profile: Some(quic_prof_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(cov_trials.join("trials-0-X64.jsonl")),
+            ..ExploreOptions::default()
+        },
+        &mut cov_exec,
+    )
+    .unwrap();
+    let cov_fit = run_fit(
+        &harness,
+        &cov_plan,
+        &FitOptions {
+            trials_dir: Some(cov_trials),
+            ..FitOptions::default()
+        },
+    )
+    .unwrap();
+    let cov_fit_path = dir.join("r8-cov-fit.json");
+    cov_fit.write_to_file(&cov_fit_path).unwrap();
+
+    // Only shard 0 supplies 4 valid winning pairs (`1 < min_shards_per_class = 3`).
+    let _ = run_confirm(
+        &harness,
+        &cov_plan,
+        Some(&cov_fit),
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(quic_prof_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(cov_confirm.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut cov_exec,
+    )
+    .unwrap();
+
+    let mut cov_emit = EmitOptions::new(PipelineMode::Tune, "cov-gate");
+    cov_emit.confirm_dir = Some(cov_confirm.clone());
+    cov_emit.fit_path = Some(cov_fit_path);
+    cov_emit.profile_path = Some(quic_prof_path.clone());
+    cov_emit.out_dir = Some(cov_out_insufficient);
+    cov_emit.strict_shards = false;
+    let cov_res_1 = run_emit(&harness, &cov_plan, &cov_emit).unwrap();
+    let cls_1 = &cov_res_1.report.per_class[&intel_class];
+    assert_eq!(
+        cls_1.verdict,
+        ClassVerdict::InsufficientCoverage,
+        "1 shard < min_shards_per_class=3 must NEVER adopt even with 4 winning pairs"
+    );
+    assert_eq!(cls_1.selected_candidate_id, BASELINE_CANDIDATE_ID);
+    assert!(cls_1.selected_knobs.is_empty());
+    assert_eq!(cov_res_1.report.coverage_gaps.len(), 1);
+    assert_eq!(cov_res_1.report.coverage_gaps[0].observed, 1);
+    assert_eq!(cov_res_1.report.coverage_gaps[0].required, 3);
+    assert!(
+        cls_1.rejected.iter().any(|r| r
+            .reasons
+            .iter()
+            .any(|m| m.contains("confirm shard coverage"))),
+        "rejected summary must explain insufficient independent confirm shard coverage: {:?}",
+        cls_1.rejected
+    );
+    // Base profile must NOT receive uncorroborated knob changes!
+    let base_parsed = Profile::from_file(&quic_prof_path).unwrap();
+    let emitted_1 = cov_res_1.emitted_profile.as_ref().unwrap();
+    assert_eq!(
+        emitted_1.resolve(&intel).unwrap().runtime["main"].event_interval,
+        base_parsed.resolve(&intel).unwrap().runtime["main"].event_interval
+    );
+
+    // Now add shards 1 and 2 (reaching 3 independent corroborating shards >= 3):
+    // `emit --mode tune` MUST now adopt!
+    for shard in [1usize, 2usize] {
+        let _ = run_confirm(
+            &harness,
+            &cov_plan,
+            Some(&cov_fit),
+            &ConfirmOptions {
+                shard,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                profile_path: Some(quic_prof_path.clone()),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(cov_confirm.join(format!("confirm-{shard}-X64.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut cov_exec,
+        )
+        .unwrap();
+    }
+    cov_emit.out_dir = Some(cov_out_sufficient);
+    let cov_res_3 = run_emit(&harness, &cov_plan, &cov_emit).unwrap();
+    assert_eq!(
+        cov_res_3.report.per_class[&intel_class].verdict,
+        ClassVerdict::Adopt
+    );
+    assert!(cov_res_3.report.coverage_gaps.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1069,6 +1069,13 @@ pub trait TrialExecutor {
     /// Return the host fingerprint of the server node executing trials.
     fn fingerprint(&self) -> Result<HostFingerprint, PipelineError>;
 
+    /// Base kernel page size in bytes on the server node executing trials
+    /// (defaults to probing the local host via
+    /// [`crate::sysctl::HostKernelCaps::detect_page_size`]).
+    fn page_size_bytes(&self) -> Option<u64> {
+        crate::sysctl::HostKernelCaps::detect_page_size()
+    }
+
     /// Execute one trial and return the resulting [`TrialRecord`].
     fn execute_trial(
         &mut self,
@@ -1216,7 +1223,7 @@ impl TrialExecutor for LocalNetnsExecutor<'_, SystemCommandRunner> {
             derive_trial_sysctls_for_profile(
                 profile,
                 &host_fp,
-                crate::sysctl::HostKernelCaps::detect_page_size(),
+                self.page_size_bytes(),
                 req.expected_connections,
                 &req.sysctls,
             )?
