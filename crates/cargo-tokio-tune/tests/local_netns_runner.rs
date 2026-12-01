@@ -750,8 +750,8 @@ fn local_netns_wrap_node_exec_sudo_env_forwarding_and_provider_methods() {
         LocalNetnsConfig {
             use_sudo: true,
             privilege_policy: WorkloadPrivilegePolicy::DropTo {
-                uid: 1001,
-                gid: 1001,
+                uid: 65534,
+                gid: 65534,
             },
             ..LocalNetnsConfig::default()
         },
@@ -780,11 +780,17 @@ fn local_netns_wrap_node_exec_sudo_env_forwarding_and_provider_methods() {
             "netns",
             "exec",
             "tt-server",
+            "unshare",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--kill-child",
+            "--",
             "setpriv",
             "--reuid",
-            "1001",
+            "65534",
             "--regid",
-            "1001",
+            "65534",
             "--clear-groups",
             "--no-new-privs",
             "--",
@@ -3114,8 +3120,9 @@ fn sysctl_transaction_serializes_host_scoped_overrides_across_prefixes() {
     tx_ns_a.restore().unwrap();
     tx_ns_b.restore().unwrap();
 
-    // 2. Host-scoped overrides (`net.core.rmem_max`) MUST serialize across
-    //    distinct prefixes until restored.
+    // 2. Host-scoped overrides (`net.core.rmem_max`) MUST serialize against
+    //    BOTH other host-scoped writers AND baseline/netns-only shared readers.
+    let empty_baseline = BTreeMap::new();
     let host_override = BTreeMap::from([("net.core.rmem_max".to_owned(), "16777216".to_owned())]);
     let tx_host_a = SysctlTransaction::apply_with_lock_dir(
         &runner,
@@ -3127,7 +3134,7 @@ fn sysctl_transaction_serializes_host_scoped_overrides_across_prefixes() {
         false,
     )
     .unwrap();
-    let conflict = SysctlTransaction::apply_with_lock_dir(
+    let conflict_writer = SysctlTransaction::apply_with_lock_dir(
         &runner,
         false,
         "b-server",
@@ -3137,16 +3144,97 @@ fn sysctl_transaction_serializes_host_scoped_overrides_across_prefixes() {
         false,
     );
     assert!(
-        matches!(conflict, Err(ProviderError::Conflict { .. })),
+        matches!(conflict_writer, Err(ProviderError::Conflict { .. })),
         "second prefix overriding host-scoped sysctl while first is active MUST fail with Conflict"
     );
+    let conflict_baseline = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "c-server",
+        Some(&kernel),
+        &empty_baseline,
+        &lock_dir,
+        false,
+    );
+    assert!(
+        matches!(conflict_baseline, Err(ProviderError::Conflict { .. })),
+        "baseline trial with no sysctl overrides MUST be blocked while a host-scoped writer holds the host lease"
+    );
+    let conflict_netns = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "d-server",
+        Some(&kernel),
+        &netns_only,
+        &lock_dir,
+        false,
+    );
+    assert!(
+        matches!(conflict_netns, Err(ProviderError::Conflict { .. })),
+        "netns-only trial MUST be blocked while a host-scoped writer holds the host lease"
+    );
 
-    // Restoring the first transaction releases the host lease so the second succeeds.
+    // Restoring the first writer releases the exclusive lease so a baseline
+    // and netns-only reader can both run concurrently, while blocking any new
+    // exclusive host-scoped writer until ALL readers finish.
     tx_host_a.restore().unwrap();
-    let tx_host_b = SysctlTransaction::apply_with_lock_dir(
+    let tx_base = SysctlTransaction::apply_with_lock_dir(
         &runner,
         false,
         "b-server",
+        Some(&kernel),
+        &empty_baseline,
+        &lock_dir,
+        false,
+    )
+    .unwrap();
+    let tx_ns_concurrent = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "c-server",
+        Some(&kernel),
+        &netns_only,
+        &lock_dir,
+        false,
+    )
+    .unwrap();
+    let conflict_writer_during_baseline = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "d-server",
+        Some(&kernel),
+        &host_override,
+        &lock_dir,
+        false,
+    );
+    assert!(
+        matches!(
+            conflict_writer_during_baseline,
+            Err(ProviderError::Conflict { .. })
+        ),
+        "host-scoped writer MUST be blocked while a baseline/netns-only shared reader is active"
+    );
+    tx_base.restore().unwrap();
+    // Still blocked until the second shared reader restores.
+    assert!(matches!(
+        SysctlTransaction::apply_with_lock_dir(
+            &runner,
+            false,
+            "d-server",
+            Some(&kernel),
+            &host_override,
+            &lock_dir,
+            false,
+        ),
+        Err(ProviderError::Conflict { .. })
+    ));
+    tx_ns_concurrent.restore().unwrap();
+
+    // Once all shared readers finish, the exclusive host writer succeeds.
+    let tx_host_b = SysctlTransaction::apply_with_lock_dir(
+        &runner,
+        false,
+        "d-server",
         Some(&kernel),
         &host_override,
         &lock_dir,
@@ -3155,6 +3243,752 @@ fn sysctl_transaction_serializes_host_scoped_overrides_across_prefixes() {
     .unwrap();
     tx_host_b.restore().unwrap();
     let _ = std::fs::remove_dir_all(&lock_dir);
+}
+
+#[test]
+fn stale_lock_reclamation_is_serialized_under_concurrency_and_atomic() {
+    use cargo_tokio_tune::cli::run_with_args;
+    use cargo_tokio_tune::netns_runner::lock_file_acquire_direct;
+    use std::sync::{Arc, Barrier};
+
+    let lock_dir = temp_dir("flock-stale-race");
+
+    // Plant a stale lockfile owned by a provably dead PID (999_999_991).
+    let stale_path = lock_dir.join("race0.lock");
+    std::fs::write(
+        &stale_path,
+        r#"{"prefix":"race0","run_id":"dead-run","pid":999999991,"proc_start_ticks":123}"#,
+    )
+    .unwrap();
+
+    // Spawn 8 concurrent contenders racing to reclaim the stale lockfile.
+    // Exactly ONE must succeed and all 7 others must fail with Conflict.
+    let contender_count = 8usize;
+    let barrier = Arc::new(Barrier::new(contender_count));
+    let mut winners = Vec::new();
+    let mut conflicts = 0usize;
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for idx in 0..contender_count {
+            let b = Arc::clone(&barrier);
+            let dir = lock_dir.clone();
+            handles.push(s.spawn(move || {
+                b.wait();
+                let rid = format!("winner-{idx}");
+                (
+                    rid.clone(),
+                    lock_file_acquire_direct(&dir, "race0", &rid, std::process::id()),
+                )
+            }));
+        }
+        for h in handles {
+            let (rid, res) = h.join().unwrap();
+            match res {
+                Ok(_) => winners.push(rid),
+                Err(ProviderError::Conflict { .. }) => conflicts += 1,
+                Err(other) => panic!("unexpected lock error: {other}"),
+            }
+        }
+    });
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one contender must reclaim the stale lockfile; got winners={winners:?}"
+    );
+    assert_eq!(conflicts, contender_count - 1);
+
+    // Published lockfile must be valid complete JSON owned by the single winner,
+    // with no leftover `.tmp-*` staging files.
+    let raw = std::fs::read_to_string(&stale_path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["run_id"].as_str(), Some(winners[0].as_str()));
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&lock_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "no leftover temp files expected: {leftover_tmps:?}"
+    );
+
+    // Also test hidden `__internal-lock host-acquire-shared|host-acquire-exclusive|host-release`.
+    let pid_s = std::process::id().to_string();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "host-acquire-shared",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "__host_sysctls__",
+            "--run-id",
+            "base-1",
+            "--holder-pid",
+            &pid_s,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    // Exclusive writer rejected while shared reader active.
+    assert!(
+        run_with_args(
+            [
+                "cargo-tokio-tune",
+                "__internal-lock",
+                "host-acquire-exclusive",
+                "--lock-dir",
+                lock_dir.to_str().unwrap(),
+                "--name",
+                "__host_sysctls__",
+                "--run-id",
+                "writer-1",
+                "--holder-pid",
+                &pid_s,
+            ],
+            &mut out,
+            &mut err,
+        )
+        .is_err()
+    );
+    assert!(String::from_utf8_lossy(&err).contains("LOCK_CONFLICT:"));
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "host-release",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "__host_sysctls__",
+            "--run-id",
+            "base-1",
+            "--holder-pid",
+            &pid_s,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    // Exclusive writer succeeds after shared reader releases.
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "host-acquire-exclusive",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "__host_sysctls__",
+            "--run-id",
+            "writer-1",
+            "--holder-pid",
+            &pid_s,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "host-release",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "__host_sysctls__",
+            "--run-id",
+            "writer-1",
+            "--holder-pid",
+            &pid_s,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&lock_dir);
+}
+
+#[test]
+fn non_root_sudo_isolates_workload_uid_and_pid_namespace() {
+    use cargo_tokio_tune::netns_runner::{
+        DEFAULT_ISOLATED_WORKLOAD_GID, DEFAULT_ISOLATED_WORKLOAD_UID, WorkloadPrivilegePolicy,
+        resolve_workload_uid_gid_for_mode,
+    };
+
+    // 1. Non-root `--sudo` without `--run-as` resolves DropToInvoker to the
+    //    dedicated isolated UID (`65534:65534`), strictly distinct from controller UID.
+    assert_eq!(
+        resolve_workload_uid_gid_for_mode(
+            WorkloadPrivilegePolicy::DropToInvoker,
+            Some((1000, 1000)),
+            None,
+            true,
+        )
+        .unwrap(),
+        Some((DEFAULT_ISOLATED_WORKLOAD_UID, DEFAULT_ISOLATED_WORKLOAD_GID))
+    );
+
+    // 2. Non-root `--sudo` explicitly passing `--run-as <same_uid>` is rejected
+    //    so a workload cannot SIGKILL or tamper with the non-root controller.
+    assert!(matches!(
+        resolve_workload_uid_gid_for_mode(
+            WorkloadPrivilegePolicy::DropTo {
+                uid: 1000,
+                gid: 1000
+            },
+            Some((1000, 1000)),
+            None,
+            true,
+        ),
+        Err(ProviderError::InvalidInput { .. })
+    ));
+
+    // 3. Non-root `--sudo` with distinct `--run-as` succeeds.
+    assert_eq!(
+        resolve_workload_uid_gid_for_mode(
+            WorkloadPrivilegePolicy::DropTo {
+                uid: 2000,
+                gid: 2000
+            },
+            Some((1000, 1000)),
+            None,
+            true,
+        )
+        .unwrap(),
+        Some((2000, 2000))
+    );
+
+    // 4. Root controller (`sudo cargo-tokio-tune`) drops to SUDO_UID:SUDO_GID.
+    assert_eq!(
+        resolve_workload_uid_gid_for_mode(
+            WorkloadPrivilegePolicy::DropToInvoker,
+            Some((0, 0)),
+            Some((1000, 1000)),
+            false,
+        )
+        .unwrap(),
+        Some((1000, 1000))
+    );
+
+    // 5. `wrap_node_exec_with_ids` under non-root `--sudo` inserts BOTH
+    //    `unshare --pid --fork --mount-proc --kill-child --` AND
+    //    `setpriv --reuid 65534 --regid 65534 ...`.
+    let provider = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            use_sudo: true,
+            privilege_policy: WorkloadPrivilegePolicy::DropToInvoker,
+            ..LocalNetnsConfig::default()
+        },
+        MockRunner::ok_all().0,
+    )
+    .unwrap();
+    let ns_node = NodeHandle {
+        id: "tt-server".to_owned(),
+        role: NodeRole::Server,
+        address: DEFAULT_SERVER_IP.to_owned(),
+        namespace: Some("tt-server".to_owned()),
+        interface: Some("tt-s".to_owned()),
+        allowed_cpus: vec![0],
+        metadata: BTreeMap::new(),
+    };
+    let wrapped = provider
+        .wrap_node_exec_with_ids(
+            &ns_node,
+            &ExecRequest::new("/opt/bin/api"),
+            Some((1000, 1000)),
+            None,
+        )
+        .unwrap();
+    let unshare_pos = wrapped.args.iter().position(|a| a == "unshare").unwrap();
+    let setpriv_pos = wrapped.args.iter().position(|a| a == "setpriv").unwrap();
+    assert!(unshare_pos < setpriv_pos);
+    assert!(wrapped.args.iter().any(|a| a == "--pid"));
+    assert!(wrapped.args.iter().any(|a| a == "--mount-proc"));
+    assert!(wrapped.args.iter().any(|a| a == "--kill-child"));
+    assert!(wrapped.args.windows(2).any(|w| w == ["--reuid", "65534"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn workload_identity_probe_snapshot_and_socket_cleanup_helpers() {
+    use cargo_tokio_tune::cli::run_with_args;
+    use cargo_tokio_tune::netns_runner::build_workload_helper_request;
+    use std::os::unix::net::{UnixDatagram, UnixListener};
+    use tokio_tune_probe::{Probe, ProbeServer, ProbeSnapshot};
+
+    // 1. Deterministic `build_workload_helper_request` wrapping across all modes.
+    let same = build_workload_helper_request(
+        "cargo-tokio-tune",
+        vec!["__internal-probe-snapshot".into()],
+        Some((1000, 1000)),
+        Some((1000, 1000)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(same.program, "cargo-tokio-tune");
+
+    let root_drop = build_workload_helper_request(
+        "cargo-tokio-tune",
+        vec!["__internal-probe-snapshot".into()],
+        Some((0, 0)),
+        Some((1000, 1000)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(root_drop.program, "setpriv");
+    assert!(root_drop.args.windows(2).any(|w| w == ["--reuid", "1000"]));
+
+    let sudo_drop = build_workload_helper_request(
+        "cargo-tokio-tune",
+        vec!["__internal-probe-snapshot".into()],
+        Some((1000, 1000)),
+        Some((65534, 65534)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(sudo_drop.program, "sudo");
+    assert_eq!(sudo_drop.args[0], "-n");
+    assert_eq!(sudo_drop.args[1], "setpriv");
+    assert!(sudo_drop.args.windows(2).any(|w| w == ["--reuid", "65534"]));
+
+    assert!(
+        build_workload_helper_request(
+            "cargo-tokio-tune",
+            vec!["__internal-probe-snapshot".into()],
+            Some((1000, 1000)),
+            Some((65534, 65534)),
+            false,
+        )
+        .is_err()
+    );
+
+    // 2. Hidden CLI `__internal-probe-snapshot` against a live ProbeServer.
+    let dir = temp_dir("internal-probe-helpers");
+    let live_probe_sock = dir.join("probe.sock");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let probe = Probe::new(rt.handle().clone());
+    let server = rt.block_on(async { ProbeServer::bind_unix(&live_probe_sock, probe).unwrap() });
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-probe-snapshot",
+            "--socket",
+            live_probe_sock.to_str().unwrap(),
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let parsed: ProbeSnapshot = serde_json::from_slice(&out).unwrap();
+    assert!(parsed.pid > 0);
+    rt.block_on(async { server.shutdown().await });
+    drop(rt);
+
+    // 3. Hidden CLI `__internal-probe-socket-cleanup`: `--stat-only`, live
+    //    datagram rejection, inode-mismatch rejection, and stale stream cleanup.
+    let dgram_sock = dir.join("live.dgram.sock");
+    let _dgram = UnixDatagram::bind(&dgram_sock).unwrap();
+    out.clear();
+    assert!(
+        run_with_args(
+            [
+                "cargo-tokio-tune",
+                "__internal-probe-socket-cleanup",
+                "--socket",
+                dgram_sock.to_str().unwrap(),
+            ],
+            &mut out,
+            &mut err,
+        )
+        .is_err()
+    );
+    assert!(dgram_sock.exists());
+
+    let stale_sock = dir.join("stale.stream.sock");
+    {
+        let _listener = UnixListener::bind(&stale_sock).unwrap();
+    }
+    out.clear();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-probe-socket-cleanup",
+            "--socket",
+            stale_sock.to_str().unwrap(),
+            "--stat-only",
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let stat_line = String::from_utf8(out.clone()).unwrap();
+    let (dev_s, ino_s) = stat_line.trim().split_once(':').unwrap();
+    let _dev: u64 = dev_s.parse().unwrap();
+    let ino: u64 = ino_s.parse().unwrap();
+
+    // Mismatched inode rejected.
+    assert!(
+        run_with_args(
+            [
+                "cargo-tokio-tune",
+                "__internal-probe-socket-cleanup",
+                "--socket",
+                stale_sock.to_str().unwrap(),
+                "--expected-dev",
+                dev_s,
+                "--expected-ino",
+                &(ino + 1).to_string(),
+            ],
+            &mut out,
+            &mut err,
+        )
+        .is_err()
+    );
+    assert!(stale_sock.exists());
+
+    // Matching inode removes stale stream socket and reports `removed`.
+    out.clear();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-probe-socket-cleanup",
+            "--socket",
+            stale_sock.to_str().unwrap(),
+            "--expected-dev",
+            dev_s,
+            "--expected-ino",
+            ino_s,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(out).unwrap().trim(), "removed");
+    assert!(!stale_sock.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cross_uid_helper_dispatch_and_lock_edge_cases() {
+    use cargo_tokio_tune::cli::run_with_args;
+    use cargo_tokio_tune::netns_runner::{
+        HostSysctlLockMode, cleanup_stale_unix_socket_for_workload_with_runner,
+        fetch_probe_snapshot_unix_for_workload_with_runner, host_sysctl_lock_acquire_direct,
+        host_sysctl_lock_release_direct, lock_file_acquire_direct, lock_file_release_direct,
+        lock_file_verify_direct, run_sudo_lock_helper_with_runner, stat_owned_unix_socket,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use tokio_tune_probe::Probe;
+
+    // 1. `run_sudo_lock_helper_with_runner` covers success, conflict prefixes,
+    //    `--owned-in-process`, and generic command failure.
+    let (mock_ok, log_ok) = MockRunner::ok_all();
+    run_sudo_lock_helper_with_runner(
+        &mock_ok,
+        "verify",
+        Path::new("/run/tokio-tune-locks"),
+        "tt",
+        Some("r1"),
+        1234,
+        true,
+    )
+    .unwrap();
+    let logged = log_ok.lock().unwrap();
+    assert_eq!(logged[0].program, "sudo");
+    assert!(logged[0].args.iter().any(|a| a == "--owned-in-process"));
+
+    let (mock_conflict, _) = MockRunner::with_responder(|_| {
+        Ok(ExecOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "LOCK_CONFLICT: owned by active run".to_owned(),
+        })
+    });
+    assert!(matches!(
+        run_sudo_lock_helper_with_runner(
+            &mock_conflict,
+            "acquire",
+            Path::new("/run/tokio-tune-locks"),
+            "tt",
+            Some("r2"),
+            1234,
+            false,
+        ),
+        Err(ProviderError::Conflict { .. })
+    ));
+
+    let (mock_conflict2, _) = MockRunner::with_responder(|_| {
+        Ok(ExecOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "error: provider resource conflict on tt".to_owned(),
+        })
+    });
+    assert!(matches!(
+        run_sudo_lock_helper_with_runner(
+            &mock_conflict2,
+            "acquire",
+            Path::new("/run/tokio-tune-locks"),
+            "tt",
+            Some("r2"),
+            1234,
+            false,
+        ),
+        Err(ProviderError::Conflict { .. })
+    ));
+
+    let (mock_fail, _) = MockRunner::with_responder(|_| {
+        Ok(ExecOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "sudo: a password is required".to_owned(),
+        })
+    });
+    assert!(matches!(
+        run_sudo_lock_helper_with_runner(
+            &mock_fail,
+            "acquire",
+            Path::new("/run/tokio-tune-locks"),
+            "tt",
+            Some("r2"),
+            1234,
+            false,
+        ),
+        Err(ProviderError::CommandFailed { .. })
+    ));
+
+    // 2. `fetch_probe_snapshot_unix_for_workload_with_runner`: cross-UID JSON
+    //    parse, non-zero exit with/without stderr, and invalid JSON.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap();
+    let sample_snap = Probe::new(rt.handle().clone()).snapshot();
+    let sample_json = serde_json::to_string(&sample_snap).unwrap();
+    let sample_json_clone = sample_json.clone();
+    let (mock_probe_ok, log_probe) = MockRunner::with_responder(move |_| {
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: sample_json_clone.clone(),
+            stderr: String::new(),
+        })
+    });
+    let fetched = fetch_probe_snapshot_unix_for_workload_with_runner(
+        &mock_probe_ok,
+        Path::new("/tmp/fake.probe.sock"),
+        Some((65534, 65534)),
+        true,
+        Some(Path::new("/opt/bin/cargo-tokio-tune")),
+    )
+    .unwrap();
+    assert_eq!(fetched.pid, sample_snap.pid);
+    let probe_cmd = &log_probe.lock().unwrap()[0];
+    assert_eq!(probe_cmd.program, "sudo");
+    assert!(
+        probe_cmd
+            .args
+            .iter()
+            .any(|a| a == "__internal-probe-snapshot")
+    );
+
+    for (code, stdout, stderr) in [
+        (1, "", "permission denied"),
+        (1, "", ""),
+        (0, "not-valid-json", ""),
+    ] {
+        let out_s = stdout.to_owned();
+        let err_s = stderr.to_owned();
+        let (m, _) = MockRunner::with_responder(move |_| {
+            Ok(ExecOutput {
+                exit_code: code,
+                stdout: out_s.clone(),
+                stderr: err_s.clone(),
+            })
+        });
+        assert!(
+            fetch_probe_snapshot_unix_for_workload_with_runner(
+                &m,
+                Path::new("/tmp/fake.probe.sock"),
+                Some((65534, 65534)),
+                true,
+                Some(Path::new("/opt/bin/cargo-tokio-tune")),
+            )
+            .is_err()
+        );
+    }
+
+    // 3. `cleanup_stale_unix_socket_for_workload_with_runner`: cross-UID
+    //    absent path, non-socket, mismatched UID, and PermissionDenied dir
+    //    delegating to `__internal-probe-socket-cleanup`.
+    let dir = temp_dir("cross-uid-cleanup-runner");
+    let absent = dir.join("missing.sock");
+    assert!(
+        !cleanup_stale_unix_socket_for_workload_with_runner(
+            &mock_ok,
+            &absent,
+            None,
+            Some((65534, 65534)),
+            true,
+            None,
+        )
+        .unwrap()
+    );
+    let regular = dir.join("regular.txt");
+    std::fs::write(&regular, b"hi").unwrap();
+    assert!(
+        cleanup_stale_unix_socket_for_workload_with_runner(
+            &mock_ok,
+            &regular,
+            None,
+            Some((65534, 65534)),
+            true,
+            None,
+        )
+        .is_err()
+    );
+    assert!(stat_owned_unix_socket(&regular).is_err());
+    assert!(stat_owned_unix_socket(&absent).is_err());
+
+    // Simulate a workload-private directory (`0000`) where non-root controller
+    // gets `PermissionDenied` on `symlink_metadata`, verifying clean delegation
+    // to `__internal-probe-socket-cleanup` with expected inode args.
+    let priv_dir = dir.join("workload-private");
+    std::fs::create_dir(&priv_dir).unwrap();
+    let hidden_sock = priv_dir.join("probe.sock");
+    std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (mock_removed, log_rm) = MockRunner::with_responder(|_| {
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: "removed\n".to_owned(),
+            stderr: String::new(),
+        })
+    });
+    let removed = cleanup_stale_unix_socket_for_workload_with_runner(
+        &mock_removed,
+        &hidden_sock,
+        Some((1, 2)),
+        Some((65534, 65534)),
+        true,
+        Some(Path::new("/opt/bin/cargo-tokio-tune")),
+    )
+    .unwrap();
+    assert!(removed);
+    let rm_cmd = &log_rm.lock().unwrap()[0];
+    assert!(
+        rm_cmd
+            .args
+            .iter()
+            .any(|a| a == "__internal-probe-socket-cleanup")
+    );
+    assert!(rm_cmd.args.windows(2).any(|w| w == ["--expected-dev", "1"]));
+    assert!(rm_cmd.args.windows(2).any(|w| w == ["--expected-ino", "2"]));
+
+    for (stderr, expected_err) in [("socket in use", true), ("", true)] {
+        let err_s = stderr.to_owned();
+        let (m, _) = MockRunner::with_responder(move |_| {
+            Ok(ExecOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: err_s.clone(),
+            })
+        });
+        let res = cleanup_stale_unix_socket_for_workload_with_runner(
+            &m,
+            &hidden_sock,
+            None,
+            Some((65534, 65534)),
+            true,
+            None,
+        );
+        assert_eq!(res.is_err(), expected_err);
+    }
+    std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 4. Lock edge cases: dead-PID pruning in `__host_sysctls__.lock`,
+    //    corrupt lockfile rejection, `holder_pid == 0`, missing lock_dir,
+    //    and CLI partial `--expected-dev` validation.
+    let lock_dir = dir.join("locks");
+    let absent_lock_dir = dir.join("never-created-locks");
+    lock_file_release_direct(&absent_lock_dir, "p0", None, std::process::id()).unwrap();
+    lock_file_verify_direct(&absent_lock_dir, "p0", None, std::process::id(), false).unwrap();
+    host_sysctl_lock_release_direct(&absent_lock_dir, "r0", std::process::id()).unwrap();
+    assert!(lock_file_acquire_direct(&lock_dir, "p0", "r0", 0).is_err());
+    assert!(
+        host_sysctl_lock_acquire_direct(&lock_dir, HostSysctlLockMode::Shared, "r0", 0).is_err()
+    );
+
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    // Corrupt prefix lockfile -> Conflict
+    std::fs::write(lock_dir.join("corrupt.lock"), b"{not json").unwrap();
+    assert!(matches!(
+        lock_file_acquire_direct(&lock_dir, "corrupt", "r1", std::process::id()),
+        Err(ProviderError::Conflict { .. })
+    ));
+    // Corrupt host sysctl lockfile -> Conflict
+    let host_lock = lock_dir.join("__host_sysctls__.lock");
+    std::fs::write(&host_lock, b"{not json").unwrap();
+    assert!(matches!(
+        host_sysctl_lock_acquire_direct(
+            &lock_dir,
+            HostSysctlLockMode::Shared,
+            "r1",
+            std::process::id()
+        ),
+        Err(ProviderError::Conflict { .. })
+    ));
+    // Stale dead-PID exclusive writer in `__host_sysctls__.lock` is pruned automatically!
+    std::fs::write(
+        &host_lock,
+        r#"{"holders":[{"run_id":"dead-writer","pid":999999992,"proc_start_ticks":1,"exclusive":true}]}"#,
+    )
+    .unwrap();
+    host_sysctl_lock_acquire_direct(
+        &lock_dir,
+        HostSysctlLockMode::Exclusive,
+        "live-writer",
+        std::process::id(),
+    )
+    .unwrap();
+    host_sysctl_lock_release_direct(&lock_dir, "live-writer", std::process::id()).unwrap();
+    assert!(!host_lock.exists());
+
+    // CLI partial expected-dev without expected-ino rejected
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert!(
+        run_with_args(
+            [
+                "cargo-tokio-tune",
+                "__internal-probe-socket-cleanup",
+                "--socket",
+                absent.to_str().unwrap(),
+                "--expected-dev",
+                "1",
+            ],
+            &mut out,
+            &mut err,
+        )
+        .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

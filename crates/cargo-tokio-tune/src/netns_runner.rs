@@ -852,19 +852,28 @@ struct SavedSysctl {
     scope: SysctlScope,
 }
 
-/// Exclusive lock name serializing host-scoped sysctl transactions across
-/// distinct network-namespace prefixes.
+/// Exclusive/shared lock name coordinating host-scoped sysctl transactions
+/// against both concurrent host-sysctl writers and concurrent baseline or
+/// netns-only trials that depend on unmodified host sysctl defaults.
 pub const HOST_SYSCTL_LOCK_NAME: &str = "__host_sysctls__";
 
-fn host_sysctl_in_process_owners() -> &'static Mutex<BTreeMap<PathBuf, String>> {
-    static OWNERS: std::sync::OnceLock<Mutex<BTreeMap<PathBuf, String>>> =
-        std::sync::OnceLock::new();
-    OWNERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+/// Lock acquisition mode for [`HOST_SYSCTL_LOCK_NAME`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostSysctlLockMode {
+    /// Shared reader lease held by baseline and netns-only trials that depend
+    /// on unmodified host sysctl defaults (concurrent with other shared leases,
+    /// mutually exclusive with any [`Self::Exclusive`] writer).
+    Shared,
+    /// Exclusive writer lease held by trials modifying at least one
+    /// [`SysctlScope::Host`] sysctl (mutually exclusive with all other shared
+    /// readers and exclusive writers).
+    Exclusive,
 }
 
-/// RAII lease serializing host-scoped sysctl snapshot/apply/restore across
-/// both concurrent threads in this process and concurrent processes using
-/// distinct netns prefixes.
+/// RAII readers-writer lease coordinating host-scoped sysctl mutations against
+/// both concurrent host writers and baseline/netns-only trials across threads
+/// and processes using distinct netns prefixes.
 struct HostSysctlLease {
     lock_dir: PathBuf,
     run_id: String,
@@ -875,45 +884,13 @@ struct HostSysctlLease {
 impl HostSysctlLease {
     fn acquire(
         lock_dir: &Path,
+        mode: HostSysctlLockMode,
         run_id: &str,
         use_sudo_helper: bool,
     ) -> Result<Self, ProviderError> {
-        let lock_dir_key = lock_dir.to_path_buf();
-        {
-            let mut guard =
-                host_sysctl_in_process_owners()
-                    .lock()
-                    .map_err(|_| ProviderError::Telemetry {
-                        reason: "host sysctl lock mutex poisoned".to_owned(),
-                    })?;
-            if let Some(active) = guard.get(&lock_dir_key) {
-                return Err(ProviderError::Conflict {
-                    resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
-                    reason: format!(
-                        "host-scoped sysctl transaction already active in-process for `{active}`; concurrent host sysctl overrides across prefixes are forbidden"
-                    ),
-                });
-            }
-            guard.insert(lock_dir_key.clone(), run_id.to_owned());
-        }
-
-        if let Err(err) = lock_file_acquire(
-            lock_dir,
-            HOST_SYSCTL_LOCK_NAME,
-            run_id,
-            std::process::id(),
-            use_sudo_helper,
-        ) {
-            if let Ok(mut guard) = host_sysctl_in_process_owners().lock()
-                && guard.get(&lock_dir_key).map(String::as_str) == Some(run_id)
-            {
-                guard.remove(&lock_dir_key);
-            }
-            return Err(err);
-        }
-
+        host_sysctl_lock_acquire(lock_dir, mode, run_id, std::process::id(), use_sudo_helper)?;
         Ok(Self {
-            lock_dir: lock_dir_key,
+            lock_dir: lock_dir.to_path_buf(),
             run_id: run_id.to_owned(),
             use_sudo_helper,
             released: false,
@@ -925,18 +902,12 @@ impl HostSysctlLease {
             return;
         }
         self.released = true;
-        lock_file_release(
+        host_sysctl_lock_release(
             &self.lock_dir,
-            HOST_SYSCTL_LOCK_NAME,
-            Some(&self.run_id),
+            &self.run_id,
             std::process::id(),
             self.use_sudo_helper,
         );
-        if let Ok(mut guard) = host_sysctl_in_process_owners().lock()
-            && guard.get(&self.lock_dir).map(String::as_str) == Some(self.run_id.as_str())
-        {
-            guard.remove(&self.lock_dir);
-        }
     }
 }
 
@@ -947,8 +918,9 @@ impl Drop for HostSysctlLease {
 }
 
 /// RAII transaction that snapshots original sysctl values, applies candidate
-/// settings in the right scope (netns vs host), serializes any host-scoped
-/// overrides across prefixes via [`HOST_SYSCTL_LOCK_NAME`], rolls back
+/// settings in the right scope (netns vs host), coordinates host-wide sysctl
+/// access via a readers-writer [`HOST_SYSCTL_LOCK_NAME`] lease (shared for
+/// baseline/netns-only trials, exclusive for host-scoped writers), rolls back
 /// immediately on partial apply failure, and guarantees restoration on
 /// [`Self::restore`] or [`Drop`] (§8).
 pub struct SysctlTransaction<'a, R: CommandRunner + ?Sized> {
@@ -962,7 +934,7 @@ pub struct SysctlTransaction<'a, R: CommandRunner + ?Sized> {
 
 impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
     /// Snapshot original values and apply `entries` using the default lock
-    /// directory for host-scoped sysctl serialization (rejecting
+    /// directory for host-sysctl readers-writer coordination (rejecting
     /// `net.core.default_qdisc` so callers always route qdiscs through explicit
     /// `tc qdisc replace`).
     pub fn apply(
@@ -987,10 +959,15 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
         )
     }
 
-    /// Snapshot original values and apply `entries`, acquiring an exclusive
-    /// host-wide lease in `lock_dir` before snapshotting whenever `entries`
-    /// includes any [`SysctlScope::Host`] key, and holding that lease until
-    /// restoration completes.
+    /// Snapshot original values and apply `entries`, acquiring a host-wide
+    /// readers-writer lease in `lock_dir` BEFORE snapshotting:
+    /// - [`HostSysctlLockMode::Exclusive`] when any entry has
+    ///   [`SysctlScope::Host`]
+    /// - [`HostSysctlLockMode::Shared`] for baseline (`entries.is_empty()`) and
+    ///   netns-only trials that depend on unmodified host defaults
+    ///
+    /// The lease is held across the entire measurement window and released only
+    /// after restoration completes.
     pub fn apply_with_lock_dir(
         runner: &'a R,
         use_sudo: bool,
@@ -1017,22 +994,24 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
             }
         }
 
-        // Acquire host-wide lease BEFORE reading any host-scoped sysctl so
-        // concurrent trials on distinct prefixes can never snapshot each
-        // other's temporary candidate values or corrupt host restoration.
-        let host_lease = if has_host_scoped {
-            let lease_id = format!(
-                "sysctl-{server_ns}-{}",
-                BARRIER_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
-            );
-            Some(HostSysctlLease::acquire(
-                lock_dir,
-                &lease_id,
-                use_sudo_lock_helper,
-            )?)
+        // Acquire the host-wide readers-writer lease BEFORE reading any sysctl
+        // so host-scoped writers cannot overlap with each other OR with
+        // baseline/netns-only trials whose measurements rely on host defaults.
+        let lock_mode = if has_host_scoped {
+            HostSysctlLockMode::Exclusive
         } else {
-            None
+            HostSysctlLockMode::Shared
         };
+        let lease_id = format!(
+            "sysctl-{server_ns}-{}",
+            BARRIER_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let host_lease = Some(HostSysctlLease::acquire(
+            lock_dir,
+            lock_mode,
+            &lease_id,
+            use_sudo_lock_helper,
+        )?);
 
         // Phase 1: snapshot every original value before modifying anything.
         let mut plan: Vec<(SavedSysctl, String)> = Vec::with_capacity(entries.len());
@@ -1282,14 +1261,44 @@ pub fn detect_sudo_uid_gid() -> Option<(u32, u32)> {
     (uid != 0).then_some((uid, gid))
 }
 
+/// Dedicated isolated unprivileged UID (`nobody` on Linux) used by default when
+/// a non-root controller runs privileged trials with `--sudo` without `--run-as`,
+/// ensuring config-controlled workloads never share the controller's UID.
+pub const DEFAULT_ISOLATED_WORKLOAD_UID: u32 = 65534;
+
+/// Dedicated isolated unprivileged GID (`nogroup` on Linux) paired with
+/// [`DEFAULT_ISOLATED_WORKLOAD_UID`].
+pub const DEFAULT_ISOLATED_WORKLOAD_GID: u32 = 65534;
+
 /// Resolve the target `(uid, gid)` to drop to before running a workload under
-/// `policy` given explicit `current_uid_gid` and `sudo_uid_gid` readings.
+/// `policy` given explicit `current_uid_gid` and `sudo_uid_gid` readings
+/// (equivalent to [`resolve_workload_uid_gid_for_mode`] with `use_sudo = false`).
 ///
 /// Returns `Ok(None)` only when `policy == WorkloadPrivilegePolicy::AllowRoot`.
 pub fn resolve_workload_uid_gid_from(
     policy: WorkloadPrivilegePolicy,
     current_uid_gid: Option<(u32, u32)>,
     sudo_uid_gid: Option<(u32, u32)>,
+) -> Result<Option<(u32, u32)>, ProviderError> {
+    resolve_workload_uid_gid_for_mode(policy, current_uid_gid, sudo_uid_gid, false)
+}
+
+/// Mode-aware variant of [`resolve_workload_uid_gid_from`] that enforces
+/// controller-vs-workload UID separation whenever a non-root controller runs
+/// privileged trials with `use_sudo == true`.
+///
+/// - Under `sudo cargo-tokio-tune` (`current_uid == 0`), `DropToInvoker` drops
+///   to `SUDO_UID:SUDO_GID` (already distinct from controller UID `0`).
+/// - Under non-root `cargo-tokio-tune --sudo` (`current_uid != 0`),
+///   `DropToInvoker` defaults to dedicated isolated `65534:65534` (`nobody`)
+///   and explicit `DropTo` rejects `uid == current_uid` so a config-controlled
+///   workload can never signal or tamper with the non-root controller (which
+///   holds `SysctlTransaction` restoration state and invokes `sudo -n`).
+pub fn resolve_workload_uid_gid_for_mode(
+    policy: WorkloadPrivilegePolicy,
+    current_uid_gid: Option<(u32, u32)>,
+    sudo_uid_gid: Option<(u32, u32)>,
+    use_sudo: bool,
 ) -> Result<Option<(u32, u32)>, ProviderError> {
     match policy {
         WorkloadPrivilegePolicy::AllowRoot => Ok(None),
@@ -1300,12 +1309,38 @@ pub fn resolve_workload_uid_gid_from(
                     "DropTo `uid` must be non-zero (use AllowRoot to intentionally run workloads as root)",
                 ));
             }
+            if use_sudo
+                && let Some((cur_uid, _)) = current_uid_gid
+                && cur_uid != 0
+                && uid == cur_uid
+            {
+                return Err(invalid_input(
+                    "local_netns.privilege_policy",
+                    format!(
+                        "refusing to run trial workload as controller UID {cur_uid} under `--sudo` (a same-UID workload could kill the controller or tamper with its files, bypassing sysctl restoration); omit `--run-as` to use isolated UID {DEFAULT_ISOLATED_WORKLOAD_UID}:{DEFAULT_ISOLATED_WORKLOAD_GID}, pass a distinct `--run-as <uid:gid>`, or invoke via `sudo cargo-tokio-tune`"
+                    ),
+                ));
+            }
             Ok(Some((uid, gid)))
         }
         WorkloadPrivilegePolicy::DropToInvoker => {
             if let Some((uid, gid)) = current_uid_gid
                 && uid != 0
             {
+                if use_sudo {
+                    if uid == DEFAULT_ISOLATED_WORKLOAD_UID {
+                        return Err(invalid_input(
+                            "local_netns.privilege_policy",
+                            format!(
+                                "controller is already running as UID {DEFAULT_ISOLATED_WORKLOAD_UID}; pass a distinct `--run-as <uid:gid>` or invoke via `sudo cargo-tokio-tune`"
+                            ),
+                        ));
+                    }
+                    return Ok(Some((
+                        DEFAULT_ISOLATED_WORKLOAD_UID,
+                        DEFAULT_ISOLATED_WORKLOAD_GID,
+                    )));
+                }
                 return Ok(Some((uid, gid)));
             }
             if let Some((uid, gid)) = sudo_uid_gid
@@ -1557,8 +1592,106 @@ fn ensure_lock_dir(lock_dir: &Path) -> Result<(), ProviderError> {
     Ok(())
 }
 
-/// Directly acquire `<lock_dir>/<name>.lock` atomically (`O_CREAT | O_EXCL`)
-/// on behalf of `(holder_pid, run_id)`, reclaiming only provably dead holders.
+/// Per-lock-directory advisory control file held via kernel `File::lock()` to
+/// serialize all lock inspections, stale-holder reclamations, atomic
+/// publications, and releases across processes without ever being unlinked.
+const LOCK_CTL_FILENAME: &str = ".lock-ctl.flock";
+
+fn in_process_lock_dir_mutex() -> &'static Mutex<()> {
+    static MUTEX: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    MUTEX.get_or_init(|| Mutex::new(()))
+}
+
+struct LockDirMutexGuard {
+    _file: fs::File,
+    _in_proc: std::sync::MutexGuard<'static, ()>,
+}
+
+fn acquire_lock_dir_mutex(lock_dir: &Path) -> Result<LockDirMutexGuard, ProviderError> {
+    let in_proc = in_process_lock_dir_mutex()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ensure_lock_dir(lock_dir)?;
+    let ctl_path = lock_dir.join(LOCK_CTL_FILENAME);
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(&ctl_path).map_err(|source| ProviderError::Io {
+        path: ctl_path.clone(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| ProviderError::Io {
+        path: ctl_path.clone(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ProviderError::Conflict {
+            resource: ctl_path.display().to_string(),
+            reason: format!(
+                "lock control file `{}` is not a regular file",
+                ctl_path.display()
+            ),
+        });
+    }
+    file.lock().map_err(|source| ProviderError::Io {
+        path: ctl_path,
+        source,
+    })?;
+    Ok(LockDirMutexGuard {
+        _file: file,
+        _in_proc: in_proc,
+    })
+}
+
+/// Atomically publish complete serialized lock state to `lock_path` via a
+/// same-directory temporary file (`O_CREAT | O_EXCL`, `0o600`), `sync_all()`,
+/// and `rename()`, ensuring a crash can never leave an empty or partial lockfile.
+fn write_lockfile_atomic(
+    lock_dir: &Path,
+    lock_path: &Path,
+    bytes: &[u8],
+) -> Result<(), ProviderError> {
+    let seq = BARRIER_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = lock_dir.join(format!(".tmp-{}-{seq}.lock", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path).map_err(|source| ProviderError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ProviderError::Io {
+            path: tmp_path,
+            source,
+        });
+    }
+    drop(file);
+    if let Err(source) = fs::rename(&tmp_path, lock_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ProviderError::Io {
+            path: lock_path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// Directly acquire `<lock_dir>/<name>.lock` under a kernel-serialized
+/// directory lock (`.lock-ctl.flock`) and publish the full JSON record
+/// atomically via temp-file + `sync_all()` + `rename()`, reclaiming only
+/// provably dead holders without any concurrent-reclamation race.
 pub fn lock_file_acquire_direct(
     lock_dir: &Path,
     name: &str,
@@ -1569,49 +1702,15 @@ pub fn lock_file_acquire_direct(
     if holder_pid == 0 {
         return Err(invalid_input("lock.holder_pid", "holder_pid must be > 0"));
     }
-    ensure_lock_dir(lock_dir)?;
+    let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
     let lock_path = lock_dir.join(format!("{name}.lock"));
 
-    for attempt in 0..2 {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&lock_path) {
-            Ok(mut file) => {
-                let record = PrefixLockRecord {
-                    prefix: name.to_owned(),
-                    run_id: run_id.to_owned(),
-                    pid: holder_pid,
-                    proc_start_ticks: read_proc_start_ticks(holder_pid),
-                };
-                let bytes = serde_json::to_vec(&record).map_err(|e| ProviderError::Telemetry {
-                    reason: format!("serialize lock record: {e}"),
-                })?;
-                if let Err(source) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(ProviderError::Io {
-                        path: lock_path,
-                        source,
-                    });
-                }
-                return Ok(lock_path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let raw = read_lockfile_nofollow(&lock_path).ok();
-                if let Some(ref text) = raw
-                    && let Ok(existing) = serde_json::from_str::<PrefixLockRecord>(text)
+    match read_lockfile_nofollow(&lock_path) {
+        Ok(text) => {
+            if let Ok(existing) = serde_json::from_str::<PrefixLockRecord>(&text) {
+                if !(existing.pid != holder_pid
+                    && is_process_provably_dead(existing.pid, existing.proc_start_ticks))
                 {
-                    if attempt == 0
-                        && existing.pid != holder_pid
-                        && is_process_provably_dead(existing.pid, existing.proc_start_ticks)
-                    {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
                     return Err(ProviderError::Conflict {
                         resource: name.to_owned(),
                         reason: format!(
@@ -1622,6 +1721,7 @@ pub fn lock_file_acquire_direct(
                         ),
                     });
                 }
+            } else {
                 return Err(ProviderError::Conflict {
                     resource: name.to_owned(),
                     reason: format!(
@@ -1630,26 +1730,32 @@ pub fn lock_file_acquire_direct(
                     ),
                 });
             }
-            Err(source) => {
-                return Err(ProviderError::Io {
-                    path: lock_path,
-                    source,
-                });
-            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(ProviderError::Io {
+                path: lock_path,
+                source,
+            });
         }
     }
 
-    Err(ProviderError::Conflict {
-        resource: name.to_owned(),
-        reason: format!(
-            "failed to acquire exclusive lock `{name}` at `{}`",
-            lock_path.display()
-        ),
-    })
+    let record = PrefixLockRecord {
+        prefix: name.to_owned(),
+        run_id: run_id.to_owned(),
+        pid: holder_pid,
+        proc_start_ticks: read_proc_start_ticks(holder_pid),
+    };
+    let bytes = serde_json::to_vec(&record).map_err(|e| ProviderError::Telemetry {
+        reason: format!("serialize lock record: {e}"),
+    })?;
+    write_lockfile_atomic(lock_dir, &lock_path, &bytes)?;
+    Ok(lock_path)
 }
 
-/// Directly release `<lock_dir>/<name>.lock` if owned by `(holder_pid, expected_run_id)`
-/// or by a provably dead PID.
+/// Directly release `<lock_dir>/<name>.lock` under the kernel-serialized
+/// directory lock if owned by `(holder_pid, expected_run_id)` or by a provably
+/// dead PID.
 pub fn lock_file_release_direct(
     lock_dir: &Path,
     name: &str,
@@ -1657,6 +1763,10 @@ pub fn lock_file_release_direct(
     holder_pid: u32,
 ) -> Result<(), ProviderError> {
     validate_lock_name(name)?;
+    if fs::symlink_metadata(lock_dir).is_err() {
+        return Ok(());
+    }
+    let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
     let lock_path = lock_dir.join(format!("{name}.lock"));
     if let Ok(text) = read_lockfile_nofollow(&lock_path)
         && let Ok(existing) = serde_json::from_str::<PrefixLockRecord>(&text)
@@ -1672,8 +1782,9 @@ pub fn lock_file_release_direct(
     Ok(())
 }
 
-/// Directly verify that `<lock_dir>/<name>.lock` is either absent, held by a
-/// provably dead PID, or held by `(holder_pid, expected_run_id)`.
+/// Directly verify under the kernel-serialized directory lock that
+/// `<lock_dir>/<name>.lock` is either absent, held by a provably dead PID, or
+/// held by `(holder_pid, expected_run_id)`.
 pub fn lock_file_verify_direct(
     lock_dir: &Path,
     name: &str,
@@ -1682,6 +1793,10 @@ pub fn lock_file_verify_direct(
     owned_by_self_in_process: bool,
 ) -> Result<(), ProviderError> {
     validate_lock_name(name)?;
+    if fs::symlink_metadata(lock_dir).is_err() {
+        return Ok(());
+    }
+    let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
     let lock_path = lock_dir.join(format!("{name}.lock"));
     let raw = match read_lockfile_nofollow(&lock_path) {
         Ok(text) => text,
@@ -1739,6 +1854,136 @@ pub fn lock_file_verify_direct(
     }
 }
 
+/// One active holder in `<lock_dir>/__host_sysctls__.lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HostSysctlHolder {
+    run_id: String,
+    pid: u32,
+    #[serde(default)]
+    proc_start_ticks: Option<u64>,
+    exclusive: bool,
+}
+
+/// Readers-writer state atomically stored in `<lock_dir>/__host_sysctls__.lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+struct HostSysctlLockState {
+    holders: Vec<HostSysctlHolder>,
+}
+
+/// Directly acquire a [`HostSysctlLockMode::Shared`] or
+/// [`HostSysctlLockMode::Exclusive`] lease on `<lock_dir>/__host_sysctls__.lock`
+/// under `.lock-ctl.flock` with crash-safe atomic publishing.
+pub fn host_sysctl_lock_acquire_direct(
+    lock_dir: &Path,
+    mode: HostSysctlLockMode,
+    run_id: &str,
+    holder_pid: u32,
+) -> Result<PathBuf, ProviderError> {
+    if holder_pid == 0 {
+        return Err(invalid_input("lock.holder_pid", "holder_pid must be > 0"));
+    }
+    let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
+    let lock_path = lock_dir.join(format!("{HOST_SYSCTL_LOCK_NAME}.lock"));
+
+    let mut state = match read_lockfile_nofollow(&lock_path) {
+        Ok(text) => serde_json::from_str::<HostSysctlLockState>(&text).map_err(|_| {
+            ProviderError::Conflict {
+                resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
+                reason: format!(
+                    "host sysctl lockfile `{}` could not be parsed",
+                    lock_path.display()
+                ),
+            }
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostSysctlLockState::default(),
+        Err(source) => {
+            return Err(ProviderError::Io {
+                path: lock_path,
+                source,
+            });
+        }
+    };
+
+    // Prune holders whose processes are provably dead (safe because `.lock-ctl.flock`
+    // serializes all transitions).
+    state
+        .holders
+        .retain(|h| h.pid == holder_pid || !is_process_provably_dead(h.pid, h.proc_start_ticks));
+
+    match mode {
+        HostSysctlLockMode::Exclusive => {
+            if let Some(active) = state.holders.first() {
+                let kind = if active.exclusive {
+                    "exclusive host-sysctl writer"
+                } else {
+                    "shared baseline/netns-only reader"
+                };
+                return Err(ProviderError::Conflict {
+                    resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
+                    reason: format!(
+                        "cannot acquire exclusive host-sysctl lease for `{run_id}`: active {kind} `{}` (pid {}) holds host sysctl lease",
+                        active.run_id, active.pid
+                    ),
+                });
+            }
+        }
+        HostSysctlLockMode::Shared => {
+            if let Some(writer) = state.holders.iter().find(|h| h.exclusive) {
+                return Err(ProviderError::Conflict {
+                    resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
+                    reason: format!(
+                        "cannot acquire shared host-defaults lease for `{run_id}`: active host-sysctl writer `{}` (pid {}) is overriding host sysctls",
+                        writer.run_id, writer.pid
+                    ),
+                });
+            }
+        }
+    }
+
+    state.holders.push(HostSysctlHolder {
+        run_id: run_id.to_owned(),
+        pid: holder_pid,
+        proc_start_ticks: read_proc_start_ticks(holder_pid),
+        exclusive: mode == HostSysctlLockMode::Exclusive,
+    });
+    let bytes = serde_json::to_vec(&state).map_err(|e| ProviderError::Telemetry {
+        reason: format!("serialize host sysctl lock state: {e}"),
+    })?;
+    write_lockfile_atomic(lock_dir, &lock_path, &bytes)?;
+    Ok(lock_path)
+}
+
+/// Directly release a shared or exclusive host-sysctl lease owned by
+/// `(holder_pid, run_id)` under `.lock-ctl.flock`.
+pub fn host_sysctl_lock_release_direct(
+    lock_dir: &Path,
+    run_id: &str,
+    holder_pid: u32,
+) -> Result<(), ProviderError> {
+    if fs::symlink_metadata(lock_dir).is_err() {
+        return Ok(());
+    }
+    let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
+    let lock_path = lock_dir.join(format!("{HOST_SYSCTL_LOCK_NAME}.lock"));
+    let Ok(text) = read_lockfile_nofollow(&lock_path) else {
+        return Ok(());
+    };
+    let Ok(mut state) = serde_json::from_str::<HostSysctlLockState>(&text) else {
+        return Ok(());
+    };
+    state.holders.retain(|h| {
+        let is_self = h.pid == holder_pid && h.run_id == run_id;
+        let is_dead = h.pid != holder_pid && is_process_provably_dead(h.pid, h.proc_start_ticks);
+        !is_self && !is_dead
+    });
+    if state.holders.is_empty() {
+        let _ = fs::remove_file(&lock_path);
+    } else if let Ok(bytes) = serde_json::to_vec(&state) {
+        let _ = write_lockfile_atomic(lock_dir, &lock_path, &bytes);
+    }
+    Ok(())
+}
+
 fn resolve_lock_helper_exe() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -1751,6 +1996,28 @@ fn resolve_lock_helper_exe() -> PathBuf {
 }
 
 fn run_sudo_lock_helper(
+    action: &str,
+    lock_dir: &Path,
+    name: &str,
+    run_id: Option<&str>,
+    holder_pid: u32,
+    owned_by_self_in_process: bool,
+) -> Result<(), ProviderError> {
+    run_sudo_lock_helper_with_runner(
+        &SystemCommandRunner,
+        action,
+        lock_dir,
+        name,
+        run_id,
+        holder_pid,
+        owned_by_self_in_process,
+    )
+}
+
+/// Runner-injectable variant of the privileged `sudo -n cargo-tokio-tune __internal-lock`
+/// lock helper used by non-root `--sudo` runs and deterministic unit tests.
+pub fn run_sudo_lock_helper_with_runner(
+    runner: &dyn CommandRunner,
     action: &str,
     lock_dir: &Path,
     name: &str,
@@ -1781,7 +2048,7 @@ fn run_sudo_lock_helper(
     let req = ExecRequest::new("sudo")
         .args(args)
         .timeout(Duration::from_secs(10));
-    let out = SystemCommandRunner.run(&req)?;
+    let out = runner.run(&req)?;
     if out.is_success() {
         return Ok(());
     }
@@ -1867,6 +2134,47 @@ fn lock_file_verify(
             holder_pid,
             owned_by_self_in_process,
         )
+    }
+}
+
+fn host_sysctl_lock_acquire(
+    lock_dir: &Path,
+    mode: HostSysctlLockMode,
+    run_id: &str,
+    holder_pid: u32,
+    use_sudo_helper: bool,
+) -> Result<PathBuf, ProviderError> {
+    if use_sudo_helper {
+        let action = match mode {
+            HostSysctlLockMode::Shared => "host-acquire-shared",
+            HostSysctlLockMode::Exclusive => "host-acquire-exclusive",
+        };
+        run_sudo_lock_helper(
+            action,
+            lock_dir,
+            HOST_SYSCTL_LOCK_NAME,
+            Some(run_id),
+            holder_pid,
+            false,
+        )?;
+        Ok(lock_dir.join(format!("{HOST_SYSCTL_LOCK_NAME}.lock")))
+    } else {
+        host_sysctl_lock_acquire_direct(lock_dir, mode, run_id, holder_pid)
+    }
+}
+
+fn host_sysctl_lock_release(lock_dir: &Path, run_id: &str, holder_pid: u32, use_sudo_helper: bool) {
+    if use_sudo_helper {
+        let _ = run_sudo_lock_helper(
+            "host-release",
+            lock_dir,
+            HOST_SYSCTL_LOCK_NAME,
+            Some(run_id),
+            holder_pid,
+            false,
+        );
+    } else {
+        let _ = host_sysctl_lock_release_direct(lock_dir, run_id, holder_pid);
     }
 }
 
@@ -2782,10 +3090,11 @@ impl<R: CommandRunner> LocalNetns<R> {
 
         let needs_priv_drop = node.namespace.is_some() || matches!(current_uid_gid, Some((0, _)));
         let drop_to = if needs_priv_drop {
-            resolve_workload_uid_gid_from(
+            resolve_workload_uid_gid_for_mode(
                 self.config.privilege_policy,
                 current_uid_gid,
                 sudo_uid_gid,
+                self.config.use_sudo,
             )?
         } else {
             None
@@ -2832,9 +3141,9 @@ impl<R: CommandRunner> LocalNetns<R> {
             inner_args = taskset_args;
         }
 
-        // Drop privileges immediately after entering the network namespace (or
-        // when invoked directly as UID 0) so config-controlled workloads never
-        // execute as host root.
+        // Drop privileges immediately after entering the network + PID
+        // namespaces (or when invoked directly as UID 0) so config-controlled
+        // workloads never execute as host root.
         if let Some((uid, gid)) = drop_to {
             let mut setpriv_args = Vec::with_capacity(inner_args.len() + 8);
             setpriv_args.push("--reuid".to_owned());
@@ -2848,6 +3157,23 @@ impl<R: CommandRunner> LocalNetns<R> {
             setpriv_args.extend(inner_args);
             program = "setpriv".to_owned();
             inner_args = setpriv_args;
+        }
+
+        // Isolate netns-executed workloads inside a fresh PID namespace with a
+        // private `/proc` and `--kill-child`: workloads can never see, trace,
+        // or SIGKILL the host controller (preserving `SysctlTransaction`
+        // restoration), and every descendant dies atomically when `unshare` exits.
+        if node.namespace.is_some() {
+            let mut unshare_args = Vec::with_capacity(inner_args.len() + 6);
+            unshare_args.push("--pid".to_owned());
+            unshare_args.push("--fork".to_owned());
+            unshare_args.push("--mount-proc".to_owned());
+            unshare_args.push("--kill-child".to_owned());
+            unshare_args.push("--".to_owned());
+            unshare_args.push(program);
+            unshare_args.extend(inner_args);
+            program = "unshare".to_owned();
+            inner_args = unshare_args;
         }
 
         let mut wrapped = if let Some(ref ns) = node.namespace {
@@ -3872,6 +4198,52 @@ pub fn probe_ready_once(probe: &ReadyProbe, timeout: Duration) -> Result<(), Pro
 /// Maximum target-server stderr bytes retained for failure diagnostics (64 KiB).
 const MAX_TARGET_STDERR_BYTES: usize = 64 * 1024;
 
+/// Build an [`ExecRequest`] that executes `program` with `args` under the
+/// resolved workload identity `drop_to` whenever `drop_to` differs from
+/// `current_uid_gid` (via `[sudo -n] setpriv --reuid U --regid G --clear-groups
+/// --no-new-privs -- <program> <args...>`), or directly when running under the
+/// same identity.
+pub fn build_workload_helper_request(
+    program: &str,
+    args: Vec<String>,
+    current_uid_gid: Option<(u32, u32)>,
+    drop_to: Option<(u32, u32)>,
+    use_sudo: bool,
+) -> Result<ExecRequest, ProviderError> {
+    let running_as_root = matches!(current_uid_gid, Some((0, _)));
+    let needs_uid_switch = drop_to.is_some_and(|(uid, gid)| current_uid_gid != Some((uid, gid)));
+    if !needs_uid_switch {
+        return Ok(ExecRequest::new(program).args(args));
+    }
+    let (uid, gid) = drop_to.expect("checked is_some");
+    if !running_as_root && !use_sudo {
+        return Err(invalid_input(
+            "local_netns.privilege_policy",
+            format!(
+                "cannot invoke workload helper `{program}` as {uid}:{gid} from non-root controller without `--sudo`"
+            ),
+        ));
+    }
+    let mut wrapped_args = Vec::with_capacity(args.len() + 10);
+    let wrapper_prog = if running_as_root {
+        "setpriv"
+    } else {
+        wrapped_args.push("-n".to_owned());
+        wrapped_args.push("setpriv".to_owned());
+        "sudo"
+    };
+    wrapped_args.push("--reuid".to_owned());
+    wrapped_args.push(uid.to_string());
+    wrapped_args.push("--regid".to_owned());
+    wrapped_args.push(gid.to_string());
+    wrapped_args.push("--clear-groups".to_owned());
+    wrapped_args.push("--no-new-privs".to_owned());
+    wrapped_args.push("--".to_owned());
+    wrapped_args.push(program.to_owned());
+    wrapped_args.extend(args);
+    Ok(ExecRequest::new(wrapper_prog).args(wrapped_args))
+}
+
 /// Safely remove a stale (non-listening) Unix stream socket file at `path`.
 ///
 /// - Uses `symlink_metadata` so symlinks are never followed or removed.
@@ -3895,21 +4267,156 @@ pub fn cleanup_stale_unix_socket(path: &Path) -> Result<bool, ProviderError> {
 /// - Refuses to touch any socket whose owner UID does not match `uid` (so root
 ///   never touches root-owned or foreign host sockets).
 /// - Requires `expected_inode` `(dev, ino)` to match when provided.
-/// - Strictly requires `UnixStream::connect(path)` to return
-///   [`std::io::ErrorKind::ConnectionRefused`] (never unlinking datagram
-///   sockets returning `EPROTOTYPE`).
-/// - Unlinks strictly under the dropped workload `(uid, gid)` via `setpriv`
-///   rather than executing `unlink(2)` as root.
+/// - Delegates BOTH the `UnixStream::connect(path)` liveness check (strictly
+///   requiring `ConnectionRefused`, rejecting live stream or datagram/seqpacket
+///   sockets) AND `unlink(2)` to `__internal-probe-socket-cleanup` running
+///   under the dropped workload `(uid, gid)` via `[sudo -n] setpriv`, so
+///   `0755`-mode Unix sockets owned by the workload never fail with `EACCES`
+///   and root never connects to or unlinks untrusted paths.
 pub fn cleanup_stale_unix_socket_for_workload(
     path: &Path,
     expected_inode: Option<(u64, u64)>,
     drop_to: Option<(u32, u32)>,
     use_sudo: bool,
 ) -> Result<bool, ProviderError> {
+    cleanup_stale_unix_socket_for_workload_with_helper(
+        path,
+        expected_inode,
+        drop_to,
+        use_sudo,
+        None,
+    )
+}
+
+/// Helper-path-injectable variant of [`cleanup_stale_unix_socket_for_workload`].
+pub fn cleanup_stale_unix_socket_for_workload_with_helper(
+    path: &Path,
+    expected_inode: Option<(u64, u64)>,
+    drop_to: Option<(u32, u32)>,
+    use_sudo: bool,
+    helper_override: Option<&Path>,
+) -> Result<bool, ProviderError> {
+    cleanup_stale_unix_socket_for_workload_with_runner(
+        &SystemCommandRunner,
+        path,
+        expected_inode,
+        drop_to,
+        use_sudo,
+        helper_override,
+    )
+}
+
+/// Runner-injectable variant of [`cleanup_stale_unix_socket_for_workload_with_helper`].
+pub fn cleanup_stale_unix_socket_for_workload_with_runner(
+    runner: &dyn CommandRunner,
+    path: &Path,
+    expected_inode: Option<(u64, u64)>,
+    drop_to: Option<(u32, u32)>,
+    use_sudo: bool,
+    helper_override: Option<&Path>,
+) -> Result<bool, ProviderError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         use std::os::unix::net::UnixStream;
+
+        let current_uid_gid = detect_current_uid_gid();
+        let running_as_root = matches!(current_uid_gid, Some((0, _)));
+        let needs_uid_switch =
+            drop_to.is_some_and(|(uid, gid)| current_uid_gid != Some((uid, gid)));
+
+        // When crossing UIDs (e.g. non-root `--sudo --run-as` or root dropping
+        // to workload UID), pre-check metadata when readable, then run BOTH
+        // `UnixStream::connect` and `remove_file` strictly under the workload
+        // identity via `__internal-probe-socket-cleanup`.
+        if needs_uid_switch {
+            let (expected_uid, _) = drop_to.expect("checked is_some");
+            let mut effective_expected_inode = expected_inode;
+            match fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if !meta.file_type().is_socket() {
+                        return Err(invalid_input(
+                            "target.probe_socket",
+                            format!("refusing to remove non-socket path `{}`", path.display()),
+                        ));
+                    }
+                    let observed = (meta.dev(), meta.ino());
+                    if let Some(exp) = expected_inode
+                        && observed != exp
+                    {
+                        return Err(invalid_input(
+                            "target.probe_socket",
+                            format!(
+                                "refusing to remove probe socket `{}`: inode changed ({observed:?} != {exp:?})",
+                                path.display(),
+                            ),
+                        ));
+                    }
+                    if meta.uid() != expected_uid {
+                        return Err(invalid_input(
+                            "target.probe_socket",
+                            format!(
+                                "refusing to remove probe socket `{}` owned by uid {} (expected workload uid {expected_uid})",
+                                path.display(),
+                                meta.uid()
+                            ),
+                        ));
+                    }
+                    effective_expected_inode = Some(observed);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                // If parent directory is workload-owned `0700`, non-root
+                // controller cannot lstat it directly; delegate cleanly to the
+                // workload-UID helper below.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !running_as_root => {}
+                Err(source) => {
+                    return Err(ProviderError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+
+            let exe = helper_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(resolve_lock_helper_exe);
+            let mut helper_args = vec![
+                "__internal-probe-socket-cleanup".to_owned(),
+                "--socket".to_owned(),
+                path.display().to_string(),
+            ];
+            if let Some((dev, ino)) = effective_expected_inode {
+                helper_args.push("--expected-dev".to_owned());
+                helper_args.push(dev.to_string());
+                helper_args.push("--expected-ino".to_owned());
+                helper_args.push(ino.to_string());
+            }
+            let req = build_workload_helper_request(
+                &exe.display().to_string(),
+                helper_args,
+                current_uid_gid,
+                drop_to,
+                use_sudo,
+            )?
+            .timeout(Duration::from_secs(10));
+            let out = runner.run(&req)?;
+            if out.is_success() {
+                return Ok(out.stdout.trim() == "removed");
+            }
+            let stderr = out.stderr.trim();
+            return Err(invalid_input(
+                "target.probe_socket",
+                if stderr.is_empty() {
+                    format!(
+                        "probe socket cleanup helper failed for `{}` (exit {:?})",
+                        path.display(),
+                        out.exit_code
+                    )
+                } else {
+                    stderr.to_owned()
+                },
+            ));
+        }
 
         let meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
@@ -3941,19 +4448,13 @@ pub fn cleanup_stale_unix_socket_for_workload(
                 ),
             ));
         }
-
-        let current_uid_gid = detect_current_uid_gid();
-        let running_as_root = matches!(current_uid_gid, Some((0, _)));
-        let needs_unpriv_unlink =
-            drop_to.is_some_and(|(uid, gid)| current_uid_gid != Some((uid, gid)));
-        if let Some((expected_uid, _)) = drop_to
-            && (running_as_root || needs_unpriv_unlink)
-            && meta.uid() != expected_uid
+        if let Some((cur_uid, _)) = current_uid_gid
+            && meta.uid() != cur_uid
         {
             return Err(invalid_input(
                 "target.probe_socket",
                 format!(
-                    "refusing to remove probe socket `{}` owned by uid {} (expected workload uid {expected_uid})",
+                    "refusing to remove probe socket `{}` owned by uid {} (expected uid {cur_uid})",
                     path.display(),
                     meta.uid()
                 ),
@@ -3983,56 +4484,6 @@ pub fn cleanup_stale_unix_socket_for_workload(
                     ),
                 ));
             }
-        }
-
-        if needs_unpriv_unlink {
-            let (uid, gid) = drop_to.expect("checked is_some");
-            if !running_as_root && !use_sudo {
-                return Err(invalid_input(
-                    "target.probe_socket",
-                    format!(
-                        "cannot unlink probe socket `{}` as workload {uid}:{gid} without root or `--sudo`",
-                        path.display()
-                    ),
-                ));
-            }
-            let mut cmd = if running_as_root {
-                Command::new("setpriv")
-            } else {
-                let mut c = Command::new("sudo");
-                c.args(["-n", "setpriv"]);
-                c
-            };
-            let status = cmd
-                .args([
-                    "--reuid",
-                    &uid.to_string(),
-                    "--regid",
-                    &gid.to_string(),
-                    "--clear-groups",
-                    "--no-new-privs",
-                    "--",
-                    "rm",
-                    "--",
-                    &path.display().to_string(),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|source| ProviderError::CommandIo {
-                    program: if running_as_root { "setpriv" } else { "sudo" }.to_owned(),
-                    source,
-                })?;
-            if status.success() || fs::symlink_metadata(path).is_err() {
-                return Ok(true);
-            }
-            return Err(ProviderError::Telemetry {
-                reason: format!(
-                    "failed to unlink stale probe socket `{}` as workload {uid}:{gid}",
-                    path.display()
-                ),
-            });
         }
 
         // Re-verify the exact socket inode before unlinking under same-UID control.
@@ -4068,8 +4519,54 @@ pub fn cleanup_stale_unix_socket_for_workload(
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, expected_inode, drop_to, use_sudo);
+        let _ = (
+            runner,
+            path,
+            expected_inode,
+            drop_to,
+            use_sudo,
+            helper_override,
+        );
         Ok(false)
+    }
+}
+
+/// Inspect a Unix probe socket's `(dev, ino)` if and only if it is a real
+/// socket owned by the current UID (used by `__internal-probe-socket-cleanup --stat-only`).
+pub fn stat_owned_unix_socket(path: &Path) -> Result<(u64, u64), ProviderError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = fs::symlink_metadata(path).map_err(|source| ProviderError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !meta.file_type().is_socket() {
+            return Err(invalid_input(
+                "target.probe_socket",
+                format!("path `{}` is not a Unix socket", path.display()),
+            ));
+        }
+        if let Some((cur_uid, _)) = detect_current_uid_gid()
+            && meta.uid() != cur_uid
+        {
+            return Err(invalid_input(
+                "target.probe_socket",
+                format!(
+                    "probe socket `{}` owned by uid {} (expected uid {cur_uid})",
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(ProviderError::Unsupported {
+            reason: "Unix domain sockets are unsupported on this platform".to_owned(),
+        })
     }
 }
 
@@ -4081,6 +4578,7 @@ pub struct ProbeSocketCleanupGuard {
     owned_inode: Option<(u64, u64)>,
     drop_to: Option<(u32, u32)>,
     use_sudo: bool,
+    helper_exe: Option<PathBuf>,
 }
 
 impl ProbeSocketCleanupGuard {
@@ -4088,11 +4586,24 @@ impl ProbeSocketCleanupGuard {
     /// nothing is removed if the target fails before creating the socket).
     #[must_use]
     pub fn new(path: Option<PathBuf>, drop_to: Option<(u32, u32)>, use_sudo: bool) -> Self {
+        Self::with_helper(path, drop_to, use_sudo, None)
+    }
+
+    /// Construct an armed cleanup guard with an explicit helper binary path for
+    /// cross-UID stat and stale-socket cleanup.
+    #[must_use]
+    pub fn with_helper(
+        path: Option<PathBuf>,
+        drop_to: Option<(u32, u32)>,
+        use_sudo: bool,
+        helper_exe: Option<PathBuf>,
+    ) -> Self {
         Self {
             path,
             owned_inode: None,
             drop_to,
             use_sudo,
+            helper_exe,
         }
     }
 
@@ -4106,24 +4617,55 @@ impl ProbeSocketCleanupGuard {
             let Some(ref p) = self.path else {
                 return;
             };
-            let Ok(meta) = fs::symlink_metadata(p) else {
-                return;
-            };
-            if !meta.file_type().is_socket() {
-                return;
-            }
             let current_uid_gid = detect_current_uid_gid();
             let running_as_root = matches!(current_uid_gid, Some((0, _)));
             let needs_unpriv = self
                 .drop_to
                 .is_some_and(|(uid, gid)| current_uid_gid != Some((uid, gid)));
-            if let Some((expected_uid, _)) = self.drop_to
-                && (running_as_root || needs_unpriv)
-                && meta.uid() != expected_uid
-            {
-                return;
+            match fs::symlink_metadata(p) {
+                Ok(meta) => {
+                    if !meta.file_type().is_socket() {
+                        return;
+                    }
+                    if let Some((expected_uid, _)) = self.drop_to
+                        && (running_as_root || needs_unpriv)
+                        && meta.uid() != expected_uid
+                    {
+                        return;
+                    }
+                    self.owned_inode = Some((meta.dev(), meta.ino()));
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        && needs_unpriv
+                        && (running_as_root || self.use_sudo) =>
+                {
+                    let exe = self
+                        .helper_exe
+                        .clone()
+                        .unwrap_or_else(resolve_lock_helper_exe);
+                    if let Ok(req) = build_workload_helper_request(
+                        &exe.display().to_string(),
+                        vec![
+                            "__internal-probe-socket-cleanup".to_owned(),
+                            "--socket".to_owned(),
+                            p.display().to_string(),
+                            "--stat-only".to_owned(),
+                        ],
+                        current_uid_gid,
+                        self.drop_to,
+                        self.use_sudo,
+                    ) && let Ok(out) =
+                        SystemCommandRunner.run(&req.timeout(Duration::from_secs(5)))
+                        && out.is_success()
+                        && let Some((dev_s, ino_s)) = out.stdout.trim().split_once(':')
+                        && let (Ok(dev), Ok(ino)) = (dev_s.parse::<u64>(), ino_s.parse::<u64>())
+                    {
+                        self.owned_inode = Some((dev, ino));
+                    }
+                }
+                Err(_) => {}
             }
-            self.owned_inode = Some((meta.dev(), meta.ino()));
         }
     }
 
@@ -4137,8 +4679,13 @@ impl ProbeSocketCleanupGuard {
 impl Drop for ProbeSocketCleanupGuard {
     fn drop(&mut self) {
         if let (Some(p), Some(inode)) = (&self.path, self.owned_inode) {
-            let _ =
-                cleanup_stale_unix_socket_for_workload(p, Some(inode), self.drop_to, self.use_sudo);
+            let _ = cleanup_stale_unix_socket_for_workload_with_helper(
+                p,
+                Some(inode),
+                self.drop_to,
+                self.use_sudo,
+                self.helper_exe.as_deref(),
+            );
         }
     }
 }
@@ -4299,6 +4846,85 @@ pub fn fetch_probe_snapshot_unix(path: &Path) -> Result<ProbeSnapshot, ProviderE
                 path.display()
             ),
         })
+}
+
+/// Workload-identity-aware variant of [`fetch_probe_snapshot_unix`].
+///
+/// When `drop_to` names a workload `(uid, gid)` distinct from the controller
+/// (for example, non-root `--sudo` / `--sudo --run-as` or root dropping to a
+/// non-root UID), executes `__internal-probe-snapshot --socket <path>` under
+/// `drop_to` via `[sudo -n] setpriv --reuid U --regid G --clear-groups
+/// --no-new-privs` so `0755`-mode Unix sockets bound by the workload never
+/// fail with `EACCES` and root never connects directly to untrusted sockets.
+#[cfg(unix)]
+pub fn fetch_probe_snapshot_unix_for_workload(
+    path: &Path,
+    drop_to: Option<(u32, u32)>,
+    use_sudo: bool,
+    helper_override: Option<&Path>,
+) -> Result<ProbeSnapshot, ProviderError> {
+    fetch_probe_snapshot_unix_for_workload_with_runner(
+        &SystemCommandRunner,
+        path,
+        drop_to,
+        use_sudo,
+        helper_override,
+    )
+}
+
+/// Runner-injectable variant of [`fetch_probe_snapshot_unix_for_workload`].
+#[cfg(unix)]
+pub fn fetch_probe_snapshot_unix_for_workload_with_runner(
+    runner: &dyn CommandRunner,
+    path: &Path,
+    drop_to: Option<(u32, u32)>,
+    use_sudo: bool,
+    helper_override: Option<&Path>,
+) -> Result<ProbeSnapshot, ProviderError> {
+    let current_uid_gid = detect_current_uid_gid();
+    let needs_uid_switch = drop_to.is_some_and(|(uid, gid)| current_uid_gid != Some((uid, gid)));
+    if !needs_uid_switch {
+        return fetch_probe_snapshot_unix(path);
+    }
+    let exe = helper_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(resolve_lock_helper_exe);
+    let req = build_workload_helper_request(
+        &exe.display().to_string(),
+        vec![
+            "__internal-probe-snapshot".to_owned(),
+            "--socket".to_owned(),
+            path.display().to_string(),
+        ],
+        current_uid_gid,
+        drop_to,
+        use_sudo,
+    )?
+    .timeout(Duration::from_secs(5));
+    let out = runner.run(&req)?;
+    if !out.is_success() {
+        let stderr = out.stderr.trim();
+        return Err(ProviderError::Telemetry {
+            reason: if stderr.is_empty() {
+                format!(
+                    "failed to fetch probe snapshot from {} under workload identity (exit {:?})",
+                    path.display(),
+                    out.exit_code
+                )
+            } else {
+                format!(
+                    "failed to fetch probe snapshot from {} under workload identity: {stderr}",
+                    path.display()
+                )
+            },
+        });
+    }
+    serde_json::from_str::<ProbeSnapshot>(&out.stdout).map_err(|e| ProviderError::Telemetry {
+        reason: format!(
+            "invalid JSON returned by `__internal-probe-snapshot` for {}: {e}",
+            path.display()
+        ),
+    })
 }
 
 /// Outcome of sampling the target's optional in-process `tokio-tune-probe`
@@ -5359,10 +5985,11 @@ pub fn run_local_netns_trial(
         base_loadgen_args.push(args);
     }
 
-    let workload_drop_to = resolve_workload_uid_gid_from(
+    let workload_drop_to = resolve_workload_uid_gid_for_mode(
         provider.config().privilege_policy,
         detect_current_uid_gid(),
         detect_sudo_uid_gid(),
+        provider.config().use_sudo,
     )?;
     // Validate barrier privilege transitions (e.g. non-root `--run-as` without
     // `--sudo`) up front before modifying netem, qdiscs, or sysctls.
@@ -5376,8 +6003,9 @@ pub fn run_local_netns_trial(
     provider.apply_endpoint_qdisc(&prefix, effective_qdisc)?;
 
     run_trial_attempts_with_retries(spec.max_retries, |attempt| {
-        // 1. Snapshot & apply candidate sysctls (serialized host-wide if any
-        //    host-scoped sysctl is present; RAII restored on exit/drop).
+        // 1. Snapshot & apply candidate sysctls (acquiring exclusive host-wide
+        //    lease for host-scoped writers or shared host-defaults lease for
+        //    baseline/netns-only trials; RAII restored on exit/drop).
         let sysctl_tx = SysctlTransaction::apply_with_lock_dir(
             provider.runner(),
             provider.config().use_sudo,
@@ -5389,22 +6017,24 @@ pub fn run_local_netns_trial(
         )?;
 
         // 2. Clean any stale stream probe socket owned by the workload user
-        //    from a previously killed run (never unlinking root/foreign or live
-        //    datagram sockets), and arm an RAII guard declared BEFORE
-        //    `target_guard` so drop order stops the target first and unlinks
-        //    ONLY the socket inode created by this run second.
+        //    from a previously killed run (executing liveness check + unlink
+        //    strictly under workload identity when dropping privileges), and
+        //    arm an RAII guard declared BEFORE `target_guard` so drop order
+        //    stops the target first and unlinks ONLY this run's socket inode.
         if let Some(ref sock) = harness.target.probe_socket {
-            let _ = cleanup_stale_unix_socket_for_workload(
+            let _ = cleanup_stale_unix_socket_for_workload_with_helper(
                 sock,
                 None,
                 workload_drop_to,
                 provider.config().use_sudo,
+                spec.probe_ready_helper.as_deref(),
             )?;
         }
-        let mut probe_socket_cleanup = ProbeSocketCleanupGuard::new(
+        let mut probe_socket_cleanup = ProbeSocketCleanupGuard::with_helper(
             harness.target.probe_socket.clone(),
             workload_drop_to,
             provider.config().use_sudo,
+            spec.probe_ready_helper.clone(),
         );
 
         // 3. Spawn target server inside server netns pinned to server_cpus
@@ -5513,11 +6143,15 @@ pub fn run_local_netns_trial(
         let server_proc_before = provider.snapshot_netns_proc(server_ns).ok();
         let client_proc_before = provider.snapshot_netns_proc(client_ns).ok();
         #[cfg(unix)]
-        let probe_before = harness
-            .target
-            .probe_socket
-            .as_deref()
-            .map(|p| fetch_probe_snapshot_unix(p).map_err(|e| e.to_string()));
+        let probe_before = harness.target.probe_socket.as_deref().map(|p| {
+            fetch_probe_snapshot_unix_for_workload(
+                p,
+                workload_drop_to,
+                provider.config().use_sudo,
+                spec.probe_ready_helper.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+        });
         #[cfg(not(unix))]
         let probe_before: Option<Result<ProbeSnapshot, String>> = harness
             .target
@@ -5557,11 +6191,15 @@ pub fn run_local_netns_trial(
         }
 
         #[cfg(unix)]
-        let probe_after = harness
-            .target
-            .probe_socket
-            .as_deref()
-            .map(|p| fetch_probe_snapshot_unix(p).map_err(|e| e.to_string()));
+        let probe_after = harness.target.probe_socket.as_deref().map(|p| {
+            fetch_probe_snapshot_unix_for_workload(
+                p,
+                workload_drop_to,
+                provider.config().use_sudo,
+                spec.probe_ready_helper.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+        });
         #[cfg(not(unix))]
         let probe_after: Option<Result<ProbeSnapshot, String>> = harness
             .target
@@ -5684,15 +6322,34 @@ fn wait_for_target_ready(
         }
 
         let probe_ok = match ready {
-            ReadyProbe::Unix(_) => match probe_ready_once(ready, poll_timeout) {
-                Ok(()) => true,
-                Err(
-                    e @ (ProviderError::Unsupported { .. } | ProviderError::InvalidInput { .. }),
-                ) => {
-                    return Err(e);
+            ReadyProbe::Unix(path) => {
+                if let Some(ref exe) = helper_exe {
+                    let req = ExecRequest::new(exe.display().to_string())
+                        .args([
+                            "internal-probe-ready",
+                            "--unix",
+                            &path.display().to_string(),
+                        ])
+                        .timeout(Duration::from_secs(2));
+                    match provider.exec(server_node, &req) {
+                        Ok(out) => check_ready_helper_output(&out)?,
+                        Err(
+                            e @ (ProviderError::Unsupported { .. }
+                            | ProviderError::InvalidInput { .. }),
+                        ) => return Err(e),
+                        Err(_) => false,
+                    }
+                } else {
+                    match probe_ready_once(ready, poll_timeout) {
+                        Ok(()) => true,
+                        Err(
+                            e @ (ProviderError::Unsupported { .. }
+                            | ProviderError::InvalidInput { .. }),
+                        ) => return Err(e),
+                        Err(_) => false,
+                    }
                 }
-                Err(_) => false,
-            },
+            }
             ReadyProbe::Tcp(addr) => {
                 if let Some(ref exe) = helper_exe {
                     let req = ExecRequest::new(exe.display().to_string())

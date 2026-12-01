@@ -18,13 +18,17 @@ use tokio_tune::{
 use crate::harness_config::{
     ConfigError, CpuAllocation, HarnessConfig, ReadyProbe, ScenarioConfig, default_scenarios,
 };
+#[cfg(unix)]
+use crate::netns_runner::fetch_probe_snapshot_unix;
 use crate::netns_runner::{
     BarrierPrivilegePlan, ContaminationThresholds, DEFAULT_ENDPOINT_QDISC, DEFAULT_SERVER_IP,
-    LocalNetns, LocalNetnsConfig, TrialExecutionSpec, WorkloadPrivilegePolicy,
-    allocate_byte_budget, build_loadgen_args, detect_current_uid_gid, detect_host_allowed_cpus,
-    detect_sudo_uid_gid, lock_file_acquire_direct, lock_file_release_direct,
-    lock_file_verify_direct, probe_ready_once, resolve_workload_uid_gid_from,
-    run_local_netns_trial, select_lock_dir, split_qdisc_and_sysctls, validate_qdisc_name,
+    HostSysctlLockMode, LocalNetns, LocalNetnsConfig, TrialExecutionSpec, WorkloadPrivilegePolicy,
+    allocate_byte_budget, build_loadgen_args, cleanup_stale_unix_socket_for_workload,
+    detect_current_uid_gid, detect_host_allowed_cpus, detect_sudo_uid_gid,
+    host_sysctl_lock_acquire_direct, host_sysctl_lock_release_direct, lock_file_acquire_direct,
+    lock_file_release_direct, lock_file_verify_direct, probe_ready_once,
+    resolve_workload_uid_gid_for_mode, run_local_netns_trial, select_lock_dir,
+    split_qdisc_and_sysctls, stat_owned_unix_socket, validate_qdisc_name,
     validate_supported_ready_probe,
 };
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
@@ -115,6 +119,12 @@ pub enum Command {
     /// Internal readiness probe helper invoked inside `netns: server`.
     #[command(name = "internal-probe-ready", hide = true)]
     InternalProbeReady(InternalProbeReadyArgs),
+    /// Internal Unix probe snapshot helper invoked under workload identity.
+    #[command(name = "__internal-probe-snapshot", hide = true)]
+    InternalProbeSnapshot(InternalProbeSnapshotArgs),
+    /// Internal Unix probe socket cleanup/stat helper invoked under workload identity.
+    #[command(name = "__internal-probe-socket-cleanup", hide = true)]
+    InternalProbeSocketCleanup(InternalProbeSocketCleanupArgs),
     /// Internal privileged lock helper invoked via `sudo -n` by non-root `--sudo` runs.
     #[command(name = "__internal-lock", hide = true)]
     InternalLock(InternalLockArgs),
@@ -468,10 +478,36 @@ pub struct InternalProbeReadyArgs {
     pub timeout_ms: u64,
 }
 
+/// Hidden helper arguments for `cargo-tokio-tune __internal-probe-snapshot`.
+#[derive(Debug, Args)]
+pub struct InternalProbeSnapshotArgs {
+    /// Unix socket path exposed by `tokio-tune-probe`.
+    #[arg(long)]
+    pub socket: PathBuf,
+}
+
+/// Hidden helper arguments for `cargo-tokio-tune __internal-probe-socket-cleanup`.
+#[derive(Debug, Args)]
+pub struct InternalProbeSocketCleanupArgs {
+    /// Unix socket path to inspect or clean up under the workload identity.
+    #[arg(long)]
+    pub socket: PathBuf,
+    /// Optional expected device ID (`st_dev`) of the socket inode.
+    #[arg(long)]
+    pub expected_dev: Option<u64>,
+    /// Optional expected inode number (`st_ino`) of the socket inode.
+    #[arg(long)]
+    pub expected_ino: Option<u64>,
+    /// When set, print `<dev>:<ino>` if owned by the current UID without removing.
+    #[arg(long)]
+    pub stat_only: bool,
+}
+
 /// Hidden helper arguments for `cargo-tokio-tune __internal-lock`.
 #[derive(Debug, Args)]
 pub struct InternalLockArgs {
-    /// Lock action (`acquire`, `release`, or `verify`).
+    /// Lock action (`acquire`, `release`, `verify`, `host-acquire-shared`,
+    /// `host-acquire-exclusive`, or `host-release`).
     #[arg(value_enum)]
     pub action: InternalLockAction,
     /// Directory storing `<name>.lock`.
@@ -500,6 +536,12 @@ pub enum InternalLockAction {
     Release,
     /// Verify `<lock_dir>/<name>.lock` is absent, stale, or owned by caller.
     Verify,
+    /// Acquire a shared host-defaults reader lease on `__host_sysctls__`.
+    HostAcquireShared,
+    /// Acquire an exclusive host-sysctl writer lease on `__host_sysctls__`.
+    HostAcquireExclusive,
+    /// Release a shared or exclusive host-sysctl lease owned by `(holder_pid, run_id)`.
+    HostRelease,
 }
 
 /// Normalize Cargo subcommand invocation (`cargo tokio-tune ...` passes
@@ -561,6 +603,10 @@ where
         Command::Env(args) => run_env(args, stdout),
         Command::Run(args) => run_trial_cmd(args, stdout, stderr),
         Command::InternalProbeReady(args) => run_internal_probe_ready(args),
+        Command::InternalProbeSnapshot(args) => run_internal_probe_snapshot(args, stdout),
+        Command::InternalProbeSocketCleanup(args) => {
+            run_internal_probe_socket_cleanup(args, stdout)
+        }
         Command::InternalLock(args) => run_internal_lock(args, stderr),
     }
 }
@@ -1041,11 +1087,16 @@ fn run_trial_cmd<W1: Write, W2: Write>(
         return Ok(());
     }
 
-    // Reject unachievable privilege transitions (e.g. non-root `--run-as`
-    // without `--sudo`) before acquiring leases or touching namespaces.
+    // Reject unachievable or unsafe privilege transitions (e.g. non-root
+    // `--run-as` without `--sudo`, or same-UID `--run-as` under `--sudo`)
+    // before acquiring leases or touching namespaces.
     let current_uid_gid = detect_current_uid_gid();
-    let resolved_drop_to =
-        resolve_workload_uid_gid_from(privilege_policy, current_uid_gid, detect_sudo_uid_gid())?;
+    let resolved_drop_to = resolve_workload_uid_gid_for_mode(
+        privilege_policy,
+        current_uid_gid,
+        detect_sudo_uid_gid(),
+        args.sudo,
+    )?;
     let _ = BarrierPrivilegePlan::resolve(current_uid_gid, resolved_drop_to, args.sudo)?;
 
     // Hold an exclusive prefix lease across the ENTIRE trial operation
@@ -1150,15 +1201,63 @@ fn run_internal_probe_ready(args: InternalProbeReadyArgs) -> Result<(), CliError
     Ok(())
 }
 
+fn run_internal_probe_snapshot<W: Write>(
+    args: InternalProbeSnapshotArgs,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    #[cfg(unix)]
+    {
+        let snap = fetch_probe_snapshot_unix(&args.socket)?;
+        writeln!(stdout, "{}", serde_json::to_string(&snap)?)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (args, stdout);
+        Err(CliError::Provider(ProviderError::Unsupported {
+            reason: "Unix domain sockets are unsupported on this platform".to_owned(),
+        }))
+    }
+}
+
+fn run_internal_probe_socket_cleanup<W: Write>(
+    args: InternalProbeSocketCleanupArgs,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    if args.stat_only {
+        let (dev, ino) = stat_owned_unix_socket(&args.socket)?;
+        writeln!(stdout, "{dev}:{ino}")?;
+        return Ok(());
+    }
+    let expected_inode = match (args.expected_dev, args.expected_ino) {
+        (Some(dev), Some(ino)) => Some((dev, ino)),
+        (None, None) => None,
+        _ => {
+            return Err(CliError::Provider(ProviderError::InvalidInput {
+                field: "expected_inode".to_owned(),
+                reason: "`--expected-dev` and `--expected-ino` must be provided together"
+                    .to_owned(),
+            }));
+        }
+    };
+    let removed =
+        cleanup_stale_unix_socket_for_workload(&args.socket, expected_inode, None, false)?;
+    writeln!(stdout, "{}", if removed { "removed" } else { "absent" })?;
+    Ok(())
+}
+
 fn run_internal_lock<W: Write>(args: InternalLockArgs, stderr: &mut W) -> Result<(), CliError> {
+    let require_run_id = |label: &str| -> Result<&str, CliError> {
+        args.run_id.as_deref().ok_or_else(|| {
+            CliError::Provider(ProviderError::InvalidInput {
+                field: "run_id".to_owned(),
+                reason: format!("`__internal-lock {label}` requires `--run-id`"),
+            })
+        })
+    };
     let res = match args.action {
         InternalLockAction::Acquire => {
-            let run_id = args.run_id.as_deref().ok_or_else(|| {
-                CliError::Provider(ProviderError::InvalidInput {
-                    field: "run_id".to_owned(),
-                    reason: "`__internal-lock acquire` requires `--run-id`".to_owned(),
-                })
-            })?;
+            let run_id = require_run_id("acquire")?;
             lock_file_acquire_direct(&args.lock_dir, &args.name, run_id, args.holder_pid)
                 .map(|_| ())
         }
@@ -1175,6 +1274,30 @@ fn run_internal_lock<W: Write>(args: InternalLockArgs, stderr: &mut W) -> Result
             args.holder_pid,
             args.owned_in_process,
         ),
+        InternalLockAction::HostAcquireShared => {
+            let run_id = require_run_id("host-acquire-shared")?;
+            host_sysctl_lock_acquire_direct(
+                &args.lock_dir,
+                HostSysctlLockMode::Shared,
+                run_id,
+                args.holder_pid,
+            )
+            .map(|_| ())
+        }
+        InternalLockAction::HostAcquireExclusive => {
+            let run_id = require_run_id("host-acquire-exclusive")?;
+            host_sysctl_lock_acquire_direct(
+                &args.lock_dir,
+                HostSysctlLockMode::Exclusive,
+                run_id,
+                args.holder_pid,
+            )
+            .map(|_| ())
+        }
+        InternalLockAction::HostRelease => {
+            let run_id = require_run_id("host-release")?;
+            host_sysctl_lock_release_direct(&args.lock_dir, run_id, args.holder_pid)
+        }
     };
     if let Err(ProviderError::Conflict { ref reason, .. }) = res {
         let _ = writeln!(stderr, "LOCK_CONFLICT: {reason}");
