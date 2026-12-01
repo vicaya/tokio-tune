@@ -1866,9 +1866,19 @@ pub fn run_emit(
                     SearchedSysctls::default(),
                 )?;
 
+                let shard_gap_reason =
+                    (shards_observed.len() < plan.min_shards_per_class).then(|| {
+                        format!(
+                            "insufficient confirm shard coverage ({} < {} required)",
+                            shards_observed.len(),
+                            plan.min_shards_per_class
+                        )
+                    });
                 let verdict = if !coh_errors.is_empty() {
                     ClassVerdict::CoherenceFailed
-                } else if eval.min_valid_pairs < harness.objective.min_pairs {
+                } else if eval.min_valid_pairs < harness.objective.min_pairs
+                    || shard_gap_reason.is_some()
+                {
                     ClassVerdict::InsufficientCoverage
                 } else if !eval.all_guards_passed || eval.any_significant_regression {
                     ClassVerdict::Regressed
@@ -1877,9 +1887,15 @@ pub fn run_emit(
                 };
 
                 let mut rejected = Vec::new();
-                if !eval.failure_reasons.is_empty() || !coh_errors.is_empty() {
+                if !eval.failure_reasons.is_empty()
+                    || !coh_errors.is_empty()
+                    || shard_gap_reason.is_some()
+                {
                     let mut reasons = eval.failure_reasons;
                     reasons.extend(coh_errors.iter().cloned());
+                    if let Some(gap_reason) = shard_gap_reason {
+                        reasons.push(gap_reason);
+                    }
                     rejected.push(RejectedCandidateSummary {
                         candidate_id: COMMITTED_CANDIDATE_ID.to_owned(),
                         knobs: BTreeMap::new(),
@@ -2072,6 +2088,8 @@ pub fn run_emit(
     match opts.mode {
         PipelineMode::Verify => {
             let overall_passed = !per_class_reports.is_empty()
+                && missing_shards.is_empty()
+                && coverage_gaps.is_empty()
                 && per_class_reports
                     .values()
                     .all(|cls| cls.verdict.passes_verify());
@@ -2312,6 +2330,11 @@ pub fn run_emit(
                     report.written_files.push(path);
                 }
 
+                // Retire stale generated class-specific or optional files from
+                // prior runs in `out_dir` without touching unrelated files or
+                // traversing symlinks.
+                retire_stale_bundle_files(out_dir, &opts.service, &report.written_files)?;
+
                 // Write `report.md` and `emit-report.json`.
                 let report_md_path = out_dir.join("report.md");
                 write_regular_file_nofollow(&report_md_path, report_md.as_bytes())?;
@@ -2329,6 +2352,82 @@ pub fn run_emit(
             })
         }
     }
+}
+
+fn retire_stale_bundle_files(
+    out_dir: &Path,
+    service: &str,
+    written_files: &[PathBuf],
+) -> Result<(), PipelineError> {
+    let sysctl_dir = out_dir.join("sysctl");
+    let mut keep_root_names: BTreeSet<&std::ffi::OsStr> = BTreeSet::new();
+    let mut keep_sysctl_names: BTreeSet<&std::ffi::OsStr> = BTreeSet::new();
+    for path in written_files {
+        if let Some(name) = path.file_name() {
+            if path.parent() == Some(sysctl_dir.as_path()) {
+                keep_sysctl_names.insert(name);
+            } else if path.parent() == Some(out_dir) {
+                keep_root_names.insert(name);
+            }
+        }
+    }
+
+    let retire_in_dir = |dir: &Path,
+                         keep: &BTreeSet<&std::ffi::OsStr>,
+                         is_owned: &dyn Fn(&str) -> bool|
+     -> Result<(), PipelineError> {
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            return Ok(());
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Ok(());
+        }
+        let entries = fs::read_dir(dir).map_err(|source| PipelineError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| PipelineError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !is_owned(name_str) || keep.contains(file_name.as_os_str()) {
+                continue;
+            }
+            let path = entry.path();
+            let entry_meta = fs::symlink_metadata(&path).map_err(|source| PipelineError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if entry_meta.file_type().is_file() && !entry_meta.file_type().is_symlink() {
+                fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })?;
+            }
+        }
+        Ok(())
+    };
+
+    // 1. Retire stale class-specific `sysctl/99-<service>.<class>.conf` files.
+    let base_conf = format!("99-{service}.conf");
+    let cls_conf_prefix = format!("99-{service}.");
+    retire_in_dir(&sysctl_dir, &keep_sysctl_names, &|name| {
+        name != base_conf && name.starts_with(&cls_conf_prefix) && name.ends_with(".conf")
+    })?;
+
+    // 2. Retire stale class-specific or optional Kubernetes sysctl manifests.
+    retire_in_dir(out_dir, &keep_root_names, &|name| {
+        name == "k8s-unsafe-sysctls.yaml"
+            || name == "k8s-node-sysctls.yaml"
+            || (name.ends_with(".yaml")
+                && (name.starts_with("k8s-sysctls.")
+                    || name.starts_with("k8s-unsafe-sysctls.")
+                    || name.starts_with("k8s-node-sysctls.")))
+    })?;
+
+    Ok(())
 }
 
 fn evaluate_paired_candidate(

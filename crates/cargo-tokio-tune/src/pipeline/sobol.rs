@@ -14,7 +14,7 @@ use tokio_tune::{
 };
 
 use crate::harness_config::{KnobDomain, KnobValue, RangeDomain, SearchSpaceConfig};
-use crate::netns_runner::split_qdisc_and_sysctls;
+use crate::netns_runner::{split_qdisc_and_sysctls, validate_qdisc_name};
 use crate::pipeline::PipelineError;
 
 /// Maximum Sobol dimensions supported by the built-in Joe & Kuo (2008) table.
@@ -397,10 +397,31 @@ pub struct MaterializedCandidate {
     pub qdisc: Option<String>,
 }
 
+/// Networking sysctls permitted under `[space.sysctl]` (`docs/design.md` §7.1).
+///
+/// Restricting searched sysctls to this explicit allowlist before `plan`,
+/// `explore`, and `confirm` prevents attacker-influenced `tokio-tune.toml`
+/// files from writing arbitrary host-wide kernel sysctls (such as
+/// `kernel.modprobe` or `kernel.core_pattern`) under privileged `--sudo`/root
+/// execution.
+pub const ALLOWED_SEARCHED_SYSCTLS: &[&str] = &[
+    "net.core.default_qdisc",
+    "net.ipv4.tcp_congestion_control",
+    "net.ipv4.tcp_notsent_lowat",
+    "net.ipv4.tcp_slow_start_after_idle",
+    "net.ipv4.tcp_autocorking",
+    "net.core.busy_poll",
+    "net.core.busy_read",
+    "net.core.netdev_max_backlog",
+    "net.core.netdev_budget",
+];
+
 /// Apply a flat map of candidate knobs (`tokio.<sec>.<knob>`, `quinn.<sec>.<knob>`,
 /// `h2.<sec>.<knob>`, `http1.<sec>.<knob>`, `socket.<sec>.<knob>`, `sysctl.<key>`)
-/// onto a clone of `base`, validating the resulting [`Profile`] and splitting
-/// `net.core.default_qdisc` out of sysctls.
+/// onto a clone of `base`, validating the resulting [`Profile`], enforcing the
+/// [`ALLOWED_SEARCHED_SYSCTLS`] allowlist, clearing any pre-existing `when`
+/// override for each applied knob so trial precedence matches `emit`, and
+/// splitting `net.core.default_qdisc` out of sysctls.
 pub fn apply_knobs_to_profile(
     base: &Profile,
     knobs: &BTreeMap<String, KnobValue>,
@@ -411,7 +432,10 @@ pub fn apply_knobs_to_profile(
 
     for (flat_key, value) in knobs {
         if let Some(sys_key) = flat_key.strip_prefix("sysctl.") {
-            raw_sysctls.insert(sys_key.to_owned(), knob_to_sysctl_string(flat_key, value)?);
+            raw_sysctls.insert(
+                sys_key.to_owned(),
+                validate_searched_sysctl_knob(sys_key, flat_key, value)?,
+            );
             continue;
         }
         let parts: Vec<&str> = flat_key.splitn(3, '.').collect();
@@ -461,15 +485,68 @@ pub fn apply_knobs_to_profile(
     })
 }
 
-fn knob_to_sysctl_string(field: &str, value: &KnobValue) -> Result<String, PipelineError> {
-    match value {
-        KnobValue::Bool(b) => Ok(if *b { "1" } else { "0" }.to_owned()),
-        KnobValue::Int(i) => Ok(i.to_string()),
-        KnobValue::Float(f) if f.is_finite() => Ok(f.to_string()),
-        KnobValue::String(s) => Ok(s.trim().to_owned()),
+fn validate_searched_sysctl_knob(
+    sys_key: &str,
+    field: &str,
+    value: &KnobValue,
+) -> Result<String, PipelineError> {
+    match sys_key {
+        "net.core.default_qdisc" => match value {
+            KnobValue::String(s) => {
+                let trimmed = s.trim();
+                validate_qdisc_name(trimmed)?;
+                Ok(trimmed.to_owned())
+            }
+            _ => Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!("expected qdisc string for `{sys_key}`, got {value:?}"),
+            }),
+        },
+        "net.ipv4.tcp_congestion_control" => match value {
+            KnobValue::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 32
+                    || !trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err(PipelineError::InvalidInput {
+                        field: field.to_owned(),
+                        reason: format!(
+                            "invalid TCP congestion control name `{trimmed}` (expected lowercase ASCII `[a-z0-9_]`)"
+                        ),
+                    });
+                }
+                Ok(trimmed.to_owned())
+            }
+            _ => Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!(
+                    "expected congestion-control string for `{sys_key}`, got {value:?}"
+                ),
+            }),
+        },
+        "net.ipv4.tcp_notsent_lowat"
+        | "net.core.busy_poll"
+        | "net.core.busy_read"
+        | "net.core.netdev_max_backlog"
+        | "net.core.netdev_budget" => Ok(knob_as_u32(field, value)?.to_string()),
+        "net.ipv4.tcp_slow_start_after_idle" | "net.ipv4.tcp_autocorking" => match value {
+            KnobValue::Bool(b) => Ok(if *b { "1" } else { "0" }.to_owned()),
+            KnobValue::Int(0) => Ok("0".to_owned()),
+            KnobValue::Int(1) => Ok("1".to_owned()),
+            _ => Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!("expected boolean or 0/1 integer for `{sys_key}`, got {value:?}"),
+            }),
+        },
         _ => Err(PipelineError::InvalidInput {
             field: field.to_owned(),
-            reason: "sysctl value must be scalar (int, bool, or string)".to_owned(),
+            reason: format!(
+                "sysctl `{sys_key}` is not in the searchable networking sysctl allowlist ({})",
+                ALLOWED_SEARCHED_SYSCTLS.join(", ")
+            ),
         }),
     }
 }
@@ -645,6 +722,53 @@ fn knob_as_ack_frequency(field: &str, v: &KnobValue) -> Result<AckFrequencySetti
     }
 }
 
+fn is_runtime_override_empty(ov: &RuntimeOverride) -> bool {
+    ov.flavor.is_none()
+        && ov.worker_threads.is_none()
+        && ov.max_blocking_threads.is_none()
+        && ov.event_interval.is_none()
+        && ov.global_queue_interval.is_none()
+        && ov.max_io_events_per_tick.is_none()
+        && ov.disable_lifo_slot.is_none()
+}
+
+fn is_quinn_override_empty(ov: &QuinnOverride) -> bool {
+    ov.socket.is_none()
+        && ov.endpoints.is_none()
+        && ov.congestion.is_none()
+        && ov.initial_rtt.is_none()
+        && ov.receive_window.is_none()
+        && ov.stream_receive_window.is_none()
+        && ov.send_window.is_none()
+        && ov.max_concurrent_bidi_streams.is_none()
+        && ov.initial_mtu.is_none()
+        && ov.mtu_discovery.is_none()
+        && ov.keep_alive_interval.is_none()
+        && ov.max_idle_timeout.is_none()
+        && ov.ack_frequency.is_none()
+}
+
+fn is_h2_override_empty(ov: &H2Override) -> bool {
+    ov.tcp_nodelay.is_none()
+        && ov.adaptive_window.is_none()
+        && ov.initial_stream_window.is_none()
+        && ov.initial_connection_window.is_none()
+        && ov.max_concurrent_streams.is_none()
+        && ov.max_frame_size.is_none()
+        && ov.keepalive_interval.is_none()
+}
+
+fn is_http1_override_empty(ov: &Http1Override) -> bool {
+    ov.tcp_nodelay.is_none() && ov.max_buf_size.is_none()
+}
+
+fn is_socket_override_empty(ov: &SocketOverride) -> bool {
+    ov.recv_buffer.is_none()
+        && ov.send_buffer.is_none()
+        && ov.reuse_port.is_none()
+        && ov.tcp_nodelay.is_none()
+}
+
 fn apply_tokio_knob(
     rt: &mut RuntimeConfig,
     field: &str,
@@ -652,12 +776,42 @@ fn apply_tokio_knob(
     value: &KnobValue,
 ) -> Result<(), PipelineError> {
     match knob {
-        "worker_threads" => rt.worker_threads = Some(knob_as_count_expr(field, value)?),
-        "max_blocking_threads" => rt.max_blocking_threads = Some(knob_as_usize(field, value)?),
-        "event_interval" => rt.event_interval = Some(knob_as_u32(field, value)?),
-        "global_queue_interval" => rt.global_queue_interval = Some(knob_as_auto_u32(field, value)?),
-        "max_io_events_per_tick" => rt.max_io_events_per_tick = Some(knob_as_usize(field, value)?),
-        "disable_lifo_slot" => rt.disable_lifo_slot = Some(knob_as_bool(field, value)?),
+        "worker_threads" => {
+            rt.worker_threads = Some(knob_as_count_expr(field, value)?);
+            for ov in &mut rt.when {
+                ov.worker_threads = None;
+            }
+        }
+        "max_blocking_threads" => {
+            rt.max_blocking_threads = Some(knob_as_usize(field, value)?);
+            for ov in &mut rt.when {
+                ov.max_blocking_threads = None;
+            }
+        }
+        "event_interval" => {
+            rt.event_interval = Some(knob_as_u32(field, value)?);
+            for ov in &mut rt.when {
+                ov.event_interval = None;
+            }
+        }
+        "global_queue_interval" => {
+            rt.global_queue_interval = Some(knob_as_auto_u32(field, value)?);
+            for ov in &mut rt.when {
+                ov.global_queue_interval = None;
+            }
+        }
+        "max_io_events_per_tick" => {
+            rt.max_io_events_per_tick = Some(knob_as_usize(field, value)?);
+            for ov in &mut rt.when {
+                ov.max_io_events_per_tick = None;
+            }
+        }
+        "disable_lifo_slot" => {
+            rt.disable_lifo_slot = Some(knob_as_bool(field, value)?);
+            for ov in &mut rt.when {
+                ov.disable_lifo_slot = None;
+            }
+        }
         other => {
             return Err(PipelineError::InvalidInput {
                 field: field.to_owned(),
@@ -665,6 +819,7 @@ fn apply_tokio_knob(
             });
         }
     }
+    rt.when.retain(|ov| !is_runtime_override_empty(ov));
     Ok(())
 }
 
@@ -675,20 +830,78 @@ fn apply_quinn_knob(
     value: &KnobValue,
 ) -> Result<(), PipelineError> {
     match knob {
-        "congestion" => q.congestion = Some(knob_as_congestion(field, value)?),
-        "initial_rtt" => q.initial_rtt = Some(knob_as_duration(field, value)?),
-        "receive_window" => q.receive_window = Some(knob_as_byte_expr(field, value)?),
-        "stream_receive_window" => q.stream_receive_window = Some(knob_as_byte_expr(field, value)?),
-        "send_window" => q.send_window = Some(knob_as_byte_expr(field, value)?),
+        "congestion" => {
+            q.congestion = Some(knob_as_congestion(field, value)?);
+            for ov in &mut q.when {
+                ov.congestion = None;
+            }
+        }
+        "initial_rtt" => {
+            q.initial_rtt = Some(knob_as_duration(field, value)?);
+            for ov in &mut q.when {
+                ov.initial_rtt = None;
+            }
+        }
+        "receive_window" => {
+            q.receive_window = Some(knob_as_byte_expr(field, value)?);
+            for ov in &mut q.when {
+                ov.receive_window = None;
+            }
+        }
+        "stream_receive_window" => {
+            q.stream_receive_window = Some(knob_as_byte_expr(field, value)?);
+            for ov in &mut q.when {
+                ov.stream_receive_window = None;
+            }
+        }
+        "send_window" => {
+            q.send_window = Some(knob_as_byte_expr(field, value)?);
+            for ov in &mut q.when {
+                ov.send_window = None;
+            }
+        }
         "max_concurrent_bidi_streams" => {
             q.max_concurrent_bidi_streams = Some(knob_as_u32(field, value)?);
+            for ov in &mut q.when {
+                ov.max_concurrent_bidi_streams = None;
+            }
         }
-        "initial_mtu" => q.initial_mtu = Some(knob_as_u16(field, value)?),
-        "mtu_discovery" => q.mtu_discovery = Some(knob_as_bool(field, value)?),
-        "keep_alive_interval" => q.keep_alive_interval = Some(knob_as_duration(field, value)?),
-        "max_idle_timeout" => q.max_idle_timeout = Some(knob_as_duration(field, value)?),
-        "ack_frequency" => q.ack_frequency = Some(knob_as_ack_frequency(field, value)?),
-        "endpoints" => q.endpoints = Some(knob_as_usize(field, value)?),
+        "initial_mtu" => {
+            q.initial_mtu = Some(knob_as_u16(field, value)?);
+            for ov in &mut q.when {
+                ov.initial_mtu = None;
+            }
+        }
+        "mtu_discovery" => {
+            q.mtu_discovery = Some(knob_as_bool(field, value)?);
+            for ov in &mut q.when {
+                ov.mtu_discovery = None;
+            }
+        }
+        "keep_alive_interval" => {
+            q.keep_alive_interval = Some(knob_as_duration(field, value)?);
+            for ov in &mut q.when {
+                ov.keep_alive_interval = None;
+            }
+        }
+        "max_idle_timeout" => {
+            q.max_idle_timeout = Some(knob_as_duration(field, value)?);
+            for ov in &mut q.when {
+                ov.max_idle_timeout = None;
+            }
+        }
+        "ack_frequency" => {
+            q.ack_frequency = Some(knob_as_ack_frequency(field, value)?);
+            for ov in &mut q.when {
+                ov.ack_frequency = None;
+            }
+        }
+        "endpoints" => {
+            q.endpoints = Some(knob_as_usize(field, value)?);
+            for ov in &mut q.when {
+                ov.endpoints = None;
+            }
+        }
         other => {
             return Err(PipelineError::InvalidInput {
                 field: field.to_owned(),
@@ -696,6 +909,7 @@ fn apply_quinn_knob(
             });
         }
     }
+    q.when.retain(|ov| !is_quinn_override_empty(ov));
     Ok(())
 }
 
@@ -706,15 +920,48 @@ fn apply_h2_knob(
     value: &KnobValue,
 ) -> Result<(), PipelineError> {
     match knob {
-        "tcp_nodelay" => h.tcp_nodelay = Some(knob_as_bool(field, value)?),
-        "adaptive_window" => h.adaptive_window = Some(knob_as_bool(field, value)?),
-        "initial_stream_window" => h.initial_stream_window = Some(knob_as_byte_expr(field, value)?),
+        "tcp_nodelay" => {
+            h.tcp_nodelay = Some(knob_as_bool(field, value)?);
+            for ov in &mut h.when {
+                ov.tcp_nodelay = None;
+            }
+        }
+        "adaptive_window" => {
+            h.adaptive_window = Some(knob_as_bool(field, value)?);
+            for ov in &mut h.when {
+                ov.adaptive_window = None;
+            }
+        }
+        "initial_stream_window" => {
+            h.initial_stream_window = Some(knob_as_byte_expr(field, value)?);
+            for ov in &mut h.when {
+                ov.initial_stream_window = None;
+            }
+        }
         "initial_connection_window" => {
             h.initial_connection_window = Some(knob_as_byte_expr(field, value)?);
+            for ov in &mut h.when {
+                ov.initial_connection_window = None;
+            }
         }
-        "max_concurrent_streams" => h.max_concurrent_streams = Some(knob_as_u32(field, value)?),
-        "max_frame_size" => h.max_frame_size = Some(knob_as_byte_size(field, value)?),
-        "keepalive_interval" => h.keepalive_interval = Some(knob_as_duration(field, value)?),
+        "max_concurrent_streams" => {
+            h.max_concurrent_streams = Some(knob_as_u32(field, value)?);
+            for ov in &mut h.when {
+                ov.max_concurrent_streams = None;
+            }
+        }
+        "max_frame_size" => {
+            h.max_frame_size = Some(knob_as_byte_size(field, value)?);
+            for ov in &mut h.when {
+                ov.max_frame_size = None;
+            }
+        }
+        "keepalive_interval" => {
+            h.keepalive_interval = Some(knob_as_duration(field, value)?);
+            for ov in &mut h.when {
+                ov.keepalive_interval = None;
+            }
+        }
         other => {
             return Err(PipelineError::InvalidInput {
                 field: field.to_owned(),
@@ -722,6 +969,7 @@ fn apply_h2_knob(
             });
         }
     }
+    h.when.retain(|ov| !is_h2_override_empty(ov));
     Ok(())
 }
 
@@ -732,8 +980,18 @@ fn apply_http1_knob(
     value: &KnobValue,
 ) -> Result<(), PipelineError> {
     match knob {
-        "tcp_nodelay" => h1.tcp_nodelay = Some(knob_as_bool(field, value)?),
-        "max_buf_size" => h1.max_buf_size = Some(knob_as_byte_size(field, value)?),
+        "tcp_nodelay" => {
+            h1.tcp_nodelay = Some(knob_as_bool(field, value)?);
+            for ov in &mut h1.when {
+                ov.tcp_nodelay = None;
+            }
+        }
+        "max_buf_size" => {
+            h1.max_buf_size = Some(knob_as_byte_size(field, value)?);
+            for ov in &mut h1.when {
+                ov.max_buf_size = None;
+            }
+        }
         other => {
             return Err(PipelineError::InvalidInput {
                 field: field.to_owned(),
@@ -741,6 +999,7 @@ fn apply_http1_knob(
             });
         }
     }
+    h1.when.retain(|ov| !is_http1_override_empty(ov));
     Ok(())
 }
 
@@ -751,10 +1010,30 @@ fn apply_socket_knob(
     value: &KnobValue,
 ) -> Result<(), PipelineError> {
     match knob {
-        "recv_buffer" => sock.recv_buffer = Some(knob_as_byte_expr(field, value)?),
-        "send_buffer" => sock.send_buffer = Some(knob_as_byte_expr(field, value)?),
-        "reuse_port" => sock.reuse_port = Some(knob_as_bool(field, value)?),
-        "tcp_nodelay" => sock.tcp_nodelay = Some(knob_as_bool(field, value)?),
+        "recv_buffer" => {
+            sock.recv_buffer = Some(knob_as_byte_expr(field, value)?);
+            for ov in &mut sock.when {
+                ov.recv_buffer = None;
+            }
+        }
+        "send_buffer" => {
+            sock.send_buffer = Some(knob_as_byte_expr(field, value)?);
+            for ov in &mut sock.when {
+                ov.send_buffer = None;
+            }
+        }
+        "reuse_port" => {
+            sock.reuse_port = Some(knob_as_bool(field, value)?);
+            for ov in &mut sock.when {
+                ov.reuse_port = None;
+            }
+        }
+        "tcp_nodelay" => {
+            sock.tcp_nodelay = Some(knob_as_bool(field, value)?);
+            for ov in &mut sock.when {
+                ov.tcp_nodelay = None;
+            }
+        }
         other => {
             return Err(PipelineError::InvalidInput {
                 field: field.to_owned(),
@@ -762,6 +1041,7 @@ fn apply_socket_knob(
             });
         }
     }
+    sock.when.retain(|ov| !is_socket_override_empty(ov));
     Ok(())
 }
 

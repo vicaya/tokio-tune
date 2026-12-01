@@ -2135,6 +2135,7 @@ fn run_emit_cmd<W1: Write, W2: Write>(
     }
 
     if mode == PipelineMode::Verify && !outcome.report.overall_passed {
+        let mut parts = Vec::new();
         let failing: Vec<String> = outcome
             .report
             .per_class
@@ -2142,13 +2143,31 @@ fn run_emit_cmd<W1: Write, W2: Write>(
             .filter(|c| !c.verdict.passes_verify())
             .map(|c| format!("{} ({:?})", c.host_class, c.verdict))
             .collect();
-        let reason = if failing.is_empty() {
+        if !failing.is_empty() {
+            parts.push(format!("class failures: {}", failing.join(", ")));
+        }
+        if !outcome.report.missing_shards.is_empty() {
+            let missing: Vec<&str> = outcome
+                .report
+                .missing_shards
+                .iter()
+                .map(|m| m.shard_id.as_str())
+                .collect();
+            parts.push(format!("missing confirm shard(s): {}", missing.join(", ")));
+        }
+        if !outcome.report.coverage_gaps.is_empty() {
+            let gaps: Vec<&str> = outcome
+                .report
+                .coverage_gaps
+                .iter()
+                .map(|g| g.message.as_str())
+                .collect();
+            parts.push(format!("coverage gaps: {}", gaps.join("; ")));
+        }
+        let reason = if parts.is_empty() {
             "no confirm trial records were evaluated".to_owned()
         } else {
-            format!(
-                "committed profile failed verification on: {}",
-                failing.join(", ")
-            )
+            parts.join("; ")
         };
         return Err(CliError::VerifyFailed { reason });
     }

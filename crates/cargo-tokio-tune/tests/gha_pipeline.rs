@@ -1093,6 +1093,8 @@ fn offline_e2e_verify_pipeline_pass_regression_with_decoy_winner_and_coherence_f
             "verify-e2e-1",
             "--shards",
             "1",
+            "--min-shards-per-class",
+            "1",
             "--runner",
             "ubuntu-24.04",
             "--profile",
@@ -1721,8 +1723,12 @@ fn sobol_edge_cases_and_all_family_when_overrides() {
             KnobValue::Bool(true),
         ),
         (
-            "sysctl.net.core.rmem_default".to_owned(),
-            KnobValue::Float(262_144.0),
+            "sysctl.net.ipv4.tcp_congestion_control".to_owned(),
+            KnobValue::String("bbr".to_owned()),
+        ),
+        (
+            "sysctl.net.core.netdev_budget".to_owned(),
+            KnobValue::Int(600),
         ),
     ]);
     let mat = apply_knobs_to_profile(&base, &valid_edge_knobs).unwrap();
@@ -1739,8 +1745,31 @@ fn sobol_edge_cases_and_all_family_when_overrides() {
         Some("1")
     );
 
-    // Exhaustive error branches for knob parsing & unknown knob names.
+    // Exhaustive error branches for knob parsing, sysctl allowlist, & unknown knob names.
     let invalid_cases: Vec<(&str, KnobValue)> = vec![
+        (
+            "sysctl.kernel.modprobe",
+            KnobValue::String("/tmp/tt-helper".to_owned()),
+        ),
+        (
+            "sysctl.kernel.core_pattern",
+            KnobValue::String("|/tmp/pwn".to_owned()),
+        ),
+        ("sysctl.net.core.rmem_default", KnobValue::Int(262_144)),
+        ("sysctl.net.core.default_qdisc", KnobValue::Int(1)),
+        (
+            "sysctl.net.core.default_qdisc",
+            KnobValue::String("fq; rm -rf /".to_owned()),
+        ),
+        ("sysctl.net.ipv4.tcp_congestion_control", KnobValue::Int(1)),
+        (
+            "sysctl.net.ipv4.tcp_congestion_control",
+            KnobValue::String("BBR BAD".to_owned()),
+        ),
+        (
+            "sysctl.net.ipv4.tcp_slow_start_after_idle",
+            KnobValue::Int(2),
+        ),
         (
             "sysctl.net.core.busy_poll",
             KnobValue::Table(BTreeMap::new()),
@@ -3153,6 +3182,7 @@ fn astra_regressions_runner_arch_collision_retry_truncation_and_passing_knee_pro
             mode: PipelineMode::Verify,
             run_id: "retry-verify-1".to_owned(),
             shards: 1,
+            min_shards_per_class: 1,
             runners: vec!["ubuntu-24.04".to_owned()],
             profile_path: Some(profile_path.clone()),
             ..PlanOptions::default()
@@ -3272,6 +3302,594 @@ fn astra_regressions_runner_arch_collision_retry_truncation_and_passing_knee_pro
             .iter()
             .all(|s| s.baseline_knee_rps.is_some() && s.candidate_knee_rps.is_some())
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round2_regressions_verify_coverage_gate_override_precedence_stale_retirement_and_sysctl_allowlist()
+ {
+    let dir = temp_dir("round2-regressions");
+    let cfg_path = dir.join("tokio-tune.toml");
+    let profile_path = dir.join("profile.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    fs::write(&profile_path, SAMPLE_COMMITTED_PROFILE).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let intel = fp_intel();
+    let amd = fp_amd();
+
+    // 1. Codex Security P2: `[space.sysctl]` with dangerous non-allowlisted key
+    //    (e.g. `kernel.modprobe`) MUST fail closed at `plan` time before any
+    //    privileged trial can ever run.
+    let mut attacker_harness = harness.clone();
+    attacker_harness.space.sysctl.insert(
+        "kernel.modprobe".to_owned(),
+        KnobDomain::Categorical(vec![KnobValue::String("/tmp/tt-helper".to_owned())]),
+    );
+    let sec_err = build_plan(
+        &attacker_harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "sec-modprobe-1".to_owned(),
+            shards: 1,
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(profile_path.clone()),
+            ..PlanOptions::default()
+        },
+    );
+    assert!(
+        matches!(
+            sec_err,
+            Err(PipelineError::InvalidInput { ref field, .. }) if field == "sysctl.kernel.modprobe"
+        ),
+        "non-allowlisted sysctl must be rejected at plan time: {sec_err:?}"
+    );
+
+    // 2. Codex P1 + Astra: Pre-existing `[[...when]]` overrides in base profile
+    //    MUST NOT mask candidate knobs during trial materialization, so trial
+    //    resolution matches emitted resolution identically across all 5 families.
+    let pre_tuned_profile = Profile::from_toml_str(
+        r#"
+schema_version = 2
+
+[network]
+target_rtt = "80ms"
+target_bandwidth = "1Gbit"
+
+[runtime.main]
+event_interval = 61
+[[runtime.main.when]]
+match = { cpu_vendor = "GenuineIntel", cpu_model = "^Intel\\(R\\) Xeon\\(R\\) Platinum 8370C CPU @ 2\\.80GHz$", arch = "x86_64", cpus = 4 }
+worker_threads = "cgroup"
+max_blocking_threads = 128
+event_interval = 127
+global_queue_interval = 61
+max_io_events_per_tick = 2048
+disable_lifo_slot = false
+
+[socket.quic_udp]
+recv_buffer = "bdp"
+send_buffer = "bdp"
+[[socket.quic_udp.when]]
+match = { cpu_vendor = "GenuineIntel", cpu_model = "^Intel\\(R\\) Xeon\\(R\\) Platinum 8370C CPU @ 2\\.80GHz$", arch = "x86_64", cpus = 4 }
+recv_buffer = "bdp"
+send_buffer = "bdp"
+reuse_port = false
+tcp_nodelay = false
+
+[quinn.public]
+socket = "quic_udp"
+congestion = "cubic"
+[[quinn.public.when]]
+match = { cpu_vendor = "GenuineIntel", cpu_model = "^Intel\\(R\\) Xeon\\(R\\) Platinum 8370C CPU @ 2\\.80GHz$", arch = "x86_64", cpus = 4 }
+congestion = "cubic"
+initial_rtt = "80ms"
+receive_window = "bdp"
+stream_receive_window = "bdp"
+send_window = "bdp"
+max_concurrent_bidi_streams = 100
+initial_mtu = 1200
+mtu_discovery = false
+keep_alive_interval = "5s"
+max_idle_timeout = "20s"
+ack_frequency = "off"
+endpoints = 1
+
+[h2.grpc]
+max_concurrent_streams = 256
+[[h2.grpc.when]]
+match = { cpu_vendor = "GenuineIntel", cpu_model = "^Intel\\(R\\) Xeon\\(R\\) Platinum 8370C CPU @ 2\\.80GHz$", arch = "x86_64", cpus = 4 }
+tcp_nodelay = false
+adaptive_window = true
+initial_stream_window = "bdp"
+initial_connection_window = "bdp * 2"
+max_concurrent_streams = 512
+max_frame_size = "16KiB"
+keepalive_interval = "10s"
+
+[http1.rest]
+tcp_nodelay = false
+[[http1.rest.when]]
+match = { cpu_vendor = "GenuineIntel", cpu_model = "^Intel\\(R\\) Xeon\\(R\\) Platinum 8370C CPU @ 2\\.80GHz$", arch = "x86_64", cpus = 4 }
+tcp_nodelay = false
+max_buf_size = "32KiB"
+"#,
+    )
+    .unwrap();
+
+    // Candidate changing `event_interval = 31` + `congestion = "bbr"` + `max_concurrent_streams = 128`
+    // + `http1.rest.tcp_nodelay = true` + `socket.quic_udp.recv_buffer = "bdp * 2"`,
+    // while leaving `max_io_events_per_tick = 2048` unsearched.
+    let cand_knobs = BTreeMap::from([
+        ("tokio.main.event_interval".to_owned(), KnobValue::Int(31)),
+        (
+            "quinn.public.congestion".to_owned(),
+            KnobValue::String("bbr".to_owned()),
+        ),
+        (
+            "h2.grpc.max_concurrent_streams".to_owned(),
+            KnobValue::Int(128),
+        ),
+        ("http1.rest.tcp_nodelay".to_owned(), KnobValue::Bool(true)),
+        (
+            "socket.quic_udp.recv_buffer".to_owned(),
+            KnobValue::String("bdp * 2".to_owned()),
+        ),
+    ]);
+    let trial_mat = apply_knobs_to_profile(&pre_tuned_profile, &cand_knobs).unwrap();
+    let trial_intel = trial_mat.profile.resolve(&intel).unwrap();
+    assert_eq!(trial_intel.runtime["main"].event_interval, Some(31));
+    assert_eq!(
+        trial_intel.runtime["main"].max_io_events_per_tick,
+        Some(2048)
+    );
+    assert_eq!(
+        trial_intel.quinn["public"].congestion,
+        Some(tokio_tune::CongestionControl::Bbr)
+    );
+    assert_eq!(trial_intel.h2["grpc"].max_concurrent_streams, Some(128));
+    assert_eq!(trial_intel.http1["rest"].tcp_nodelay, Some(true));
+
+    let adopted_intel = BTreeMap::from([(intel.class_id(), (intel.clone(), cand_knobs.clone()))]);
+    for promote in [false, true] {
+        let emitted = synthesize_emitted_profile(
+            &pre_tuned_profile,
+            &adopted_intel,
+            promote,
+            tokio_tune::Meta::default(),
+        )
+        .unwrap();
+        let emit_intel = emitted.resolve(&intel).unwrap();
+        assert_eq!(
+            emit_intel.runtime["main"].event_interval,
+            trial_intel.runtime["main"].event_interval
+        );
+        assert_eq!(
+            emit_intel.runtime["main"].max_io_events_per_tick,
+            Some(2048)
+        );
+        assert_eq!(
+            emit_intel.quinn["public"].congestion,
+            trial_intel.quinn["public"].congestion
+        );
+        assert_eq!(
+            emit_intel.h2["grpc"].max_concurrent_streams,
+            trial_intel.h2["grpc"].max_concurrent_streams
+        );
+        assert_eq!(
+            emit_intel.http1["rest"].tcp_nodelay,
+            trial_intel.http1["rest"].tcp_nodelay
+        );
+        assert_eq!(
+            emit_intel.socket["quic_udp"]
+                .recv_buffer
+                .as_ref()
+                .unwrap()
+                .value
+                .effective,
+            trial_intel.socket["quic_udp"]
+                .recv_buffer
+                .as_ref()
+                .unwrap()
+                .value
+                .effective
+        );
+    }
+
+    // Exercise clearing every single field across all 5 families' existing `when`
+    // blocks so empty `when` overrides get pruned cleanly.
+    let mut ack_tbl = BTreeMap::new();
+    ack_tbl.insert("ack_eliciting_threshold".to_owned(), KnobValue::Int(4));
+    ack_tbl.insert(
+        "max_ack_delay".to_owned(),
+        KnobValue::String("20ms".to_owned()),
+    );
+    let all_clear_knobs = BTreeMap::from([
+        ("tokio.main.worker_threads".to_owned(), KnobValue::Int(4)),
+        (
+            "tokio.main.max_blocking_threads".to_owned(),
+            KnobValue::Int(256),
+        ),
+        ("tokio.main.event_interval".to_owned(), KnobValue::Int(31)),
+        (
+            "tokio.main.global_queue_interval".to_owned(),
+            KnobValue::String("auto".to_owned()),
+        ),
+        (
+            "tokio.main.max_io_events_per_tick".to_owned(),
+            KnobValue::Int(1024),
+        ),
+        (
+            "tokio.main.disable_lifo_slot".to_owned(),
+            KnobValue::Bool(true),
+        ),
+        (
+            "quinn.public.congestion".to_owned(),
+            KnobValue::String("bbr".to_owned()),
+        ),
+        (
+            "quinn.public.initial_rtt".to_owned(),
+            KnobValue::String("40ms".to_owned()),
+        ),
+        (
+            "quinn.public.receive_window".to_owned(),
+            KnobValue::String("bdp * 2".to_owned()),
+        ),
+        (
+            "quinn.public.stream_receive_window".to_owned(),
+            KnobValue::String("bdp * 2".to_owned()),
+        ),
+        (
+            "quinn.public.send_window".to_owned(),
+            KnobValue::String("bdp * 2".to_owned()),
+        ),
+        (
+            "quinn.public.max_concurrent_bidi_streams".to_owned(),
+            KnobValue::Int(256),
+        ),
+        ("quinn.public.initial_mtu".to_owned(), KnobValue::Int(1350)),
+        (
+            "quinn.public.mtu_discovery".to_owned(),
+            KnobValue::Bool(true),
+        ),
+        (
+            "quinn.public.keep_alive_interval".to_owned(),
+            KnobValue::String("10s".to_owned()),
+        ),
+        (
+            "quinn.public.max_idle_timeout".to_owned(),
+            KnobValue::String("30s".to_owned()),
+        ),
+        (
+            "quinn.public.ack_frequency".to_owned(),
+            KnobValue::Table(ack_tbl),
+        ),
+        ("quinn.public.endpoints".to_owned(), KnobValue::Int(2)),
+        ("h2.grpc.tcp_nodelay".to_owned(), KnobValue::Bool(true)),
+        ("h2.grpc.adaptive_window".to_owned(), KnobValue::Bool(false)),
+        (
+            "h2.grpc.initial_stream_window".to_owned(),
+            KnobValue::String("bdp * 2".to_owned()),
+        ),
+        (
+            "h2.grpc.initial_connection_window".to_owned(),
+            KnobValue::String("bdp * 4".to_owned()),
+        ),
+        (
+            "h2.grpc.max_concurrent_streams".to_owned(),
+            KnobValue::Int(128),
+        ),
+        (
+            "h2.grpc.max_frame_size".to_owned(),
+            KnobValue::String("64KiB".to_owned()),
+        ),
+        (
+            "h2.grpc.keepalive_interval".to_owned(),
+            KnobValue::String("20s".to_owned()),
+        ),
+        ("http1.rest.tcp_nodelay".to_owned(), KnobValue::Bool(true)),
+        (
+            "http1.rest.max_buf_size".to_owned(),
+            KnobValue::String("64KiB".to_owned()),
+        ),
+        (
+            "socket.quic_udp.recv_buffer".to_owned(),
+            KnobValue::String("bdp * 2".to_owned()),
+        ),
+        (
+            "socket.quic_udp.send_buffer".to_owned(),
+            KnobValue::String("bdp * 2".to_owned()),
+        ),
+        (
+            "socket.quic_udp.reuse_port".to_owned(),
+            KnobValue::Bool(true),
+        ),
+        (
+            "socket.quic_udp.tcp_nodelay".to_owned(),
+            KnobValue::Bool(true),
+        ),
+    ]);
+    let full_cleared = apply_knobs_to_profile(&pre_tuned_profile, &all_clear_knobs).unwrap();
+    assert!(full_cleared.profile.runtime["main"].when.is_empty());
+    assert!(full_cleared.profile.quinn["public"].when.is_empty());
+    assert!(full_cleared.profile.h2["grpc"].when.is_empty());
+    assert!(full_cleared.profile.http1["rest"].when.is_empty());
+    assert!(full_cleared.profile.socket["quic_udp"].when.is_empty());
+
+    // 3. Codex P1: `verify` mode MUST fail when required shard coverage is
+    //    missing (either `shards_observed < plan.min_shards_per_class` OR a
+    //    planned runner architecture shard is missing), even when `strict_shards`
+    //    is false and all statistical guards passed!
+    let verify_plan_3 = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "verify-cov-1".to_owned(),
+            shards: 3,
+            min_shards_per_class: 3,
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(profile_path.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let verify_plan_3_path = dir.join("verify-plan-3.json");
+    verify_plan_3.write_to_file(&verify_plan_3_path).unwrap();
+    let vdir_gap = dir.join("confirm-verify-gap");
+    fs::create_dir_all(&vdir_gap).unwrap();
+    let mut pass_exec = SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyPass);
+    let _ = run_confirm(
+        &harness,
+        &verify_plan_3,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(profile_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(vdir_gap.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut pass_exec,
+    )
+    .unwrap();
+
+    let mut cli_out = Vec::new();
+    let mut cli_err = Vec::new();
+    let gap_cli = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "emit",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            verify_plan_3_path.to_str().unwrap(),
+            "--mode",
+            "verify",
+            "--confirm-dir",
+            vdir_gap.to_str().unwrap(),
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--json",
+        ],
+        &mut cli_out,
+        &mut cli_err,
+    );
+    assert!(
+        matches!(gap_cli, Err(CliError::VerifyFailed { ref reason }) if reason.contains("missing confirm shard") && reason.contains("coverage gaps")),
+        "verify must fail on missing shards and coverage gaps: {gap_cli:?}"
+    );
+    let gap_report: EmitReport = serde_json::from_slice(&cli_out).unwrap();
+    assert!(!gap_report.overall_passed);
+    assert_eq!(
+        gap_report.per_class[&intel.class_id()].verdict,
+        ClassVerdict::InsufficientCoverage
+    );
+
+    // Sub-case 3b: `min_shards_per_class = 1` met on X64 (`Verified`), but
+    // planned `ARM64` shard is completely missing -> `overall_passed` MUST be false!
+    let verify_plan_dual = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "verify-cov-dual".to_owned(),
+            shards: 1,
+            min_shards_per_class: 1,
+            runners: vec!["ubuntu-24.04".to_owned(), "ubuntu-24.04-arm".to_owned()],
+            profile_path: Some(profile_path.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let vdir_dual = dir.join("confirm-verify-dual");
+    fs::create_dir_all(&vdir_dual).unwrap();
+    let _ = run_confirm(
+        &harness,
+        &verify_plan_dual,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(profile_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(vdir_dual.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut pass_exec,
+    )
+    .unwrap();
+    let mut dual_emit = EmitOptions::new(PipelineMode::Verify, "cov-svc");
+    dual_emit.confirm_dir = Some(vdir_dual);
+    dual_emit.profile_path = Some(profile_path.clone());
+    let dual_res = run_emit(&harness, &verify_plan_dual, &dual_emit).unwrap();
+    assert_eq!(
+        dual_res.report.per_class[&intel.class_id()].verdict,
+        ClassVerdict::Verified
+    );
+    assert!(!dual_res.report.missing_shards.is_empty());
+    assert!(
+        !dual_res.report.overall_passed,
+        "verify must fail overall_passed when an entire planned arch shard is missing"
+    );
+
+    // 4. Astra: Re-emitting a bundle into the same directory retires stale
+    //    class-specific `.conf` and `k8s-*.yaml` files while preserving unrelated files!
+    let retire_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "retire-run-1".to_owned(),
+            shards: 1,
+            confirm_shards: Some(2),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(profile_path.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+
+    let write_pair_file = |dir: &Path, shard_idx: usize, fp: &HostFingerprint, cc: &str| {
+        let fpath = dir.join(format!("confirm-{shard_idx}-X64.jsonl"));
+        let sid = format!("shard-{shard_idx}-X64");
+        let knobs = BTreeMap::from([(
+            "sysctl.net.ipv4.tcp_congestion_control".to_owned(),
+            KnobValue::String(cc.to_owned()),
+        )]);
+        for scen in ["lan", "cross_region"] {
+            for rep in 0..4usize {
+                let order = if rep % 2 == 0 {
+                    AbOrder::Ab
+                } else {
+                    AbOrder::Ba
+                };
+                let jitter = (rep as u64) * 10_000;
+                for regime in [
+                    Regime::Idle,
+                    Regime::Moderate,
+                    Regime::Peak,
+                    Regime::Overload,
+                ] {
+                    for (cid, is_base, p99, rec_knobs) in [
+                        (
+                            BASELINE_CANDIDATE_ID,
+                            true,
+                            20_000_000 + jitter,
+                            BTreeMap::new(),
+                        ),
+                        (
+                            "cand-cc",
+                            false,
+                            if regime == Regime::Peak {
+                                14_000_000 + jitter
+                            } else {
+                                20_000_000 + jitter
+                            },
+                            knobs.clone(),
+                        ),
+                    ] {
+                        append_trial_jsonl(
+                            &fpath,
+                            &TrialRecord {
+                                schema_version: TRIAL_SCHEMA_VERSION,
+                                run_id: retire_plan.run_id.clone(),
+                                shard_id: sid.clone(),
+                                candidate_id: cid.to_owned(),
+                                is_baseline: is_base,
+                                host_class: fp.class_id(),
+                                host_fingerprint: fp.clone(),
+                                scenario: scen.to_owned(),
+                                regime,
+                                pair_index: Some(rep),
+                                ab_order: Some(order),
+                                offered_rps: 5_000.0,
+                                goodput_rps: 5_000.0,
+                                error_rate: 0.0,
+                                latency: LatencyPercentiles {
+                                    p50_ns: p99 / 2,
+                                    p90_ns: p99 * 8 / 10,
+                                    p95_ns: p99 * 9 / 10,
+                                    p99_ns: p99,
+                                    p999_ns: p99 + 500_000,
+                                    max_ns: p99 + 1_000_000,
+                                },
+                                server_cpu_secs: Some(1.0),
+                                completed_requests: 10_000,
+                                server_netns: Some(clean_netns_delta(0, 0)),
+                                client_netns: Some(clean_netns_delta(0, 0)),
+                                knobs: rec_knobs,
+                                status: TrialStatus::Valid,
+                                timestamp_unix_ms: 1_700_000_000_000,
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+    };
+
+    let cdir_div = dir.join("confirm-retire-1");
+    let cdir_uni = dir.join("confirm-retire-2");
+    let bundle_dir = dir.join("bundle-retire");
+    fs::create_dir_all(&cdir_div).unwrap();
+    fs::create_dir_all(&cdir_uni).unwrap();
+    write_pair_file(&cdir_div, 0, &intel, "bbr");
+    write_pair_file(&cdir_div, 1, &amd, "cubic");
+
+    let mut emit_r1 = EmitOptions::new(PipelineMode::Tune, "retire-svc");
+    emit_r1.confirm_dir = Some(cdir_div);
+    emit_r1.profile_path = Some(profile_path.clone());
+    emit_r1.out_dir = Some(bundle_dir.clone());
+    let _ = run_emit(&harness, &retire_plan, &emit_r1).unwrap();
+
+    let intel_conf = bundle_dir.join(format!("sysctl/99-retire-svc.{}.conf", intel.class_id()));
+    let amd_conf = bundle_dir.join(format!("sysctl/99-retire-svc.{}.conf", amd.class_id()));
+    let intel_k8s = bundle_dir.join(format!("k8s-sysctls.{}.yaml", intel.class_id()));
+    let amd_k8s = bundle_dir.join(format!("k8s-sysctls.{}.yaml", amd.class_id()));
+    assert!(intel_conf.exists());
+    assert!(amd_conf.exists());
+    assert!(intel_k8s.exists());
+    assert!(amd_k8s.exists());
+
+    // Place unrelated files in `bundle_dir` and `bundle_dir/sysctl/` that MUST survive re-emit.
+    let unrelated_readme = bundle_dir.join("README.md");
+    let unrelated_other_svc = bundle_dir.join("sysctl/99-other-svc.conf");
+    fs::write(&unrelated_readme, "# keep me\n").unwrap();
+    fs::write(&unrelated_other_svc, "net.core.somaxconn = 4096\n").unwrap();
+
+    // Run 2: Both classes now converge on `bbr` (shared only -> class files disappear!).
+    write_pair_file(&cdir_uni, 0, &intel, "bbr");
+    write_pair_file(&cdir_uni, 1, &amd, "bbr");
+    let mut emit_r2 = EmitOptions::new(PipelineMode::Tune, "retire-svc");
+    emit_r2.confirm_dir = Some(cdir_uni);
+    emit_r2.profile_path = Some(profile_path);
+    emit_r2.out_dir = Some(bundle_dir.clone());
+    let _ = run_emit(&harness, &retire_plan, &emit_r2).unwrap();
+
+    assert!(
+        !intel_conf.exists() && !amd_conf.exists(),
+        "stale class-specific sysctl .conf files must be retired on re-emit"
+    );
+    assert!(
+        !intel_k8s.exists() && !amd_k8s.exists(),
+        "stale class-specific k8s YAML files must be retired on re-emit"
+    );
+    assert!(bundle_dir.join("sysctl/99-retire-svc.conf").exists());
+    assert_eq!(
+        fs::read_to_string(&unrelated_readme).unwrap(),
+        "# keep me\n"
+    );
+    assert!(unrelated_other_svc.exists());
 
     let _ = fs::remove_dir_all(&dir);
 }
