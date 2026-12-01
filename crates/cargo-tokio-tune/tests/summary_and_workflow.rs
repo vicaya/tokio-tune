@@ -2078,3 +2078,197 @@ fn verify_low_load_non_inferiority_accepts_moderate_improvement_and_rejects_nois
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn verify_peak_p99_respects_equivalence_margin_for_sub_margin_jitter() {
+    use cargo_tokio_tune::pipeline::{
+        COMMITTED_CANDIDATE_ID, EmitOptions, PlanOptions, build_plan, run_emit,
+    };
+    use tokio_tune_probe::TransportCountersDelta;
+
+    let root = repo_root();
+    let cfg_path = root.join("tuning/ref-server/tokio-tune.toml");
+    let profile_path = root.join("tuning/ref-server/profile.toml");
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let dir = temp_dir("peak-margin");
+
+    let plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            service: Some("ref-server".to_owned()),
+            run_id: "peak-margin-1".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            points: None,
+            seed: 0,
+            profile_path: Some(profile_path.clone()),
+            expected_connections: 1_000,
+            min_shards_per_class: 1,
+            top_k: 4,
+            confirm_replicates: 4,
+        },
+    )
+    .unwrap();
+
+    let clean_netns = || {
+        let mut deltas = BTreeMap::new();
+        for key in [
+            "UdpRcvbufErrors",
+            "UdpSndbufErrors",
+            "UdpInErrors",
+            "TcpRetransSegs",
+            "TcpInSegs",
+            "TcpOutSegs",
+        ] {
+            deltas.insert(key.to_owned(), 0);
+        }
+        Some(TransportCountersDelta {
+            before_netns_inode: Some("net:[1]".to_owned()),
+            after_netns_inode: Some("net:[1]".to_owned()),
+            netns_verified: true,
+            netns_mismatch: false,
+            deltas,
+            missing_counters: Vec::new(),
+            regressed_counters: Vec::new(),
+            parse_errors: Vec::new(),
+            complete: true,
+        })
+    };
+
+    let fp = fp_intel();
+
+    // Case 1: +30us (+1.4%) on 2.15ms LAN peak is strictly inside 350us margin -> passes.
+    let sub_dir = dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let sub_file = sub_dir.join("confirm-0-X64.jsonl");
+    for scen in ["lan", "cross_region"] {
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            for pair_idx in 0..4usize {
+                let (base_p99, cand_p99) = match (scen, regime) {
+                    ("lan", Regime::Peak) => (2_150_000, 2_180_000),
+                    ("cross_region", _) => (180_000_000, 120_000_000),
+                    _ => (2_150_000, 2_150_000),
+                };
+                let mut base = make_trial(
+                    "shard-0-X64",
+                    "baseline",
+                    true,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    base_p99,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                base.run_id = "peak-margin-1".to_owned();
+                base.server_netns = clean_netns();
+                base.client_netns = clean_netns();
+
+                let mut cand = make_trial(
+                    "shard-0-X64",
+                    COMMITTED_CANDIDATE_ID,
+                    false,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    cand_p99,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                cand.run_id = "peak-margin-1".to_owned();
+                cand.server_netns = clean_netns();
+                cand.client_netns = clean_netns();
+
+                append_trial_jsonl(&sub_file, &base).unwrap();
+                append_trial_jsonl(&sub_file, &cand).unwrap();
+            }
+        }
+    }
+    let mut sub_opts = EmitOptions::new(PipelineMode::Verify, "ref-server");
+    sub_opts.confirm_files = vec![sub_file];
+    sub_opts.profile_path = Some(profile_path.clone());
+    let sub_out = run_emit(&harness, &plan, &sub_opts).unwrap();
+    assert!(
+        sub_out.report.overall_passed,
+        "sub-margin +30us peak jitter must not fail verify:\n{}",
+        sub_out.report_markdown
+    );
+
+    // Case 2: +500us (+23%) on 2.15ms LAN peak exceeds 350us margin -> fails closed.
+    let reg_dir = dir.join("reg");
+    fs::create_dir_all(&reg_dir).unwrap();
+    let reg_file = reg_dir.join("confirm-0-X64.jsonl");
+    for scen in ["lan", "cross_region"] {
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            for pair_idx in 0..4usize {
+                let (base_p99, cand_p99) = match (scen, regime) {
+                    ("lan", Regime::Peak) => (2_150_000, 2_650_000),
+                    ("cross_region", _) => (180_000_000, 120_000_000),
+                    _ => (2_150_000, 2_150_000),
+                };
+                let mut base = make_trial(
+                    "shard-0-X64",
+                    "baseline",
+                    true,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    base_p99,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                base.run_id = "peak-margin-1".to_owned();
+                base.server_netns = clean_netns();
+                base.client_netns = clean_netns();
+
+                let mut cand = make_trial(
+                    "shard-0-X64",
+                    COMMITTED_CANDIDATE_ID,
+                    false,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    cand_p99,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                cand.run_id = "peak-margin-1".to_owned();
+                cand.server_netns = clean_netns();
+                cand.client_netns = clean_netns();
+
+                append_trial_jsonl(&reg_file, &base).unwrap();
+                append_trial_jsonl(&reg_file, &cand).unwrap();
+            }
+        }
+    }
+    let mut reg_opts = EmitOptions::new(PipelineMode::Verify, "ref-server");
+    reg_opts.confirm_files = vec![reg_file];
+    reg_opts.profile_path = Some(profile_path);
+    let reg_out = run_emit(&harness, &plan, &reg_opts).unwrap();
+    assert!(
+        !reg_out.report.overall_passed,
+        "above-margin peak p99 regression must fail verify"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

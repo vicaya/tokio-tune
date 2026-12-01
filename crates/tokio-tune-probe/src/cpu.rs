@@ -14,9 +14,9 @@ use crate::Error;
 /// not advertise `AT_CLKTCK`.
 pub const DEFAULT_CLK_TCK_HZ: u64 = 100;
 
-/// Per-thread cumulative context-switch counters read from
-/// `/proc/self/task/<tid>/status` and thread identity (`starttime`) from
-/// `/proc/self/task/<tid>/stat`.
+/// Per-thread cumulative context-switch and scheduler runtime counters read
+/// from `/proc/self/task/<tid>/{status,schedstat}` and thread identity
+/// (`starttime`) from `/proc/self/task/<tid>/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadContextSwitches {
     /// Kernel thread start time in clock ticks after boot (`starttime`, field
@@ -28,6 +28,11 @@ pub struct ThreadContextSwitches {
     pub voluntary: u64,
     /// Cumulative involuntary context switches for this OS thread.
     pub nonvoluntary: u64,
+    /// Cumulative CPU execution time for this OS thread in nanoseconds (field 1
+    /// of `/proc/self/task/<tid>/schedstat`, `se.sum_exec_runtime`), when
+    /// exposed by the kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_runtime_ns: Option<u64>,
 }
 
 /// Point-in-time process CPU and scheduling statistics.
@@ -106,7 +111,10 @@ pub struct ProcessCpuDelta {
     pub user_ns: u64,
     /// Process-wide kernel-mode CPU time consumed during the interval (nanoseconds).
     pub system_ns: u64,
-    /// Total process-wide CPU time (`user_ns + system_ns`, nanoseconds).
+    /// Total process-wide CPU time in nanoseconds. Uses nanosecond-resolution
+    /// per-thread `/proc/self/task/<tid>/schedstat` deltas when every thread is
+    /// identity-verified and no thread exited mid-interval, falling back to
+    /// `user_ns + system_ns` from `/proc/self/stat`.
     pub total_ns: u64,
     /// Wall-clock duration of the interval (nanoseconds).
     pub wall_elapsed_ns: u64,
@@ -160,19 +168,22 @@ impl ProcessCpuDelta {
                 before: before.system_ns,
                 after: after.system_ns,
             })?;
-        let total_ns = user_ns.saturating_add(system_ns);
-        let cpu_utilization_cores =
-            (wall_elapsed_ns > 0).then(|| total_ns as f64 / wall_elapsed_ns as f64);
+        let mut total_ns = user_ns.saturating_add(system_ns);
 
         let (
             voluntary_ctxt_switches_delta,
             nonvoluntary_ctxt_switches_delta,
             exited_threads_during_interval,
+            schedstat_total_ns,
         ) = if !before.thread_ctxt_switches.is_empty() && !after.thread_ctxt_switches.is_empty() {
             let mut vol_sum = 0u64;
             let mut nonvol_sum = 0u64;
             let mut exited = 0usize;
             let mut identity_verified = true;
+            let mut schedstat_ok = before.num_threads
+                == Some(before.thread_ctxt_switches.len() as u64)
+                && after.num_threads == Some(after.thread_ctxt_switches.len() as u64);
+            let mut schedstat_sum = 0u64;
             for (tid, after_sw) in &after.thread_ctxt_switches {
                 if let Some(before_sw) = before.thread_ctxt_switches.get(tid) {
                     match (before_sw.start_time_ticks, after_sw.start_time_ticks) {
@@ -195,6 +206,16 @@ impl ProcessCpuDelta {
                                 })?;
                             vol_sum = vol_sum.saturating_add(dv);
                             nonvol_sum = nonvol_sum.saturating_add(dnv);
+                            if schedstat_ok {
+                                if let (Some(b_ns), Some(a_ns)) =
+                                    (before_sw.exec_runtime_ns, after_sw.exec_runtime_ns)
+                                    && let Some(d_ns) = a_ns.checked_sub(b_ns)
+                                {
+                                    schedstat_sum = schedstat_sum.saturating_add(d_ns);
+                                } else {
+                                    schedstat_ok = false;
+                                }
+                            }
                         }
                         (Some(_), Some(_)) => {
                             // Linux reused `tid` for a different thread incarnation: treat the
@@ -202,6 +223,7 @@ impl ProcessCpuDelta {
                             // thread's switches to this interval without subtracting the dead
                             // thread's totals.
                             exited = exited.saturating_add(1);
+                            schedstat_ok = false;
                             vol_sum = vol_sum.saturating_add(after_sw.voluntary);
                             nonvol_sum = nonvol_sum.saturating_add(after_sw.nonvoluntary);
                         }
@@ -209,6 +231,7 @@ impl ProcessCpuDelta {
                             // Cannot verify whether `tid` is the same thread incarnation or a
                             // reused TID without `starttime` on both snapshots; fail closed.
                             identity_verified = false;
+                            schedstat_ok = false;
                             break;
                         }
                     }
@@ -216,6 +239,13 @@ impl ProcessCpuDelta {
                     // Thread spawned during the interval: all of its switches occurred in-window.
                     vol_sum = vol_sum.saturating_add(after_sw.voluntary);
                     nonvol_sum = nonvol_sum.saturating_add(after_sw.nonvoluntary);
+                    if schedstat_ok {
+                        if let Some(a_ns) = after_sw.exec_runtime_ns {
+                            schedstat_sum = schedstat_sum.saturating_add(a_ns);
+                        } else {
+                            schedstat_ok = false;
+                        }
+                    }
                 }
             }
             if identity_verified {
@@ -226,13 +256,30 @@ impl ProcessCpuDelta {
                         .filter(|tid| !after.thread_ctxt_switches.contains_key(*tid))
                         .count(),
                 );
-                (Some(vol_sum), Some(nonvol_sum), exited)
+                let high_res = (exited == 0 && schedstat_ok).then_some(schedstat_sum);
+                (Some(vol_sum), Some(nonvol_sum), exited, high_res)
             } else {
-                (None, None, 0)
+                (None, None, 0, None)
             }
         } else {
-            (None, None, 0)
+            (None, None, 0, None)
         };
+
+        if let Some(ns) = schedstat_total_ns {
+            let clk_tck = before.clk_tck_hz.min(after.clk_tck_hz).max(1);
+            let tick_ns = 1_000_000_000u64 / clk_tck;
+            // Reject per-thread runtime totals that either collapse a non-zero
+            // `/proc/self/stat` delta to zero or trail `/proc/self/stat` by more
+            // than 3 clock ticks (indicating ephemeral threads spawned, consumed
+            // CPU, and exited strictly between `before` and `after`).
+            let consistent_with_stat = (ns > 0 || total_ns == 0)
+                && ns.saturating_add(3u64.saturating_mul(tick_ns)) >= total_ns;
+            if consistent_with_stat {
+                total_ns = ns;
+            }
+        }
+        let cpu_utilization_cores =
+            (wall_elapsed_ns > 0).then(|| total_ns as f64 / wall_elapsed_ns as f64);
 
         let leader_voluntary_ctxt_switches_delta = match (
             before.leader_voluntary_ctxt_switches,
@@ -318,6 +365,50 @@ fn parse_stat_start_time_ticks(raw: &str) -> Option<u64> {
     after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
 }
 
+fn parse_proc_schedstat_exec_ns(raw: &str) -> Option<u64> {
+    let mut parts = raw.split_whitespace();
+    let exec_ns = parts.next()?.parse::<u64>().ok()?;
+    let wait_ns = parts.next()?.parse::<u64>().ok()?;
+    let pcount = parts.next()?.parse::<u64>().ok()?;
+    // Linux `proc_pid_schedstat` prints `"0 0 0\n"` when `sched_info_on()` is
+    // disabled (`kernel.sched_schedstats = 0` and `task_delayacct = 0`).
+    if exec_ns == 0 && wait_ns == 0 && pcount == 0 {
+        return None;
+    }
+    Some(exec_ns)
+}
+
+fn parse_proc_sched_exec_ns(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() != "se.sum_exec_runtime" {
+            continue;
+        }
+        let trimmed = val.trim();
+        if let Some((ms_str, frac_str)) = trimmed.split_once('.') {
+            if frac_str.is_empty() || !frac_str.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let ms = ms_str.parse::<u64>().ok()?;
+            let mut frac_ns = 0u64;
+            let mut digits = 0u32;
+            for ch in frac_str.chars().take(6) {
+                let d = ch.to_digit(10)?;
+                frac_ns = frac_ns * 10 + u64::from(d);
+                digits += 1;
+            }
+            for _ in digits..6 {
+                frac_ns *= 10;
+            }
+            return ms.checked_mul(1_000_000)?.checked_add(frac_ns);
+        }
+        return trimmed.parse::<u64>().ok()?.checked_mul(1_000_000);
+    }
+    None
+}
+
 fn read_thread_ctxt_switches(root: &Path) -> BTreeMap<u64, ThreadContextSwitches> {
     let mut out = BTreeMap::new();
     let Ok(entries) = fs::read_dir(root.join("proc/self/task")) else {
@@ -340,6 +431,14 @@ fn read_thread_ctxt_switches(root: &Path) -> BTreeMap<u64, ThreadContextSwitches
         let Ok(raw) = fs::read_to_string(entry.path().join("status")) else {
             continue;
         };
+        let exec_runtime_ns = fs::read_to_string(entry.path().join("schedstat"))
+            .ok()
+            .and_then(|s| parse_proc_schedstat_exec_ns(&s))
+            .or_else(|| {
+                fs::read_to_string(entry.path().join("sched"))
+                    .ok()
+                    .and_then(|s| parse_proc_sched_exec_ns(&s))
+            });
         let Ok(stat_after) = fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
@@ -354,6 +453,7 @@ fn read_thread_ctxt_switches(root: &Path) -> BTreeMap<u64, ThreadContextSwitches
                     start_time_ticks: Some(start_before),
                     voluntary,
                     nonvoluntary,
+                    exec_runtime_ns,
                 },
             );
         }

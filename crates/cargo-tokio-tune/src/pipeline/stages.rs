@@ -4807,7 +4807,12 @@ fn evaluate_paired_candidate(
             ),
             None => (None, None, None, false, false, None, None),
         };
-        if peak_worse {
+        let peak_regressed = peak_worse
+            && match (rank_base_peak, rank_cand_peak) {
+                (Some(b), Some(c)) => (c - b) > harness.objective.equivalence_margin.margin_ns(b),
+                _ => true,
+            };
+        if peak_regressed {
             scen_failures.push(format!(
                 "peak p99 statistically regressed in `{scen}` ({:+.2}%)",
                 peak_rel.unwrap_or(0.0) * 100.0
@@ -4823,13 +4828,17 @@ fn evaluate_paired_candidate(
         // the calibrated sustainable knee) while keeping its authentic measured
         // `goodput_rps`, latency, error_rate, and counters intact. Requires the
         // full configured `harness.objective.min_pairs`, healthy transport
-        // counters (§6.2 network-health guard), and per-shard consensus before
-        // using knee evidence for adoption, ranking, or regression gating.
+        // counters (§6.2 network-health guard), and strict shard majority when
+        // multiple shards confirmed `Peak` so a single compromised shard cannot
+        // fabricate optional `Regime::Knee` evidence to spoof adoption.
+        let peak_shard_count = group_pairs_by_shard(peak_pairs).len();
         let knee_pairs = cand_by_sr
             .get(&(scen.as_str(), Regime::Knee))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let knee_by_shard = group_pairs_by_shard(knee_pairs);
+        let knee_has_shard_majority =
+            peak_shard_count < 2 || knee_by_shard.len() * 2 > peak_shard_count;
         let effective_knee_pairs = if knee_by_shard.len() >= 3 {
             let max_shard_pairs = knee_by_shard.values().map(Vec::len).max().unwrap_or(0);
             knee_pairs.len().saturating_sub(max_shard_pairs)
@@ -4858,7 +4867,7 @@ fn evaluate_paired_candidate(
             knee_worse,
             rank_base_knee,
             rank_cand_knee,
-        ) = if effective_knee_pairs >= required_pairs {
+        ) = if knee_has_shard_majority && effective_knee_pairs >= required_pairs {
             match evaluate_paired_metric_with_shard_consensus(
                 knee_pairs,
                 true,
@@ -4879,7 +4888,12 @@ fn evaluate_paired_candidate(
             }
         } else {
             if !knee_pairs.is_empty() {
-                if effective_knee_pairs == knee_pairs.len() {
+                if !knee_has_shard_majority {
+                    eval_notes.push(format!(
+                        "ignored minority-shard knee evidence for `{candidate_id}` in `{scen}` ({}/{peak_shard_count} shards)",
+                        knee_by_shard.len()
+                    ));
+                } else if effective_knee_pairs == knee_pairs.len() {
                     eval_notes.push(format!(
                         "ignored undersampled knee evidence for `{candidate_id}` in `{scen}` ({effective_knee_pairs} < {required_pairs} required pairs)"
                     ));
