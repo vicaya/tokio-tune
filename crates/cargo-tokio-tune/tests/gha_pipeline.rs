@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use semver::Version;
-use tokio_tune::{ByteSize, HostFingerprint, Profile, ProfileSource, RuntimeFlavor};
+use tokio_tune::{
+    ByteSize, CongestionControl, HostFingerprint, Profile, ProfileSource, RuntimeFlavor,
+};
 use tokio_tune_probe::TransportCountersDelta;
 
 use cargo_tokio_tune::cli::{CliError, run_with_args};
@@ -19,9 +21,10 @@ use cargo_tokio_tune::pipeline::{
     DEFAULT_CONFIRM_REPLICATES, EmitOptions, EmitReport, ExploreOptions, FitOptions, FitResult,
     GhaRunner, GhaRunnerMetadata, PipelineError, PipelineMode, PlanManifest, PlanOptions,
     SearchDimension, SobolGenerator, TrialExecutor, TrialRequest, apply_knobs_to_profile,
-    baseline_defaults_profile, build_plan, flatten_search_space, infer_runner_arch,
-    map_unit_to_knob, normalize_runner_arch, run_confirm, run_emit, run_explore, run_fit,
-    sample_sobol_design, sha256_hex, synthesize_emitted_profile, validate_safe_identifier,
+    baseline_defaults_profile, baseline_defaults_profile_for_host, build_plan,
+    derive_trial_sysctls_for_profile, extract_profile_knobs_for_host, flatten_search_space,
+    infer_runner_arch, map_unit_to_knob, normalize_runner_arch, run_confirm, run_emit, run_explore,
+    run_fit, sample_sobol_design, sha256_hex, synthesize_emitted_profile, validate_safe_identifier,
 };
 use cargo_tokio_tune::provider::{
     CommandRunner, ExecOutput, ExecRequest, FileTransfer, NodeHandle, NodeRole, Provider,
@@ -188,6 +191,8 @@ enum SyntheticProfile {
     TuneMultiClass,
     /// Every non-baseline candidate improves peak p99 (-20%) on all host classes.
     TuneAlwaysImprove,
+    /// Non-baseline candidates show negligible noise-only difference -> KeepDefaults.
+    TuneNoImprovement,
     /// Committed profile passes all §6.2 guards and improves peak p99 (-20%).
     VerifyPass,
     /// Committed profile regresses peak p99 (+28%) and idle CPU (+22%), while
@@ -225,6 +230,7 @@ impl SyntheticExecutor {
             SyntheticProfile::TuneAlwaysImprove | SyntheticProfile::VerifyPass => {
                 (0.80, 1.002, 1.00, 1.12)
             }
+            SyntheticProfile::TuneNoImprovement => (1.001, 1.001, 1.00, 1.00),
             SyntheticProfile::VerifyRegress => {
                 if req.candidate_id == COMMITTED_CANDIDATE_ID {
                     (1.28, 1.08, 1.22, 0.82)
@@ -1044,20 +1050,23 @@ fn offline_e2e_tune_pipeline_multi_class_missing_shard_and_bundle_emission() {
         Some("abc1234")
     );
     // Resolving emitted profile against all 3 host classes succeeds cleanly,
-    // and ARM (which got KeepDefaults) retains the untouched base profile while
-    // Intel and AMD receive class-specific sysctl companions instead of leaking
-    // searched sysctls into the shared base 99-api-server.conf.
+    // and ARM (which got KeepDefaults) receives the measured untuned defaults
+    // (`baseline_defaults_profile`) rather than unconfirmed knobs from `--profile`,
+    // while Intel and AMD receive their exact confirmed configs + companions.
     let base_parsed = Profile::from_file(&base_profile_path).unwrap();
+    let defaults_expected = baseline_defaults_profile(&base_parsed, &harness);
     let arm_resolved = emitted_profile.resolve(&fp_arm()).unwrap();
-    let arm_base_resolved = base_parsed.resolve(&fp_arm()).unwrap();
+    let arm_defaults_resolved = defaults_expected.resolve(&fp_arm()).unwrap();
     assert_eq!(
         arm_resolved.runtime["main"].event_interval,
-        arm_base_resolved.runtime["main"].event_interval
+        arm_defaults_resolved.runtime["main"].event_interval
     );
+    assert_eq!(arm_resolved.runtime["main"].event_interval, None);
     assert_eq!(
         arm_resolved.quinn["public"].congestion,
-        arm_base_resolved.quinn["public"].congestion
+        arm_defaults_resolved.quinn["public"].congestion
     );
+    assert_eq!(arm_resolved.quinn["public"].congestion, None);
     let _ = emitted_profile.resolve(&fp_intel()).unwrap();
     let _ = emitted_profile.resolve(&fp_amd()).unwrap();
 
@@ -3005,14 +3014,14 @@ receive_window = "bdp"
     );
 
     let emitted1 = Profile::from_file(out1.join("profile.toml")).unwrap();
-    // Base sections remain untouched for ARM (`KeepDefaults`)!
+    // Base sections resolve to the measured untuned defaults for ARM (`KeepDefaults`)!
     assert_eq!(
         emitted1.resolve(&arm).unwrap().runtime["main"].event_interval,
-        Some(61)
+        None
     );
     assert_eq!(
         emitted1.resolve(&arm).unwrap().quinn["public"].congestion,
-        Some(tokio_tune::CongestionControl::Cubic)
+        None
     );
     // Adopting classes Intel & AMD both receive their exact-class overrides!
     for adopting in [&intel, &amd] {
@@ -7840,12 +7849,12 @@ fn round8_review_invariants_worker_page_size_service_hashing_and_shard_coverage(
         "rejected summary must explain insufficient independent confirm shard coverage: {:?}",
         cls_1.rejected
     );
-    // Base profile must NOT receive uncorroborated knob changes!
-    let base_parsed = Profile::from_file(&quic_prof_path).unwrap();
+    // Non-adopting class (`InsufficientCoverage`) must receive measured untuned
+    // defaults rather than uncorroborated knob changes or unconfirmed base knobs!
     let emitted_1 = cov_res_1.emitted_profile.as_ref().unwrap();
     assert_eq!(
         emitted_1.resolve(&intel).unwrap().runtime["main"].event_interval,
-        base_parsed.resolve(&intel).unwrap().runtime["main"].event_interval
+        None
     );
 
     // Now add shards 1 and 2 (reaching 3 independent corroborating shards >= 3):
@@ -8125,19 +8134,18 @@ fn round9_review_invariants_legacy_plan_hash_filter_and_explored_unconfirmed_cla
         r9_res.report.coverage_gaps
     );
 
-    // Emitted profile must leave AMD untouched at base defaults and NOT promote
-    // Intel's knobs into the unconditional base!
-    let base_parsed = Profile::from_file(&base_prof_path).unwrap();
+    // Emitted profile must leave unconfirmed AMD at the measured untuned defaults
+    // and NOT promote Intel's knobs (or unconfirmed base knobs) into the base!
     let emitted = r9_res.emitted_profile.as_ref().unwrap();
     assert_eq!(
         emitted.resolve(&amd).unwrap().runtime["main"].event_interval,
-        base_parsed.resolve(&amd).unwrap().runtime["main"].event_interval,
-        "unconfirmed AMD class must retain untouched base defaults"
+        None,
+        "unconfirmed AMD class must receive measured untuned defaults"
     );
     assert_eq!(
         emitted.resolve(&amd).unwrap().quinn["public"].congestion,
-        base_parsed.resolve(&amd).unwrap().quinn["public"].congestion,
-        "unconfirmed AMD class must not inherit Intel-only congestion control"
+        None,
+        "unconfirmed AMD class must not inherit Intel-only or unconfirmed congestion control"
     );
     let meta = emitted.meta.as_ref().unwrap();
     assert!(meta.classes.contains(&intel_class));
@@ -8851,6 +8859,726 @@ max_buf_size = "1MiB"
         matches!(knee_flood_err, Err(PipelineError::Integrity { ref reason }) if reason.contains("confirm_replicates")),
         "Regime::Knee flooding beyond confirm_replicates MUST fail closed with Integrity: {knee_flood_err:?}"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn round11_review_invariants_host_structural_baseline_measured_fallback_and_derived_companions() {
+    use cargo_tokio_tune::pipeline::default_base_profile_for_harness;
+    use tokio_tune::AckFrequencySetting;
+
+    let dir = temp_dir("round11-invariants");
+    let intel = fp_intel();
+    let arm = fp_arm();
+    let amd = fp_amd();
+    let intel_class = intel.class_id();
+    let arm_class = arm.class_id();
+    let amd_class = amd.class_id();
+
+    // -------------------------------------------------------------------------
+    // 1. Astra (4752919853): Host-conditional structural overrides
+    //    (`runtime.<n>.flavor` and `quinn.<n>.socket`) MUST be resolved against
+    //    the host fingerprint before stripping tuning knobs in baseline trials.
+    // -------------------------------------------------------------------------
+    let structural_toml = r#"
+schema_version = 2
+
+[network]
+target_rtt = "60ms"
+target_bandwidth = "1Gbit"
+
+[runtime.main]
+flavor = "multi_thread"
+event_interval = 61
+max_io_events_per_tick = 2048
+global_queue_interval = "auto"
+disable_lifo_slot = false
+max_blocking_threads = 512
+
+[[runtime.main.when]]
+match = { arch = "x86_64" }
+flavor = "current_thread"
+event_interval = 31
+
+[runtime.worker]
+flavor = "multi_thread"
+worker_threads = "cgroup"
+
+[socket.general]
+recv_buffer = "4MiB"
+send_buffer = "4MiB"
+reuse_port = true
+tcp_nodelay = false
+
+[socket.special]
+recv_buffer = "8MiB"
+send_buffer = "8MiB"
+
+[quinn.public]
+socket = "general"
+endpoints = 2
+congestion = "bbr"
+initial_rtt = "25ms"
+receive_window = "bdp * 2"
+stream_receive_window = "bdp"
+send_window = "bdp * 2"
+max_concurrent_bidi_streams = 200
+initial_mtu = 1400
+mtu_discovery = true
+keep_alive_interval = "15s"
+max_idle_timeout = "60s"
+ack_frequency = "off"
+
+[[quinn.public.when]]
+match = { arch = "x86_64" }
+socket = "special"
+congestion = "cubic"
+ack_frequency = { ack_eliciting_threshold = 4, max_ack_delay = "5ms" }
+
+[h2.grpc]
+tcp_nodelay = true
+adaptive_window = true
+initial_stream_window = "1MiB"
+initial_connection_window = "4MiB"
+max_concurrent_streams = 512
+max_frame_size = "32KiB"
+keepalive_interval = "30s"
+
+[http1.rest]
+tcp_nodelay = true
+max_buf_size = "64KiB"
+"#;
+    let structural_path = dir.join("structural-profile.toml");
+    fs::write(&structural_path, structural_toml).unwrap();
+    let structural_prof = Profile::from_file(&structural_path).unwrap();
+
+    let cfg_toml = r#"
+[target]
+run = "./bin/api --http 0.0.0.0:8080"
+ready = { tcp = "127.0.0.1:8080" }
+server_cpus = "half"
+
+[[workload]]
+name = "rest-get"
+driver = "http1"
+weight = 1.0
+path = "/items/1"
+
+[[scenario]]
+name = "lan"
+netem = { delay = "2ms", rate = "1gbit" }
+
+[slo]
+p99 = "50ms"
+max_error_rate = "1%"
+
+[objective]
+equivalence_margin = { rel = "3%", abs = "50us" }
+cpu_guard_idle = 1.05
+aggregate = "minimax_regret"
+alpha = 0.05
+min_pairs = 4
+
+[space.tokio.main]
+event_interval = [31, 61]
+
+[space.quinn.public]
+receive_window = ["4MiB", "32MiB"]
+send_window = ["4MiB", "32MiB"]
+"#;
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, cfg_toml).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+
+    // 1a. Multi-host `baseline_defaults_profile` preserves ONLY structural `when` rules
+    //     and strips all tuning knobs.
+    let multi_defaults = baseline_defaults_profile(&structural_prof, &harness);
+    assert_eq!(multi_defaults.runtime["main"].event_interval, None);
+    assert_eq!(
+        multi_defaults.runtime["main"].flavor,
+        Some(RuntimeFlavor::MultiThread)
+    );
+    assert_eq!(multi_defaults.runtime["main"].when.len(), 1);
+    assert_eq!(
+        multi_defaults.runtime["main"].when[0].flavor,
+        Some(RuntimeFlavor::CurrentThread)
+    );
+    assert_eq!(multi_defaults.runtime["main"].when[0].event_interval, None);
+    assert_eq!(
+        multi_defaults.quinn["public"].socket.as_deref(),
+        Some("general")
+    );
+    assert_eq!(multi_defaults.quinn["public"].congestion, None);
+    assert_eq!(multi_defaults.quinn["public"].when.len(), 1);
+    assert_eq!(
+        multi_defaults.quinn["public"].when[0].socket.as_deref(),
+        Some("special")
+    );
+    assert_eq!(multi_defaults.quinn["public"].when[0].congestion, None);
+    assert!(multi_defaults.socket.contains_key("special"));
+    assert_eq!(multi_defaults.socket["special"].recv_buffer, None);
+
+    // 1b. Host-specific `baseline_defaults_profile_for_host` resolves structural
+    //     flavor/socket per host and flattens `when = []`.
+    let intel_base =
+        baseline_defaults_profile_for_host(&structural_prof, &harness, &intel).unwrap();
+    assert_eq!(
+        intel_base.runtime["main"].flavor,
+        Some(RuntimeFlavor::CurrentThread)
+    );
+    assert!(intel_base.runtime["main"].when.is_empty());
+    assert_eq!(intel_base.runtime["main"].event_interval, None);
+    assert_eq!(
+        intel_base.quinn["public"].socket.as_deref(),
+        Some("special")
+    );
+    assert!(intel_base.quinn["public"].when.is_empty());
+    assert_eq!(intel_base.quinn["public"].congestion, None);
+
+    let arm_base = baseline_defaults_profile_for_host(&structural_prof, &harness, &arm).unwrap();
+    assert_eq!(
+        arm_base.runtime["main"].flavor,
+        Some(RuntimeFlavor::MultiThread)
+    );
+    assert!(arm_base.runtime["main"].when.is_empty());
+    assert_eq!(arm_base.quinn["public"].socket.as_deref(), Some("general"));
+    assert!(arm_base.quinn["public"].when.is_empty());
+
+    // Verify `extract_profile_knobs_for_host` faithfully captures all non-None tuning
+    // knobs across both hosts (including `ack_frequency = "off"` on ARM and Enabled on Intel).
+    let intel_extracted = extract_profile_knobs_for_host(&structural_prof, &intel).unwrap();
+    assert_eq!(
+        intel_extracted.get("tokio.main.event_interval"),
+        Some(&KnobValue::Int(31))
+    );
+    assert_eq!(
+        intel_extracted.get("quinn.public.congestion"),
+        Some(&KnobValue::String("cubic".to_owned()))
+    );
+    assert!(matches!(
+        intel_extracted.get("quinn.public.ack_frequency"),
+        Some(KnobValue::Table(_))
+    ));
+    let arm_extracted = extract_profile_knobs_for_host(&structural_prof, &arm).unwrap();
+    assert_eq!(
+        arm_extracted.get("tokio.main.event_interval"),
+        Some(&KnobValue::Int(61))
+    );
+    assert_eq!(
+        arm_extracted.get("quinn.public.congestion"),
+        Some(&KnobValue::String("bbr".to_owned()))
+    );
+    assert_eq!(
+        arm_extracted.get("quinn.public.ack_frequency"),
+        Some(&KnobValue::String("off".to_owned()))
+    );
+
+    // 1c. Live `run_confirm` in Verify mode with `measure_knee = true` passes
+    //     host-resolved structural baseline profiles on every baseline TrialRequest.
+    struct CaptureBaselineExec {
+        inner: SyntheticExecutor,
+        baseline_profiles: Vec<(Regime, Option<Profile>)>,
+    }
+    impl TrialExecutor for CaptureBaselineExec {
+        fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
+            self.inner.fingerprint()
+        }
+        fn page_size_bytes(&self) -> Option<u64> {
+            self.inner.page_size_bytes()
+        }
+        fn execute_trial(
+            &mut self,
+            h: &HarnessConfig,
+            req: &TrialRequest,
+        ) -> Result<TrialRecord, PipelineError> {
+            if req.is_baseline {
+                self.baseline_profiles
+                    .push((req.regime, req.profile.clone()));
+            }
+            self.inner.execute_trial(h, req)
+        }
+    }
+
+    let verify_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r11-structural-verify".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(structural_path.clone()),
+            min_shards_per_class: 1,
+            confirm_replicates: 1,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let mut cap_x64 = CaptureBaselineExec {
+        inner: SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyPass),
+        baseline_profiles: Vec::new(),
+    };
+    let _ = run_confirm(
+        &harness,
+        &verify_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 1,
+            profile_path: Some(structural_path.clone()),
+            initial_rate_rps: 500.0,
+            max_rate_rps: 2_000.0,
+            measure_knee: true,
+            ..ConfirmOptions::default()
+        },
+        &mut cap_x64,
+    )
+    .unwrap();
+    assert!(!cap_x64.baseline_profiles.is_empty());
+    assert!(
+        cap_x64
+            .baseline_profiles
+            .iter()
+            .any(|(r, _)| *r == Regime::Knee)
+    );
+    for (regime, prof_opt) in &cap_x64.baseline_profiles {
+        let p = prof_opt
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing baseline profile for {regime:?}"));
+        assert_eq!(
+            p.runtime["main"].flavor,
+            Some(RuntimeFlavor::CurrentThread),
+            "x86_64 baseline ({regime:?}) must resolve host-specific CurrentThread flavor"
+        );
+        assert_eq!(
+            p.quinn["public"].socket.as_deref(),
+            Some("special"),
+            "x86_64 baseline ({regime:?}) must resolve host-specific `special` socket"
+        );
+        assert_eq!(p.runtime["main"].event_interval, None);
+        assert_eq!(p.quinn["public"].congestion, None);
+        assert!(p.runtime["main"].when.is_empty());
+        assert!(p.quinn["public"].when.is_empty());
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Codex Code P1 (4752886813): Non-adopting (`KeepDefaults`) classes MUST
+    //    emit measured untuned defaults rather than unconfirmed `--profile` knobs,
+    //    while adopting classes reproduce their exact confirmed configuration.
+    // -------------------------------------------------------------------------
+    let p1_base_toml = r#"
+schema_version = 2
+
+[network]
+target_rtt = "60ms"
+target_bandwidth = "1Gbit"
+
+[runtime.main]
+flavor = "multi_thread"
+event_interval = 61
+max_io_events_per_tick = 2048
+
+[socket.quic_public]
+recv_buffer = "8MiB"
+
+[quinn.public]
+socket = "quic_public"
+congestion = "bbr"
+ack_frequency = "off"
+
+[h2.grpc]
+max_concurrent_streams = 512
+"#;
+    let p1_base_path = dir.join("p1-tuned-base.toml");
+    fs::write(&p1_base_path, p1_base_toml).unwrap();
+
+    let p1_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r11-p1-fallback".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned(), "ubuntu-24.04-arm".to_owned()],
+            points: Some(2),
+            seed: 5,
+            profile_path: Some(p1_base_path.clone()),
+            min_shards_per_class: 1,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let p1_explore = dir.join("p1-explore");
+    let p1_confirm = dir.join("p1-confirm");
+    let p1_out = dir.join("p1-out");
+    fs::create_dir_all(&p1_explore).unwrap();
+    fs::create_dir_all(&p1_confirm).unwrap();
+
+    // `TuneMultiClass` gives ARM negligible noise-only difference -> KeepDefaults,
+    // while Intel with `TuneAlwaysImprove` strongly adopts!
+    for (fp, arch, syn_prof) in [
+        (&intel, "X64", SyntheticProfile::TuneAlwaysImprove),
+        (&arm, "ARM64", SyntheticProfile::TuneMultiClass),
+    ] {
+        let mut ex = SyntheticExecutor::new(fp.clone(), syn_prof);
+        run_explore(
+            &harness,
+            &p1_plan,
+            &ExploreOptions {
+                shard: 0,
+                runner_arch: arch.to_owned(),
+                base_profile: Some(p1_base_path.clone()),
+                fixed_knee_rps: BTreeMap::from([("lan".to_owned(), 10_000.0)]),
+                out_path: Some(p1_explore.join(format!("trials-0-{arch}.jsonl"))),
+                ..ExploreOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+    let p1_fit = run_fit(
+        &harness,
+        &p1_plan,
+        &FitOptions {
+            trials_dir: Some(p1_explore),
+            top_k: Some(1),
+            ..FitOptions::default()
+        },
+    )
+    .unwrap();
+    let p1_fit_path = dir.join("p1-fit.json");
+    p1_fit.write_to_file(&p1_fit_path).unwrap();
+
+    for (fp, arch, syn_prof) in [
+        (&intel, "X64", SyntheticProfile::TuneAlwaysImprove),
+        (&arm, "ARM64", SyntheticProfile::TuneMultiClass),
+    ] {
+        let mut ex = SyntheticExecutor::new(fp.clone(), syn_prof);
+        run_confirm(
+            &harness,
+            &p1_plan,
+            Some(&p1_fit),
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: arch.to_owned(),
+                replicates: 4,
+                profile_path: Some(p1_base_path.clone()),
+                fixed_knee_rps: BTreeMap::from([("lan".to_owned(), 10_000.0)]),
+                out_path: Some(p1_confirm.join(format!("confirm-0-{arch}.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+
+    let mut p1_emit_opts = EmitOptions::new(PipelineMode::Tune, "api-r11-p1");
+    p1_emit_opts.confirm_dir = Some(p1_confirm.clone());
+    p1_emit_opts.fit_path = Some(p1_fit_path.clone());
+    p1_emit_opts.profile_path = Some(p1_base_path.clone());
+    p1_emit_opts.out_dir = Some(p1_out.clone());
+    let p1_res = run_emit(&harness, &p1_plan, &p1_emit_opts).unwrap();
+    assert_eq!(
+        p1_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::Adopt
+    );
+    assert_eq!(
+        p1_res.report.per_class[&arm_class].verdict,
+        ClassVerdict::KeepDefaults
+    );
+
+    let emitted = p1_res.emitted_profile.as_ref().unwrap();
+    // ARM (KeepDefaults) MUST resolve to measured untuned defaults (None for every tuning knob),
+    // while retaining structural wiring (`flavor = MultiThread`, `socket = "quic_public"`).
+    let arm_resolved = emitted.resolve(&arm).unwrap();
+    assert_eq!(
+        arm_resolved.runtime["main"].flavor,
+        RuntimeFlavor::MultiThread
+    );
+    assert_eq!(arm_resolved.runtime["main"].event_interval, None);
+    assert_eq!(arm_resolved.runtime["main"].max_io_events_per_tick, None);
+    assert_eq!(
+        arm_resolved.quinn["public"].socket.as_deref(),
+        Some("quic_public")
+    );
+    assert_eq!(arm_resolved.quinn["public"].congestion, None);
+    assert_eq!(arm_resolved.quinn["public"].ack_frequency, None);
+    assert_eq!(arm_resolved.socket["quic_public"].recv_buffer, None);
+    assert_eq!(arm_resolved.h2["grpc"].max_concurrent_streams, None);
+
+    // Intel (Adopt) MUST reproduce its exact confirmed configuration (both searched
+    // winning knobs and unsearched active base settings).
+    let intel_resolved = emitted.resolve(&intel).unwrap();
+    let intel_win_knobs = &p1_fit.per_class[&intel_class].top_k[0].candidate.knobs;
+    let expected_intel_ei = match intel_win_knobs["tokio.main.event_interval"] {
+        KnobValue::Int(v) => u32::try_from(v).unwrap(),
+        ref other => panic!("unexpected event_interval: {other:?}"),
+    };
+    assert_eq!(
+        intel_resolved.runtime["main"].event_interval,
+        Some(expected_intel_ei)
+    );
+    assert_eq!(
+        intel_resolved.runtime["main"].max_io_events_per_tick,
+        Some(2048)
+    );
+    assert_eq!(
+        intel_resolved.quinn["public"].congestion,
+        Some(CongestionControl::Bbr)
+    );
+    assert_eq!(intel_resolved.quinn["public"].ack_frequency, None);
+    assert!(
+        emitted.quinn["public"]
+            .when
+            .iter()
+            .any(|ov| ov.ack_frequency == Some(AckFrequencySetting::Off)),
+        "Intel adopting class should preserve explicit `ack_frequency = \"off\"` in emitted when rule"
+    );
+    assert_eq!(
+        intel_resolved.socket["quic_public"]
+            .recv_buffer
+            .as_ref()
+            .map(|r| r.value.effective),
+        Some(8 * 1024 * 1024)
+    );
+    assert_eq!(intel_resolved.h2["grpc"].max_concurrent_streams, Some(512));
+
+    // Also test ALL classes receiving KeepDefaults -> emitted profile resolves to untuned defaults everywhere.
+    let p1_all_keep_confirm = dir.join("p1-all-keep-confirm");
+    fs::create_dir_all(&p1_all_keep_confirm).unwrap();
+    for (fp, arch) in [(&intel, "X64"), (&arm, "ARM64")] {
+        let mut ex = SyntheticExecutor::new(fp.clone(), SyntheticProfile::TuneNoImprovement);
+        run_confirm(
+            &harness,
+            &p1_plan,
+            Some(&p1_fit),
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: arch.to_owned(),
+                replicates: 4,
+                profile_path: Some(p1_base_path.clone()),
+                fixed_knee_rps: BTreeMap::from([("lan".to_owned(), 10_000.0)]),
+                out_path: Some(p1_all_keep_confirm.join(format!("confirm-0-{arch}.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+    let mut p1_all_keep_opts = EmitOptions::new(PipelineMode::Tune, "api-r11-allkeep");
+    p1_all_keep_opts.confirm_dir = Some(p1_all_keep_confirm);
+    p1_all_keep_opts.fit_path = Some(p1_fit_path);
+    p1_all_keep_opts.profile_path = Some(p1_base_path);
+    let p1_all_keep_res = run_emit(&harness, &p1_plan, &p1_all_keep_opts).unwrap();
+    assert_eq!(
+        p1_all_keep_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::KeepDefaults
+    );
+    assert_eq!(
+        p1_all_keep_res.report.per_class[&arm_class].verdict,
+        ClassVerdict::KeepDefaults
+    );
+    let all_keep_prof = p1_all_keep_res.emitted_profile.as_ref().unwrap();
+    for fp in [&intel, &arm] {
+        let resolved = all_keep_prof.resolve(fp).unwrap();
+        assert_eq!(resolved.runtime["main"].event_interval, None);
+        assert_eq!(resolved.runtime["main"].max_io_events_per_tick, None);
+        assert_eq!(resolved.quinn["public"].congestion, None);
+        assert_eq!(resolved.socket["quic_public"].recv_buffer, None);
+        assert_eq!(resolved.h2["grpc"].max_concurrent_streams, None);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Codex Code P2 (4752886832): When two adopting classes share the same
+    //    page size and identical searched sysctls, differing derived sysctls
+    //    (e.g. `net.ipv4.udp_mem` from differing adopted `receive_window`/`send_window`)
+    //    MUST trigger a dedicated `sysctl/99-<svc>.<class>.conf` companion!
+    // -------------------------------------------------------------------------
+    let mut p2_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r11-p2-derived".to_owned(),
+            shards: 2,
+            confirm_shards: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            points: Some(4),
+            seed: 17,
+            min_shards_per_class: 1,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+
+    let big_knobs = BTreeMap::from([
+        ("tokio.main.event_interval".to_owned(), KnobValue::Int(31)),
+        (
+            "quinn.public.receive_window".to_owned(),
+            KnobValue::String("32MiB".to_owned()),
+        ),
+        (
+            "quinn.public.send_window".to_owned(),
+            KnobValue::String("32MiB".to_owned()),
+        ),
+    ]);
+    let small_knobs = BTreeMap::from([
+        ("tokio.main.event_interval".to_owned(), KnobValue::Int(31)),
+        (
+            "quinn.public.receive_window".to_owned(),
+            KnobValue::String("4MiB".to_owned()),
+        ),
+        (
+            "quinn.public.send_window".to_owned(),
+            KnobValue::String("4MiB".to_owned()),
+        ),
+    ]);
+    let p2_fit_path = dir.join("p2-fit.json");
+    authorize_synthetic_candidates(
+        &mut p2_plan,
+        &p2_fit_path,
+        &[
+            (&intel, "cand-r11-big", &big_knobs),
+            (&amd, "cand-r11-small", &small_knobs),
+        ],
+    );
+    let p2_fit = FitResult::from_file(&p2_fit_path).unwrap();
+
+    let p2_confirm = dir.join("p2-confirm");
+    let p2_out = dir.join("p2-out");
+    fs::create_dir_all(&p2_confirm).unwrap();
+
+    // Shard 0 -> Intel (4 KiB page size, adopts 32MiB windows);
+    // Shard 1 -> AMD (4 KiB page size, adopts 4MiB windows).
+    for (shard, fp) in [(0usize, &intel), (1usize, &amd)] {
+        let mut ex = SyntheticExecutor::new(fp.clone(), SyntheticProfile::TuneAlwaysImprove)
+            .with_page_size(4096);
+        run_confirm(
+            &harness,
+            &p2_plan,
+            Some(&p2_fit),
+            &ConfirmOptions {
+                shard,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                fixed_knee_rps: BTreeMap::from([("lan".to_owned(), 10_000.0)]),
+                out_path: Some(p2_confirm.join(format!("confirm-{shard}-X64.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+
+    let mut p2_emit_opts = EmitOptions::new(PipelineMode::Tune, "api-r11-p2");
+    p2_emit_opts.confirm_dir = Some(p2_confirm);
+    p2_emit_opts.fit_path = Some(p2_fit_path);
+    p2_emit_opts.out_dir = Some(p2_out.clone());
+    let p2_res = run_emit(&harness, &p2_plan, &p2_emit_opts).unwrap();
+    assert_eq!(
+        p2_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::Adopt
+    );
+    assert_eq!(
+        p2_res.report.per_class[&amd_class].verdict,
+        ClassVerdict::Adopt
+    );
+
+    let amd_companion_rel = format!("sysctl/99-api-r11-p2.{amd_class}.conf");
+    assert!(
+        p2_res
+            .report
+            .written_files
+            .iter()
+            .any(|f| f.ends_with(&amd_companion_rel)),
+        "AMD class with smaller derived `net.ipv4.udp_mem` MUST get its own companion `{amd_companion_rel}` even with matching 4 KiB page size and empty searched sysctls; written={:?}",
+        p2_res.report.written_files
+    );
+
+    // Confirm the companion's `net.ipv4.udp_mem` matches AMD's exact confirmed trial derivation,
+    // and is strictly different from the merged base `sysctl/99-api-r11-p2.conf` (Intel's 32MiB ceiling).
+    let base_conf = fs::read_to_string(p2_out.join("sysctl/99-api-r11-p2.conf")).unwrap();
+    let amd_conf = fs::read_to_string(p2_out.join(&amd_companion_rel)).unwrap();
+    let base_udp_line = base_conf
+        .lines()
+        .find(|l| l.starts_with("net.ipv4.udp_mem"))
+        .expect("base conf must contain net.ipv4.udp_mem");
+    let amd_udp_line = amd_conf
+        .lines()
+        .find(|l| l.starts_with("net.ipv4.udp_mem"))
+        .expect("AMD companion conf must contain net.ipv4.udp_mem");
+    assert_ne!(
+        base_udp_line, amd_udp_line,
+        "AMD companion net.ipv4.udp_mem must differ from Intel's merged base threshold"
+    );
+
+    let default_base = default_base_profile_for_harness(&harness);
+    let amd_mat = apply_knobs_to_profile(&default_base, &small_knobs).unwrap();
+    let expected_amd_derived = derive_trial_sysctls_for_profile(
+        &amd_mat.profile,
+        &amd,
+        Some(4096),
+        DEFAULT_EXPECTED_CONNECTIONS,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let expected_amd_udp = &expected_amd_derived["net.ipv4.udp_mem"];
+    assert!(
+        amd_udp_line.ends_with(expected_amd_udp),
+        "AMD companion `{amd_udp_line}` must match AMD's confirmed derived `net.ipv4.udp_mem = {expected_amd_udp}`"
+    );
+
+    // 4. Verify `synthesize_emitted_profile` never promotes `worker_threads` into a
+    //    `current_thread` base section (and preserves resolved `multi_thread` flavor
+    //    on the host-class `when` override so Schema v2 validation succeeds).
+    let ct_base_toml = r#"
+schema_version = 2
+
+[runtime.main]
+flavor = "current_thread"
+
+[[runtime.main.when]]
+match = { arch = "x86_64" }
+flavor = "multi_thread"
+worker_threads = "cgroup"
+"#;
+    let ct_base_path = dir.join("ct-base.toml");
+    fs::write(&ct_base_path, ct_base_toml).unwrap();
+    let ct_prof = Profile::from_file(&ct_base_path).unwrap();
+    let ct_defaults = baseline_defaults_profile(&ct_prof, &harness);
+    let intel_ct_knobs = extract_profile_knobs_for_host(&ct_prof, &intel).unwrap();
+    let synth_ct = synthesize_emitted_profile(
+        &ct_defaults,
+        &BTreeMap::from([(intel_class, (intel.clone(), intel_ct_knobs))]),
+        true,
+        tokio_tune::Meta::default(),
+    )
+    .unwrap();
+    assert_eq!(synth_ct.runtime["main"].worker_threads, None);
+    let ct_intel_res = synth_ct.resolve(&intel).unwrap();
+    assert_eq!(
+        ct_intel_res.runtime["main"].flavor,
+        RuntimeFlavor::MultiThread
+    );
+    assert_eq!(
+        ct_intel_res.runtime["main"]
+            .worker_threads
+            .as_ref()
+            .map(|w| w.expr.as_str()),
+        Some("cgroup")
+    );
+    let ct_arm_res = synth_ct.resolve(&arm).unwrap();
+    assert_eq!(
+        ct_arm_res.runtime["main"].flavor,
+        RuntimeFlavor::CurrentThread
+    );
+    assert_eq!(ct_arm_res.runtime["main"].worker_threads, None);
 
     let _ = fs::remove_dir_all(&dir);
 }

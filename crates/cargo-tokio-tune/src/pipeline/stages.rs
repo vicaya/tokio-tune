@@ -11,15 +11,16 @@ use std::time::Duration;
 use semver::Version;
 use tokio_tune::{
     Bandwidth, DurationSpec, H2Config, HostFingerprint, Http1Config, Meta, NetworkEnvelope,
-    Profile, QuinnConfig, RuntimeConfig, SUPPORTED_SCHEMA_VERSION, SocketConfig,
+    Profile, QuinnConfig, QuinnOverride, RuntimeConfig, RuntimeOverride, SUPPORTED_SCHEMA_VERSION,
+    SocketConfig,
 };
 use tokio_tune_probe::TransportCountersDelta;
 
 use crate::harness_config::{HarnessConfig, KnobValue, ScenarioConfig};
 use crate::netns_runner::{DEFAULT_ENDPOINT_QDISC, validate_qdisc_name};
 use crate::pipeline::sobol::{
-    ALLOWED_SEARCHED_SYSCTLS, apply_knobs_to_profile, sample_sobol_design, sha256_hex,
-    synthesize_emitted_profile,
+    ALLOWED_SEARCHED_SYSCTLS, apply_knobs_to_profile, extract_profile_knobs_for_host,
+    sample_sobol_design, sha256_hex, synthesize_emitted_profile,
 };
 use crate::pipeline::{
     BASELINE_CANDIDATE_ID, COMMITTED_CANDIDATE_ID, CandidateFitScore, CandidateSpec,
@@ -385,7 +386,7 @@ pub fn default_base_profile_for_harness(harness: &HarnessConfig) -> Profile {
 }
 
 /// Materialize an explicit untuned defaults Schema v2 [`Profile`] for baseline
-/// calibration and measurement trials.
+/// calibration, measurement trials, and non-adopting `emit` fallbacks.
 ///
 /// Services using `#[tokio_tune::main]` (with or without `embed = "..."`) or
 /// `Profile::discover(...)` unconditionally require a valid profile via
@@ -395,17 +396,34 @@ pub fn default_base_profile_for_harness(harness: &HarnessConfig) -> Profile {
 /// defaults. This helper emits every section expected by `template` and
 /// `harness.space` (falling back to `[runtime.main]` if no runtime sections are
 /// declared), preserving only non-tunable structural wiring (`runtime.<n>.flavor`
-/// and `quinn.<n>.socket`) while clearing every tuning knob and stripping all
-/// `[[...when]]` overrides.
+/// and `quinn.<n>.socket`, including any host-conditional `when` rules that
+/// select `flavor` or `socket`) while clearing every tuning knob and stripping
+/// all non-structural `[[...when]]` overrides.
 #[must_use]
 pub fn baseline_defaults_profile(template: &Profile, harness: &HarnessConfig) -> Profile {
     let fallback = default_base_profile_for_harness(harness);
     let mut runtime = BTreeMap::new();
     for (name, rt) in &template.runtime {
+        let structural_when = rt
+            .when
+            .iter()
+            .filter(|ov| ov.flavor.is_some())
+            .map(|ov| RuntimeOverride {
+                host_match: ov.host_match.clone(),
+                flavor: ov.flavor,
+                worker_threads: None,
+                max_blocking_threads: None,
+                event_interval: None,
+                global_queue_interval: None,
+                max_io_events_per_tick: None,
+                disable_lifo_slot: None,
+            })
+            .collect();
         runtime.insert(
             name.clone(),
             RuntimeConfig {
                 flavor: rt.flavor,
+                when: structural_when,
                 ..RuntimeConfig::default()
             },
         );
@@ -427,17 +445,40 @@ pub fn baseline_defaults_profile(template: &Profile, harness: &HarnessConfig) ->
 
     let mut quinn = BTreeMap::new();
     for (name, q) in &template.quinn {
-        let structural_socket = q
-            .socket
-            .clone()
-            .or_else(|| q.when.iter().find_map(|ov| ov.socket.clone()));
-        if let Some(ref sock_name) = structural_socket {
+        if let Some(ref sock_name) = q.socket {
             socket.entry(sock_name.clone()).or_default();
         }
+        let structural_when = q
+            .when
+            .iter()
+            .filter(|ov| ov.socket.is_some())
+            .map(|ov| {
+                if let Some(ref sock_name) = ov.socket {
+                    socket.entry(sock_name.clone()).or_default();
+                }
+                QuinnOverride {
+                    host_match: ov.host_match.clone(),
+                    socket: ov.socket.clone(),
+                    endpoints: None,
+                    congestion: None,
+                    initial_rtt: None,
+                    receive_window: None,
+                    stream_receive_window: None,
+                    send_window: None,
+                    max_concurrent_bidi_streams: None,
+                    initial_mtu: None,
+                    mtu_discovery: None,
+                    keep_alive_interval: None,
+                    max_idle_timeout: None,
+                    ack_frequency: None,
+                }
+            })
+            .collect();
         quinn.insert(
             name.clone(),
             QuinnConfig {
-                socket: structural_socket,
+                socket: q.socket.clone(),
+                when: structural_when,
                 ..QuinnConfig::default()
             },
         );
@@ -472,6 +513,51 @@ pub fn baseline_defaults_profile(template: &Profile, harness: &HarnessConfig) ->
         h2,
         http1,
     }
+}
+
+/// Materialize an explicit untuned defaults Schema v2 [`Profile`] for baseline
+/// calibration and measurement trials on a specific measured `host_fp`.
+///
+/// Resolves host-conditional structural settings (`runtime.<n>.flavor` and
+/// `quinn.<n>.socket`) against `host_fp` in declaration order before clearing
+/// all tuning knobs and flattening `when` rules, so baseline and candidate
+/// trials always run with the exact same runtime flavor and socket wiring on
+/// that host.
+pub fn baseline_defaults_profile_for_host(
+    template: &Profile,
+    harness: &HarnessConfig,
+    host_fp: &HostFingerprint,
+) -> Result<Profile, PipelineError> {
+    let mut profile = baseline_defaults_profile(template, harness);
+    for rt in profile.runtime.values_mut() {
+        let mut effective_flavor = rt.flavor;
+        for ov in &rt.when {
+            if ov.host_match.matches(host_fp)?
+                && let Some(fl) = ov.flavor
+            {
+                effective_flavor = Some(fl);
+            }
+        }
+        rt.flavor = effective_flavor;
+        rt.when.clear();
+    }
+    for q in profile.quinn.values_mut() {
+        let mut effective_socket = q.socket.clone();
+        for ov in &q.when {
+            if ov.host_match.matches(host_fp)?
+                && let Some(ref sock) = ov.socket
+            {
+                effective_socket = Some(sock.clone());
+            }
+        }
+        if let Some(ref sock_name) = effective_socket {
+            profile.socket.entry(sock_name.clone()).or_default();
+        }
+        q.socket = effective_socket;
+        q.when.clear();
+    }
+    profile.validate()?;
+    Ok(profile)
 }
 
 // ============================================================================
@@ -604,7 +690,7 @@ pub fn run_explore<E: TrialExecutor>(
     let host_page_size = executor.page_size_bytes();
 
     let base_profile = load_base_profile_optional(opts.base_profile.as_deref(), plan, harness)?;
-    let baseline_profile = baseline_defaults_profile(&base_profile, harness);
+    let baseline_profile = baseline_defaults_profile_for_host(&base_profile, harness, &host_fp)?;
 
     // Pin and truncate `out_path` cleanly before starting trials so retrying
     // an interrupted shard never duplicates records into `fit`.
@@ -2384,7 +2470,8 @@ pub fn run_confirm<E: TrialExecutor>(
             }
             let (committed_path, committed) =
                 load_and_verify_committed_profile(opts.profile_path.as_deref(), plan)?;
-            let baseline_profile = baseline_defaults_profile(&committed, harness);
+            let baseline_profile =
+                baseline_defaults_profile_for_host(&committed, harness, &host_fp)?;
             let committed_searched = load_committed_searched_sysctls(
                 &committed_path,
                 &host_class,
@@ -2439,7 +2526,8 @@ pub fn run_confirm<E: TrialExecutor>(
             verify_fit_candidates_against_plan(fit_res, plan)?;
             let base_profile =
                 load_base_profile_optional(opts.profile_path.as_deref(), plan, harness)?;
-            let baseline_profile = baseline_defaults_profile(&base_profile, harness);
+            let baseline_profile =
+                baseline_defaults_profile_for_host(&base_profile, harness, &host_fp)?;
             let (specs, fallback): (Vec<CandidateSpec>, bool) =
                 match fit_res.per_class.get(&host_class) {
                     Some(cls) if !cls.top_k.is_empty() => (
@@ -3692,9 +3780,28 @@ pub fn run_emit(
                 workflow_run: opts.workflow_run.clone(),
                 validated_on: Vec::new(),
             };
+            // Synthesize `profile.toml` starting from the measured untuned
+            // defaults profile (`baseline_defaults_profile`) overlaid with each
+            // adopting class's complete confirmed configuration (combining any
+            // active unsearched base settings with the winning searched knobs).
+            // Non-adopting (`KeepDefaults`) and unconfirmed (`InsufficientCoverage`)
+            // classes therefore always receive the measured defaults rather than
+            // unconfirmed tuning settings from `--profile`, while adopting classes
+            // reproduce the exact profile confirmed on their host class.
+            let defaults_base = baseline_defaults_profile(&committed_or_base, harness);
+            let mut effective_adopted_by_class: BTreeMap<
+                String,
+                (HostFingerprint, BTreeMap<String, KnobValue>),
+            > = BTreeMap::new();
+            for (host_class, (fp, win_knobs)) in &adopted_by_class {
+                let confirmed_mat = apply_knobs_to_profile(&committed_or_base, win_knobs)?;
+                let effective_knobs = extract_profile_knobs_for_host(&confirmed_mat.profile, fp)?;
+                effective_adopted_by_class
+                    .insert(host_class.clone(), (fp.clone(), effective_knobs));
+            }
             let emitted_profile = synthesize_emitted_profile(
-                &committed_or_base,
-                &adopted_by_class,
+                &defaults_base,
+                &effective_adopted_by_class,
                 promote_shared_to_base,
                 meta,
             )?;
@@ -3731,6 +3838,8 @@ pub fn run_emit(
             )?;
             let mut all_coherence_errors = Vec::new();
             let mut merged_derived = DerivedOverrides::default();
+            let mut cls_derived_by_class: BTreeMap<String, BTreeMap<String, String>> =
+                BTreeMap::new();
             for cls_report in per_class_reports.values_mut() {
                 let cls_searched = per_class_searched
                     .get(&cls_report.host_class)
@@ -3752,6 +3861,10 @@ pub fn run_emit(
                     BaselineSysctls::default(),
                     cls_searched,
                 )?;
+                cls_derived_by_class.insert(
+                    cls_report.host_class.clone(),
+                    extract_derived_sysctl_map(&cls_plan),
+                );
                 merge_derived_max(
                     &mut merged_derived,
                     &cls_plan,
@@ -3794,17 +3907,15 @@ pub fn run_emit(
             );
             sysctl_opts.derived_overrides = merged_derived;
             let bundle = emit_bundle(&resolved_for_bundle, &sysctl_opts)?;
-            let base_has_udp_mem = bundle
-                .plan
-                .entries
-                .iter()
-                .any(|e| e.key == "net.ipv4.udp_mem");
+            let base_derived = extract_derived_sysctl_map(&bundle.plan);
+            let base_has_udp_mem = base_derived.contains_key("net.ipv4.udp_mem");
 
             // Build class-specific companion sysctl bundles for any observed
-            // class whose searched sysctls differ from `shared_searched` OR
-            // whose confirmed worker kernel page size differs from the base
-            // bundle's page size when page-denominated `net.ipv4.udp_mem` is
-            // emitted.
+            // class whose searched sysctls differ from `shared_searched`, whose
+            // derived memory limits (e.g. `net.ipv4.udp_mem`, `rmem_max`,
+            // `wmem_max`) differ from the merged base bundle, OR whose
+            // confirmed worker kernel page size differs from the base bundle's
+            // page size when page-denominated `net.ipv4.udp_mem` is emitted.
             let mut class_bundles = Vec::new();
             for (host_class, cls_report) in &per_class_reports {
                 let cls_searched = per_class_searched
@@ -3812,11 +3923,16 @@ pub fn run_emit(
                     .cloned()
                     .unwrap_or_else(|| shared_searched.clone());
                 let cls_page_size = class_page_sizes.get(host_class).copied().flatten();
-                let effective_cls_ps = cls_page_size.unwrap_or(base_effective_page_size);
+                let effective_cls_ps_opt = cls_page_size.or(base_page_size_opt);
+                let effective_cls_ps = effective_cls_ps_opt.unwrap_or(base_effective_page_size);
                 let needs_page_size_companion = base_has_udp_mem
                     && cls_page_size.is_some()
                     && effective_cls_ps != base_effective_page_size;
-                if cls_searched == shared_searched && !needs_page_size_companion {
+                let derived_differs = cls_derived_by_class
+                    .get(host_class)
+                    .is_some_and(|cls_derived| cls_derived != &base_derived);
+                if cls_searched == shared_searched && !derived_differs && !needs_page_size_companion
+                {
                     continue;
                 }
                 validate_safe_identifier("host_class", host_class)?;
@@ -3825,7 +3941,7 @@ pub fn run_emit(
                 let cls_sysctl_opts = build_sysctl_emit_options(
                     opts,
                     expected_connections,
-                    cls_page_size,
+                    effective_cls_ps_opt,
                     cls_searched,
                     vec![host_class.clone()],
                 );
@@ -4725,6 +4841,14 @@ fn merge_max_triple(slot: &mut Option<[u64; 3]>, val: [u64; 3]) {
         Some(cur) => [cur[0].max(val[0]), cur[1].max(val[1]), cur[2].max(val[2])],
         None => val,
     });
+}
+
+fn extract_derived_sysctl_map(plan: &SysctlPlan) -> BTreeMap<String, String> {
+    plan.entries
+        .iter()
+        .filter(|entry| entry.tier == SysctlTier::Derived)
+        .map(|entry| (entry.key.clone(), entry.value.clone()))
+        .collect()
 }
 
 fn merge_derived_max(acc: &mut DerivedOverrides, plan: &SysctlPlan, include_udp_mem: bool) {

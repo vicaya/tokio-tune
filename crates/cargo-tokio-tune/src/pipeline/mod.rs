@@ -48,15 +48,15 @@ use crate::sysctl::{DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError, validate
 
 pub use sobol::{
     MaterializedCandidate, SearchDimension, SobolGenerator, apply_knobs_to_profile,
-    exact_host_match_for_fingerprint, flatten_search_space, map_unit_to_knob, sample_sobol_design,
-    sha256_hex, synthesize_emitted_profile,
+    exact_host_match_for_fingerprint, extract_profile_knobs_for_host, flatten_search_space,
+    map_unit_to_knob, sample_sobol_design, sha256_hex, synthesize_emitted_profile,
 };
 pub use stages::{
     CommittedSearchedSysctls, ConfirmOptions, ConfirmOutcome, EmitOptions, EmitOutcome,
-    ExploreOptions, ExploreOutcome, FitOptions, PlanOptions, baseline_defaults_profile, build_plan,
-    default_base_profile_for_harness, derive_trial_sysctls_for_profile,
-    load_committed_searched_sysctls, render_emit_report_md, run_confirm, run_emit, run_explore,
-    run_fit, validate_shard_output_path,
+    ExploreOptions, ExploreOutcome, FitOptions, PlanOptions, baseline_defaults_profile,
+    baseline_defaults_profile_for_host, build_plan, default_base_profile_for_harness,
+    derive_trial_sysctls_for_profile, load_committed_searched_sysctls, render_emit_report_md,
+    run_confirm, run_emit, run_explore, run_fit, validate_shard_output_path,
 };
 
 /// Schema version stamped on `plan.json`, `fit.json`, and `emit-report.json`.
@@ -1238,8 +1238,9 @@ impl TrialExecutor for LocalNetnsExecutor<'_, SystemCommandRunner> {
         let temp_profile = match req.profile.as_ref() {
             Some(p) => Some(TempProfileFile::write(p)?),
             None if req.is_baseline => {
+                let host_fp = self.fingerprint()?;
                 let base = default_base_profile_for_harness(harness);
-                let defaults = baseline_defaults_profile(&base, harness);
+                let defaults = baseline_defaults_profile_for_host(&base, harness, &host_fp)?;
                 Some(TempProfileFile::write(&defaults)?)
             }
             None => None,

@@ -9,8 +9,8 @@ use std::str::FromStr;
 use tokio_tune::{
     AckFrequencyConfig, AckFrequencySetting, AutoOr, ByteExpr, ByteSize, CongestionControl,
     CountExpr, DurationSpec, H2Config, H2Override, HostFingerprint, HostMatch, Http1Config,
-    Http1Override, Meta, Profile, QuinnConfig, QuinnOverride, RuntimeConfig, RuntimeOverride,
-    SUPPORTED_SCHEMA_VERSION, SocketConfig, SocketOverride,
+    Http1Override, Meta, Profile, QuinnConfig, QuinnOverride, RuntimeConfig, RuntimeFlavor,
+    RuntimeOverride, SUPPORTED_SCHEMA_VERSION, SocketConfig, SocketOverride,
 };
 
 use crate::harness_config::{KnobDomain, KnobValue, RangeDomain, SearchSpaceConfig};
@@ -1056,6 +1056,368 @@ pub fn exact_host_match_for_fingerprint(fp: &HostFingerprint) -> Result<HostMatc
     fp.to_exact_match().map_err(PipelineError::Tune)
 }
 
+/// Extract every effective non-`None` tuning knob from `profile` as resolved
+/// for `host` (applying matching `[[...when]]` overrides in declaration order
+/// while preserving symbolic expressions such as `"cgroup"`, `"bdp * 2"`, and
+/// `"auto"`, and omitting non-tunable structural fields `runtime.<n>.flavor`
+/// and `quinn.<n>.socket`).
+///
+/// Used by `emit` so every adopting host class's `[[...when]]` override (or
+/// shared base promotion) reproduces the exact confirmed candidate profile
+/// while non-adopting classes fall back cleanly to the measured untuned
+/// defaults profile.
+pub fn extract_profile_knobs_for_host(
+    profile: &Profile,
+    host: &HostFingerprint,
+) -> Result<BTreeMap<String, KnobValue>, PipelineError> {
+    let mut knobs = BTreeMap::new();
+    let to_i64 = |field: &str, v: usize| -> Result<i64, PipelineError> {
+        i64::try_from(v).map_err(|_| PipelineError::InvalidInput {
+            field: field.to_owned(),
+            reason: format!("integer {v} exceeds i64::MAX"),
+        })
+    };
+
+    for (sec, rt) in &profile.runtime {
+        let mut worker_threads = rt.worker_threads.clone();
+        let mut max_blocking_threads = rt.max_blocking_threads;
+        let mut event_interval = rt.event_interval;
+        let mut global_queue_interval = rt.global_queue_interval;
+        let mut max_io_events_per_tick = rt.max_io_events_per_tick;
+        let mut disable_lifo_slot = rt.disable_lifo_slot;
+        for ov in &rt.when {
+            if ov.host_match.matches(host)? {
+                if let Some(ref v) = ov.worker_threads {
+                    worker_threads = Some(v.clone());
+                }
+                if let Some(v) = ov.max_blocking_threads {
+                    max_blocking_threads = Some(v);
+                }
+                if let Some(v) = ov.event_interval {
+                    event_interval = Some(v);
+                }
+                if let Some(v) = ov.global_queue_interval {
+                    global_queue_interval = Some(v);
+                }
+                if let Some(v) = ov.max_io_events_per_tick {
+                    max_io_events_per_tick = Some(v);
+                }
+                if let Some(v) = ov.disable_lifo_slot {
+                    disable_lifo_slot = Some(v);
+                }
+            }
+        }
+        if let Some(v) = worker_threads {
+            knobs.insert(
+                format!("tokio.{sec}.worker_threads"),
+                KnobValue::String(v.as_str().to_owned()),
+            );
+        }
+        if let Some(v) = max_blocking_threads {
+            let k = format!("tokio.{sec}.max_blocking_threads");
+            let iv = to_i64(&k, v)?;
+            knobs.insert(k, KnobValue::Int(iv));
+        }
+        if let Some(v) = event_interval {
+            knobs.insert(
+                format!("tokio.{sec}.event_interval"),
+                KnobValue::Int(i64::from(v)),
+            );
+        }
+        if let Some(v) = global_queue_interval {
+            let val = match v {
+                AutoOr::Auto => KnobValue::String("auto".to_owned()),
+                AutoOr::Value(n) => KnobValue::Int(i64::from(n)),
+            };
+            knobs.insert(format!("tokio.{sec}.global_queue_interval"), val);
+        }
+        if let Some(v) = max_io_events_per_tick {
+            let k = format!("tokio.{sec}.max_io_events_per_tick");
+            let iv = to_i64(&k, v)?;
+            knobs.insert(k, KnobValue::Int(iv));
+        }
+        if let Some(v) = disable_lifo_slot {
+            knobs.insert(format!("tokio.{sec}.disable_lifo_slot"), KnobValue::Bool(v));
+        }
+    }
+
+    for (sec, sock) in &profile.socket {
+        let mut recv_buffer = sock.recv_buffer.clone();
+        let mut send_buffer = sock.send_buffer.clone();
+        let mut reuse_port = sock.reuse_port;
+        let mut tcp_nodelay = sock.tcp_nodelay;
+        for ov in &sock.when {
+            if ov.host_match.matches(host)? {
+                if let Some(ref v) = ov.recv_buffer {
+                    recv_buffer = Some(v.clone());
+                }
+                if let Some(ref v) = ov.send_buffer {
+                    send_buffer = Some(v.clone());
+                }
+                if let Some(v) = ov.reuse_port {
+                    reuse_port = Some(v);
+                }
+                if let Some(v) = ov.tcp_nodelay {
+                    tcp_nodelay = Some(v);
+                }
+            }
+        }
+        if let Some(v) = recv_buffer {
+            knobs.insert(
+                format!("socket.{sec}.recv_buffer"),
+                KnobValue::String(v.as_str().to_owned()),
+            );
+        }
+        if let Some(v) = send_buffer {
+            knobs.insert(
+                format!("socket.{sec}.send_buffer"),
+                KnobValue::String(v.as_str().to_owned()),
+            );
+        }
+        if let Some(v) = reuse_port {
+            knobs.insert(format!("socket.{sec}.reuse_port"), KnobValue::Bool(v));
+        }
+        if let Some(v) = tcp_nodelay {
+            knobs.insert(format!("socket.{sec}.tcp_nodelay"), KnobValue::Bool(v));
+        }
+    }
+
+    for (sec, q) in &profile.quinn {
+        let mut endpoints = q.endpoints;
+        let mut congestion = q.congestion;
+        let mut initial_rtt = q.initial_rtt;
+        let mut receive_window = q.receive_window.clone();
+        let mut stream_receive_window = q.stream_receive_window.clone();
+        let mut send_window = q.send_window.clone();
+        let mut max_concurrent_bidi_streams = q.max_concurrent_bidi_streams;
+        let mut initial_mtu = q.initial_mtu;
+        let mut mtu_discovery = q.mtu_discovery;
+        let mut keep_alive_interval = q.keep_alive_interval;
+        let mut max_idle_timeout = q.max_idle_timeout;
+        let mut ack_frequency = q.ack_frequency;
+        for ov in &q.when {
+            if ov.host_match.matches(host)? {
+                if let Some(v) = ov.endpoints {
+                    endpoints = Some(v);
+                }
+                if let Some(v) = ov.congestion {
+                    congestion = Some(v);
+                }
+                if let Some(v) = ov.initial_rtt {
+                    initial_rtt = Some(v);
+                }
+                if let Some(ref v) = ov.receive_window {
+                    receive_window = Some(v.clone());
+                }
+                if let Some(ref v) = ov.stream_receive_window {
+                    stream_receive_window = Some(v.clone());
+                }
+                if let Some(ref v) = ov.send_window {
+                    send_window = Some(v.clone());
+                }
+                if let Some(v) = ov.max_concurrent_bidi_streams {
+                    max_concurrent_bidi_streams = Some(v);
+                }
+                if let Some(v) = ov.initial_mtu {
+                    initial_mtu = Some(v);
+                }
+                if let Some(v) = ov.mtu_discovery {
+                    mtu_discovery = Some(v);
+                }
+                if let Some(v) = ov.keep_alive_interval {
+                    keep_alive_interval = Some(v);
+                }
+                if let Some(v) = ov.max_idle_timeout {
+                    max_idle_timeout = Some(v);
+                }
+                if let Some(v) = ov.ack_frequency {
+                    ack_frequency = Some(v);
+                }
+            }
+        }
+        if let Some(v) = endpoints {
+            let k = format!("quinn.{sec}.endpoints");
+            let iv = to_i64(&k, v)?;
+            knobs.insert(k, KnobValue::Int(iv));
+        }
+        if let Some(v) = congestion {
+            let s = match v {
+                CongestionControl::Cubic => "cubic",
+                CongestionControl::NewReno => "new_reno",
+                CongestionControl::Bbr => "bbr",
+            };
+            knobs.insert(
+                format!("quinn.{sec}.congestion"),
+                KnobValue::String(s.to_owned()),
+            );
+        }
+        if let Some(v) = initial_rtt {
+            knobs.insert(
+                format!("quinn.{sec}.initial_rtt"),
+                KnobValue::String(v.to_string()),
+            );
+        }
+        if let Some(v) = receive_window {
+            knobs.insert(
+                format!("quinn.{sec}.receive_window"),
+                KnobValue::String(v.as_str().to_owned()),
+            );
+        }
+        if let Some(v) = stream_receive_window {
+            knobs.insert(
+                format!("quinn.{sec}.stream_receive_window"),
+                KnobValue::String(v.as_str().to_owned()),
+            );
+        }
+        if let Some(v) = send_window {
+            knobs.insert(
+                format!("quinn.{sec}.send_window"),
+                KnobValue::String(v.as_str().to_owned()),
+            );
+        }
+        if let Some(v) = max_concurrent_bidi_streams {
+            knobs.insert(
+                format!("quinn.{sec}.max_concurrent_bidi_streams"),
+                KnobValue::Int(i64::from(v)),
+            );
+        }
+        if let Some(v) = initial_mtu {
+            knobs.insert(
+                format!("quinn.{sec}.initial_mtu"),
+                KnobValue::Int(i64::from(v)),
+            );
+        }
+        if let Some(v) = mtu_discovery {
+            knobs.insert(format!("quinn.{sec}.mtu_discovery"), KnobValue::Bool(v));
+        }
+        if let Some(v) = keep_alive_interval {
+            knobs.insert(
+                format!("quinn.{sec}.keep_alive_interval"),
+                KnobValue::String(v.to_string()),
+            );
+        }
+        if let Some(v) = max_idle_timeout {
+            knobs.insert(
+                format!("quinn.{sec}.max_idle_timeout"),
+                KnobValue::String(v.to_string()),
+            );
+        }
+        if let Some(af) = ack_frequency {
+            let val = match af {
+                AckFrequencySetting::Off => KnobValue::String("off".to_owned()),
+                AckFrequencySetting::Enabled(cfg) => KnobValue::Table(BTreeMap::from([
+                    (
+                        "ack_eliciting_threshold".to_owned(),
+                        KnobValue::Int(i64::from(cfg.ack_eliciting_threshold)),
+                    ),
+                    (
+                        "max_ack_delay".to_owned(),
+                        KnobValue::String(cfg.max_ack_delay.to_string()),
+                    ),
+                ])),
+            };
+            knobs.insert(format!("quinn.{sec}.ack_frequency"), val);
+        }
+    }
+
+    for (sec, h) in &profile.h2 {
+        let mut tcp_nodelay = h.tcp_nodelay;
+        let mut adaptive_window = h.adaptive_window;
+        let mut initial_stream_window = h.initial_stream_window.clone();
+        let mut initial_connection_window = h.initial_connection_window.clone();
+        let mut max_concurrent_streams = h.max_concurrent_streams;
+        let mut max_frame_size = h.max_frame_size;
+        let mut keepalive_interval = h.keepalive_interval;
+        for ov in &h.when {
+            if ov.host_match.matches(host)? {
+                if let Some(v) = ov.tcp_nodelay {
+                    tcp_nodelay = Some(v);
+                }
+                if let Some(v) = ov.adaptive_window {
+                    adaptive_window = Some(v);
+                }
+                if let Some(ref v) = ov.initial_stream_window {
+                    initial_stream_window = Some(v.clone());
+                }
+                if let Some(ref v) = ov.initial_connection_window {
+                    initial_connection_window = Some(v.clone());
+                }
+                if let Some(v) = ov.max_concurrent_streams {
+                    max_concurrent_streams = Some(v);
+                }
+                if let Some(v) = ov.max_frame_size {
+                    max_frame_size = Some(v);
+                }
+                if let Some(v) = ov.keepalive_interval {
+                    keepalive_interval = Some(v);
+                }
+            }
+        }
+        if let Some(v) = tcp_nodelay {
+            knobs.insert(format!("h2.{sec}.tcp_nodelay"), KnobValue::Bool(v));
+        }
+        if let Some(v) = adaptive_window {
+            knobs.insert(format!("h2.{sec}.adaptive_window"), KnobValue::Bool(v));
+        }
+        if let Some(v) = initial_stream_window {
+            knobs.insert(
+                format!("h2.{sec}.initial_stream_window"),
+                KnobValue::String(v.as_str().to_owned()),
+            );
+        }
+        if let Some(v) = initial_connection_window {
+            knobs.insert(
+                format!("h2.{sec}.initial_connection_window"),
+                KnobValue::String(v.as_str().to_owned()),
+            );
+        }
+        if let Some(v) = max_concurrent_streams {
+            knobs.insert(
+                format!("h2.{sec}.max_concurrent_streams"),
+                KnobValue::Int(i64::from(v)),
+            );
+        }
+        if let Some(v) = max_frame_size {
+            knobs.insert(
+                format!("h2.{sec}.max_frame_size"),
+                KnobValue::String(v.to_string()),
+            );
+        }
+        if let Some(v) = keepalive_interval {
+            knobs.insert(
+                format!("h2.{sec}.keepalive_interval"),
+                KnobValue::String(v.to_string()),
+            );
+        }
+    }
+
+    for (sec, h1) in &profile.http1 {
+        let mut tcp_nodelay = h1.tcp_nodelay;
+        let mut max_buf_size = h1.max_buf_size;
+        for ov in &h1.when {
+            if ov.host_match.matches(host)? {
+                if let Some(v) = ov.tcp_nodelay {
+                    tcp_nodelay = Some(v);
+                }
+                if let Some(v) = ov.max_buf_size {
+                    max_buf_size = Some(v);
+                }
+            }
+        }
+        if let Some(v) = tcp_nodelay {
+            knobs.insert(format!("http1.{sec}.tcp_nodelay"), KnobValue::Bool(v));
+        }
+        if let Some(v) = max_buf_size {
+            knobs.insert(
+                format!("http1.{sec}.max_buf_size"),
+                KnobValue::String(v.to_string()),
+            );
+        }
+    }
+
+    Ok(knobs)
+}
+
 /// Synthesize a validated Schema v2 [`Profile`] from a base profile and
 /// per-host-class adopted knob maps.
 ///
@@ -1110,7 +1472,7 @@ pub fn synthesize_emitted_profile(
     let mut shared_knobs = BTreeMap::new();
     let mut when_keys = BTreeSet::new();
     for key in &all_keys {
-        if promote_shared_to_base {
+        if promote_shared_to_base && can_promote_knob_to_base(&profile, key) {
             let mut unique_json = BTreeSet::new();
             let mut sample_val: Option<&KnobValue> = None;
             let mut present_in_all = true;
@@ -1152,7 +1514,7 @@ pub fn synthesize_emitted_profile(
                 continue;
             }
             let host_match = exact_host_match_for_fingerprint(fp)?;
-            append_when_overrides(&mut profile, &host_match, &class_diff)?;
+            append_when_overrides(&mut profile, fp, &host_match, &class_diff)?;
         }
     }
 
@@ -1160,8 +1522,28 @@ pub fn synthesize_emitted_profile(
     Ok(profile)
 }
 
+/// Returns `false` if promoting `key` into the unconditional base section would
+/// conflict with a `current_thread` runtime flavor declared on the base section
+/// or any of its structural `[[runtime.<sec>.when]]` rules.
+fn can_promote_knob_to_base(profile: &Profile, key: &str) -> bool {
+    let mut parts = key.splitn(3, '.');
+    if let (Some("tokio"), Some(sec), Some("worker_threads")) =
+        (parts.next(), parts.next(), parts.next())
+        && let Some(rt) = profile.runtime.get(sec)
+        && (rt.flavor == Some(RuntimeFlavor::CurrentThread)
+            || rt
+                .when
+                .iter()
+                .any(|ov| ov.flavor == Some(RuntimeFlavor::CurrentThread)))
+    {
+        return false;
+    }
+    true
+}
+
 fn append_when_overrides(
     profile: &mut Profile,
+    host_fp: &HostFingerprint,
     host_match: &HostMatch,
     knobs: &BTreeMap<String, KnobValue>,
 ) -> Result<(), PipelineError> {
@@ -1189,9 +1571,26 @@ fn append_when_overrides(
                     apply_tokio_knob(&mut tmp, flat, knob, val)?;
                 }
                 let rt = profile.runtime.entry(section.to_owned()).or_default();
+                let mut override_flavor = tmp.flavor;
+                if override_flavor.is_none()
+                    && tmp.worker_threads.is_some()
+                    && rt.flavor == Some(RuntimeFlavor::CurrentThread)
+                {
+                    let mut effective_flavor = rt.flavor;
+                    for ov in &rt.when {
+                        if ov.host_match.matches(host_fp)?
+                            && let Some(fl) = ov.flavor
+                        {
+                            effective_flavor = Some(fl);
+                        }
+                    }
+                    if effective_flavor == Some(RuntimeFlavor::MultiThread) {
+                        override_flavor = Some(RuntimeFlavor::MultiThread);
+                    }
+                }
                 rt.when.push(RuntimeOverride {
                     host_match: host_match.clone(),
-                    flavor: tmp.flavor,
+                    flavor: override_flavor,
                     worker_threads: tmp.worker_threads,
                     max_blocking_threads: tmp.max_blocking_threads,
                     event_interval: tmp.event_interval,
