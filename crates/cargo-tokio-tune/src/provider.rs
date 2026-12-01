@@ -548,7 +548,7 @@ fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
     out
 }
 
-fn terminate_process_group_unix(pid: u32, use_sudo: bool, signal: &str) {
+fn terminate_process_group_unix(pid: u32, use_sudo: bool, signal: &str) -> bool {
     #[cfg(unix)]
     {
         let neg_pgid = format!("-{pid}");
@@ -561,16 +561,34 @@ fn terminate_process_group_unix(pid: u32, use_sudo: bool, signal: &str) {
             c.args([signal, "--", &neg_pgid]);
             c
         };
-        let _ = cmd
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+            .is_ok_and(|s| s.success())
     }
     #[cfg(not(unix))]
     {
         let _ = (pid, use_sudo, signal);
+        false
     }
+}
+
+/// Terminate any surviving descendants in Unix process group `pgid` after the
+/// direct wrapper child has already exited and been reaped (`SIGTERM` with
+/// bounded grace period, followed by `SIGKILL`).
+pub(crate) fn terminate_detached_process_group(pgid: u32, use_sudo: bool, grace: Duration) {
+    if !terminate_process_group_unix(pgid, use_sudo, "-TERM") {
+        return;
+    }
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if !terminate_process_group_unix(pgid, use_sudo, "-0") {
+            return;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let _ = terminate_process_group_unix(pgid, use_sudo, "-KILL");
 }
 
 /// Gracefully terminate (`SIGTERM`) then force-kill (`SIGKILL`) an owned child
@@ -582,7 +600,7 @@ pub(crate) fn terminate_child_process_tree(
     grace: Duration,
 ) {
     let pid = child.id();
-    terminate_process_group_unix(pid, use_sudo, "-TERM");
+    let _ = terminate_process_group_unix(pid, use_sudo, "-TERM");
 
     let deadline = Instant::now() + grace;
     let mut exited = false;
@@ -600,16 +618,36 @@ pub(crate) fn terminate_child_process_tree(
     // Always follow up with SIGKILL on the process group so any wrapper-spawned
     // descendants that ignored SIGTERM (or lingered after the wrapper exited)
     // are guaranteed terminated before closing/joining inherited pipes.
-    terminate_process_group_unix(pid, use_sudo, "-KILL");
+    let _ = terminate_process_group_unix(pid, use_sudo, "-KILL");
     if !exited {
         let _ = child.kill();
         let _ = child.wait();
     }
 }
 
-impl CommandRunner for SystemCommandRunner {
-    fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
-        req.validate()?;
+/// Outcome of a cooperatively cancellable subprocess invocation.
+pub(crate) enum CancellableExec {
+    /// Subprocess finished (or errored/timed out) on its own.
+    Completed(Result<ExecOutput, ProviderError>),
+    /// Subprocess was terminated because the caller's cancellation flag fired.
+    Cancelled,
+}
+
+impl SystemCommandRunner {
+    /// Execute `req` with optional cooperative cancellation via `cancel`: if
+    /// `cancel` transitions to `true` while the child is running, its entire
+    /// Unix process group is terminated promptly and [`CancellableExec::Cancelled`]
+    /// is returned.
+    pub(crate) fn run_cancellable(
+        &self,
+        req: &ExecRequest,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> CancellableExec {
+        use std::sync::atomic::Ordering;
+
+        if let Err(err) = req.validate() {
+            return CancellableExec::Completed(Err(err));
+        }
         let mut cmd = Command::new(&req.program);
         cmd.args(&req.args)
             .stdin(Stdio::null())
@@ -627,10 +665,15 @@ impl CommandRunner for SystemCommandRunner {
             cmd.env(k, v);
         }
 
-        let mut child = cmd.spawn().map_err(|source| ProviderError::CommandIo {
-            program: req.program.clone(),
-            source,
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(source) => {
+                return CancellableExec::Completed(Err(ProviderError::CommandIo {
+                    program: req.program.clone(),
+                    source,
+                }));
+            }
+        };
 
         let (out_tx, out_rx) = std::sync::mpsc::channel();
         let (err_tx, err_rx) = std::sync::mpsc::channel();
@@ -650,13 +693,13 @@ impl CommandRunner for SystemCommandRunner {
         });
 
         let use_sudo = req.program == "sudo";
-        let status = if let Some(timeout) = req.timeout {
-            let deadline = Instant::now() + timeout;
+        let status = if req.timeout.is_some() || cancel.is_some() {
+            let deadline = req.timeout.map(|t| Instant::now() + t);
             loop {
                 match child.try_wait() {
                     Ok(Some(st)) => break st,
                     Ok(None) => {
-                        if Instant::now() >= deadline {
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                             terminate_child_process_tree(
                                 &mut child,
                                 use_sudo,
@@ -668,10 +711,26 @@ impl CommandRunner for SystemCommandRunner {
                             if err_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
                                 let _ = err_handle.join();
                             }
-                            return Err(ProviderError::Timeout {
+                            return CancellableExec::Cancelled;
+                        }
+                        if let Some(dl) = deadline
+                            && Instant::now() >= dl
+                        {
+                            terminate_child_process_tree(
+                                &mut child,
+                                use_sudo,
+                                Duration::from_millis(150),
+                            );
+                            if out_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                                let _ = out_handle.join();
+                            }
+                            if err_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                                let _ = err_handle.join();
+                            }
+                            return CancellableExec::Completed(Err(ProviderError::Timeout {
                                 command: format!("{} {}", req.program, req.args.join(" ")),
-                                timeout,
-                            });
+                                timeout: req.timeout.unwrap_or_default(),
+                            }));
                         }
                         thread::sleep(Duration::from_millis(10));
                     }
@@ -687,18 +746,23 @@ impl CommandRunner for SystemCommandRunner {
                         if err_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
                             let _ = err_handle.join();
                         }
-                        return Err(ProviderError::CommandIo {
+                        return CancellableExec::Completed(Err(ProviderError::CommandIo {
                             program: req.program.clone(),
                             source,
-                        });
+                        }));
                     }
                 }
             }
         } else {
-            child.wait().map_err(|source| ProviderError::CommandIo {
-                program: req.program.clone(),
-                source,
-            })?
+            match child.wait() {
+                Ok(st) => st,
+                Err(source) => {
+                    return CancellableExec::Completed(Err(ProviderError::CommandIo {
+                        program: req.program.clone(),
+                        source,
+                    }));
+                }
+            }
         };
 
         let stdout_bytes = match out_rx.recv_timeout(Duration::from_secs(2)) {
@@ -716,11 +780,20 @@ impl CommandRunner for SystemCommandRunner {
             Err(_) => Vec::new(),
         };
 
-        Ok(ExecOutput {
+        CancellableExec::Completed(Ok(ExecOutput {
             exit_code: status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        })
+        }))
+    }
+}
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+        match self.run_cancellable(req, None) {
+            CancellableExec::Completed(res) => res,
+            CancellableExec::Cancelled => unreachable!("cancel is None"),
+        }
     }
 }
 

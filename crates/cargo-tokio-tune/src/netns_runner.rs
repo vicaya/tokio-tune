@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,10 +28,11 @@ use crate::harness_config::{
     WorkloadSpec, parse_linux_cpu_list,
 };
 use crate::provider::{
-    CommandRunner, CostEstimate, DEFAULT_NETNS_PREFIX, ExecOutput, ExecRequest, FileTransfer,
-    MAX_LINK_MTU, MIN_LINK_MTU, NodeHandle, NodeRole, Provider, ProviderError, ProvisionedNodes,
-    SystemCommandRunner, TopologySpec, format_cpu_list, invalid_input, split_command_line,
-    terminate_child_process_tree, validate_netns_prefix,
+    CancellableExec, CommandRunner, CostEstimate, DEFAULT_NETNS_PREFIX, ExecOutput, ExecRequest,
+    FileTransfer, MAX_LINK_MTU, MIN_LINK_MTU, NodeHandle, NodeRole, Provider, ProviderError,
+    ProvisionedNodes, SystemCommandRunner, TopologySpec, format_cpu_list, invalid_input,
+    split_command_line, terminate_child_process_tree, terminate_detached_process_group,
+    validate_netns_prefix,
 };
 use crate::stats::{
     AbOrder, CrossCheckPolicy, LatencyPercentiles, NetworkHealthInput, Regime,
@@ -1257,7 +1258,7 @@ fn is_process_provably_dead(pid: u32, expected_start_ticks: Option<u64>) -> bool
         match fs::read_to_string(format!("/proc/{pid}/stat")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Ok(raw) => match parse_proc_stat_state_and_start_ticks(&raw) {
-                Some(('Z', _)) => true,
+                Some(('Z' | 'X' | 'x', _)) => true,
                 Some((_, actual_ticks)) => {
                     expected_start_ticks.is_some_and(|exp| actual_ticks != exp)
                 }
@@ -1270,6 +1271,56 @@ fn is_process_provably_dead(pid: u32, expected_start_ticks: Option<u64>) -> bool
     {
         let _ = expected_start_ticks;
         false
+    }
+}
+
+/// Exclusive RAII ownership lease over a `LocalNetns` prefix (`<lock_dir>/<prefix>.lock`),
+/// serializing topology setup, trial execution against an existing topology,
+/// and teardown across concurrent processes and in-process callers.
+#[derive(Debug)]
+pub struct PrefixLease<'a, R: CommandRunner = SystemCommandRunner> {
+    provider: &'a LocalNetns<R>,
+    prefix: String,
+    run_id: String,
+    released: bool,
+}
+
+impl<R: CommandRunner> PrefixLease<'_, R> {
+    /// Prefix protected by this lease.
+    #[must_use]
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Run identifier recorded in the lease lockfile.
+    #[must_use]
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// Explicitly release the prefix lease before drop.
+    pub fn release(mut self) {
+        self.release_in_place();
+    }
+
+    fn release_in_place(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Ok(mut map) = self.provider.provisioned_prefixes.lock()
+            && map.get(&self.run_id).is_some_and(|p| p == &self.prefix)
+        {
+            map.remove(&self.run_id);
+        }
+        self.provider
+            .release_prefix_lock(&self.prefix, Some(&self.run_id));
+    }
+}
+
+impl<R: CommandRunner> Drop for PrefixLease<'_, R> {
+    fn drop(&mut self) {
+        self.release_in_place();
     }
 }
 
@@ -1469,6 +1520,120 @@ impl<R: CommandRunner> LocalNetns<R> {
             if owned_by_caller || stale_dead {
                 let _ = fs::remove_file(&lock_path);
             }
+        }
+    }
+
+    /// Acquire an exclusive RAII [`PrefixLease`] over `prefix` for `run_id`,
+    /// failing with [`ProviderError::Conflict`] if any live run already owns it.
+    pub fn acquire_prefix_lease(
+        &self,
+        prefix: &str,
+        run_id: &str,
+    ) -> Result<PrefixLease<'_, R>, ProviderError> {
+        let _ = self.acquire_prefix_lock(prefix, run_id)?;
+        Ok(PrefixLease {
+            provider: self,
+            prefix: prefix.to_owned(),
+            run_id: run_id.to_owned(),
+            released: false,
+        })
+    }
+
+    /// Adopt an already-held prefix lock (acquired by [`Provider::provision`])
+    /// into an RAII [`PrefixLease`] that releases the lock when dropped.
+    pub fn adopt_prefix_lease(
+        &self,
+        prefix: &str,
+        run_id: &str,
+    ) -> Result<PrefixLease<'_, R>, ProviderError> {
+        validate_netns_prefix(prefix)?;
+        let owned_in_process = self
+            .prefix_owners
+            .lock()
+            .ok()
+            .is_some_and(|owners| owners.get(prefix).is_some_and(|cur| cur == run_id));
+        if !owned_in_process {
+            return Err(ProviderError::Conflict {
+                resource: prefix.to_owned(),
+                reason: format!("netns prefix `{prefix}` is not currently held by run `{run_id}`"),
+            });
+        }
+        self.verify_teardown_ownership(prefix, Some(run_id))?;
+        Ok(PrefixLease {
+            provider: self,
+            prefix: prefix.to_owned(),
+            run_id: run_id.to_owned(),
+            released: false,
+        })
+    }
+
+    /// Attach to an already-provisioned 3-netns topology (e.g., created by
+    /// `cargo tokio-tune env setup`) while acquiring an exclusive
+    /// [`PrefixLease`] for the entire operation (trial execution and any
+    /// requested teardown).
+    pub fn attach_existing_topology(
+        &self,
+        topology: &TopologySpec,
+    ) -> Result<(ProvisionedNodes, PrefixLease<'_, R>), ProviderError> {
+        topology.validate()?;
+        let n = NetnsTopologyNames::from_prefix(&topology.prefix)?;
+        let lease = self.acquire_prefix_lease(&topology.prefix, &topology.run_id)?;
+        if let Ok(mut map) = self.provisioned_prefixes.lock() {
+            map.insert(topology.run_id.clone(), topology.prefix.clone());
+        }
+        let nodes = ProvisionedNodes {
+            run_id: topology.run_id.clone(),
+            server: NodeHandle {
+                id: format!("{}-server", topology.prefix),
+                role: NodeRole::Server,
+                address: DEFAULT_SERVER_IP.to_owned(),
+                namespace: Some(n.server_ns),
+                interface: Some(n.server_veth),
+                allowed_cpus: topology.server_cpus.clone(),
+                metadata: BTreeMap::from([("prefix".to_owned(), topology.prefix.clone())]),
+            },
+            clients: vec![NodeHandle {
+                id: format!("{}-client", topology.prefix),
+                role: NodeRole::Client,
+                address: DEFAULT_CLIENT_IP.to_owned(),
+                namespace: Some(n.client_ns),
+                interface: Some(n.client_veth),
+                allowed_cpus: topology.client_cpus.clone(),
+                metadata: BTreeMap::from([("prefix".to_owned(), topology.prefix.clone())]),
+            }],
+            router: Some(NodeHandle {
+                id: format!("{}-path", topology.prefix),
+                role: NodeRole::Router,
+                address: DEFAULT_PATH_SERVER_IP.to_owned(),
+                namespace: Some(n.path_ns),
+                interface: Some(n.path_server_veth),
+                allowed_cpus: Vec::new(),
+                metadata: BTreeMap::from([("prefix".to_owned(), topology.prefix.clone())]),
+            }),
+        };
+        Ok((nodes, lease))
+    }
+
+    /// Ensure an exclusive lock is held for `(prefix, run_id)` before modifying
+    /// qdiscs, sysctls, or running a trial: reuses the caller's existing lease
+    /// when `self` already owns `(prefix, run_id)`, otherwise acquires a fresh
+    /// [`PrefixLease`] for the scope of the trial.
+    pub fn ensure_prefix_lease(
+        &self,
+        prefix: &str,
+        run_id: &str,
+    ) -> Result<Option<PrefixLease<'_, R>>, ProviderError> {
+        validate_netns_prefix(prefix)?;
+        let already_owned = self
+            .prefix_owners
+            .lock()
+            .ok()
+            .is_some_and(|owners| owners.get(prefix).is_some_and(|cur| cur == run_id));
+        if already_owned {
+            self.verify_teardown_ownership(prefix, Some(run_id))?;
+            Ok(None)
+        } else {
+            self.acquire_prefix_lease(prefix, run_id).map(Some)
         }
     }
 
@@ -1808,13 +1973,27 @@ impl<R: CommandRunner> LocalNetns<R> {
     /// tear down a prefix actively owned by another live run.
     pub fn teardown_prefix(&self, prefix: &str) -> Result<(), ProviderError> {
         let _ = NetnsTopologyNames::from_prefix(prefix)?;
-        self.verify_teardown_ownership(prefix, None)?;
-        self.teardown_prefix_unchecked(prefix)?;
-        if let Ok(mut map) = self.provisioned_prefixes.lock() {
-            map.retain(|_, p| p != prefix);
+        let owned_by_self = self
+            .prefix_owners
+            .lock()
+            .ok()
+            .is_some_and(|owners| owners.contains_key(prefix));
+        if owned_by_self {
+            self.verify_teardown_ownership(prefix, None)?;
+            self.teardown_prefix_unchecked(prefix)?;
+            if let Ok(mut map) = self.provisioned_prefixes.lock() {
+                map.retain(|_, p| p != prefix);
+            }
+            self.release_prefix_lock(prefix, None);
+            Ok(())
+        } else {
+            let _lease = self.acquire_prefix_lease(prefix, "__teardown__")?;
+            self.teardown_prefix_unchecked(prefix)?;
+            if let Ok(mut map) = self.provisioned_prefixes.lock() {
+                map.retain(|_, p| p != prefix);
+            }
+            Ok(())
         }
-        self.release_prefix_lock(prefix, None);
-        Ok(())
     }
 
     fn teardown_prefix_unchecked(&self, prefix: &str) -> Result<(), ProviderError> {
@@ -2079,12 +2258,27 @@ impl<R: CommandRunner> LocalNetns<R> {
     /// drops root privileges via `setpriv --reuid <uid> --regid <gid>
     /// --clear-groups --no-new-privs --` before launching the workload, pins
     /// execution to `cmd.cpus` (or `node.allowed_cpus`) via `taskset -c`, and
-    /// forwards `cmd.env` safely across `sudo -n` (`Defaults env_reset`) via
-    /// `env -- KEY=VAL ... <program> <args...>`.
+    /// forwards `cmd.env` strictly AFTER privilege drop via
+    /// `env -- KEY=VAL ... <program> <args...>` so untrusted environment
+    /// variables (such as `LD_PRELOAD` or `PATH`) never taint outer root `ip`,
+    /// `sudo`, or `setpriv` wrappers.
     pub fn wrap_node_exec(
         &self,
         node: &NodeHandle,
         cmd: &ExecRequest,
+    ) -> Result<ExecRequest, ProviderError> {
+        self.wrap_node_exec_with_ids(node, cmd, detect_current_uid_gid(), detect_sudo_uid_gid())
+    }
+
+    /// Deterministic variant of [`Self::wrap_node_exec`] accepting explicit
+    /// `(current_uid_gid, sudo_uid_gid)` readings for unit testing privileged
+    /// (UID 0) and non-root wrapping behavior.
+    pub fn wrap_node_exec_with_ids(
+        &self,
+        node: &NodeHandle,
+        cmd: &ExecRequest,
+        current_uid_gid: Option<(u32, u32)>,
+        sudo_uid_gid: Option<(u32, u32)>,
     ) -> Result<ExecRequest, ProviderError> {
         cmd.validate()?;
         if let Some(ref ns) = node.namespace {
@@ -2095,13 +2289,12 @@ impl<R: CommandRunner> LocalNetns<R> {
                 (!node.allowed_cpus.is_empty()).then_some(node.allowed_cpus.as_slice())
             });
 
-        let current_uid_gid = detect_current_uid_gid();
         let needs_priv_drop = node.namespace.is_some() || matches!(current_uid_gid, Some((0, _)));
         let drop_to = if needs_priv_drop {
             resolve_workload_uid_gid_from(
                 self.config.privilege_policy,
                 current_uid_gid,
-                detect_sudo_uid_gid(),
+                sudo_uid_gid,
             )?
         } else {
             None
@@ -2110,11 +2303,13 @@ impl<R: CommandRunner> LocalNetns<R> {
         let mut program = cmd.program.clone();
         let mut inner_args: Vec<String> = cmd.args.clone();
 
-        // When executing under `sudo -n`, `Defaults env_reset` strips child
-        // environment variables (including `TOKIO_TUNE_PROFILE`). Inject them
-        // explicitly inside the target namespace via `env -- KEY=VAL ...`.
+        // Whenever crossing a namespace or privilege boundary (`ip netns exec`,
+        // `sudo -n`, or `setpriv`), NEVER attach config-controlled `cmd.env`
+        // (e.g., `LD_PRELOAD`, `PATH`) to the outer root wrapper process.
+        // Inject workload environment variables strictly AFTER `setpriv` via
+        // `env -- KEY=VAL ... <program> <args...>`.
         let forward_env_via_argv =
-            self.config.use_sudo && node.namespace.is_some() && !cmd.env.is_empty();
+            (node.namespace.is_some() || drop_to.is_some()) && !cmd.env.is_empty();
         if forward_env_via_argv {
             if program.contains('=') {
                 return Err(invalid_input(
@@ -2791,8 +2986,15 @@ pub struct AggregatedLoadgenMetrics {
     pub min_active_measure_duration_ms: Option<u64>,
     /// `true` if any workload stopped early because `--max-bytes` was reached.
     pub stopped_by_byte_cap: bool,
-    /// Combined latency percentiles from the merged request distribution.
-    pub latency: LatencyPercentiles,
+    /// Measured latency percentiles across active workloads (`None` when two or
+    /// more active workloads produced requests and at least one omitted a valid
+    /// `latency_histogram`, because summary percentiles alone cannot yield
+    /// measured pooled quantiles).
+    pub latency: Option<LatencyPercentiles>,
+    /// Number of active (`ok > 0`) workload reports that lacked a valid
+    /// `latency_histogram` during a multi-workload merge (`0` when single-workload
+    /// or when all active workloads provided histograms).
+    pub missing_latency_histograms: usize,
     /// Summed loadgen CPU saturation ratio across concurrent workload processes (`None` if any missing).
     pub cpu_saturation_ratio: Option<f64>,
     /// `true` if any workload generator flagged self-saturation or scheduler lag.
@@ -2801,39 +3003,23 @@ pub struct AggregatedLoadgenMetrics {
     pub saturation_reasons: Vec<String>,
 }
 
-fn quantile_from_mass_map(
-    mass_by_ns: &BTreeMap<u64, u128>,
-    total_mass: u128,
-    per_mille: u128,
-) -> u64 {
-    if total_mass == 0 || mass_by_ns.is_empty() {
-        return 0;
-    }
-    let target = (per_mille * total_mass).div_ceil(1000).clamp(1, total_mass);
-    let mut cumulative = 0u128;
-    for (&ns, &mass) in mass_by_ns {
-        cumulative = cumulative.saturating_add(mass);
-        if cumulative >= target {
-            return ns;
-        }
-    }
-    mass_by_ns.keys().next_back().copied().unwrap_or(0)
-}
-
 fn combine_latency_distributions(
     reports: &[LoadgenSummaryReport],
-) -> Result<LatencyPercentiles, ProviderError> {
+) -> Result<(Option<LatencyPercentiles>, usize), ProviderError> {
     let active: Vec<&LoadgenSummaryReport> =
         reports.iter().filter(|r| r.aggregate.ok > 0).collect();
     if active.is_empty() {
-        return Ok(LatencyPercentiles {
-            p50_ns: 0,
-            p90_ns: 0,
-            p95_ns: 0,
-            p99_ns: 0,
-            p999_ns: 0,
-            max_ns: 0,
-        });
+        return Ok((
+            Some(LatencyPercentiles {
+                p50_ns: 0,
+                p90_ns: 0,
+                p95_ns: 0,
+                p99_ns: 0,
+                p999_ns: 0,
+                max_ns: 0,
+            }),
+            0,
+        ));
     }
     if active.len() == 1 {
         let s = active[0].aggregate.latency;
@@ -2846,144 +3032,108 @@ fn combine_latency_distributions(
         let p99 = s.p99_ns.max(p95);
         let p999 = s.p999_ns.max(p99);
         let max_ns = s.max_ns.max(p999);
-        return Ok(LatencyPercentiles {
-            p50_ns: p50,
-            p90_ns: p90,
-            p95_ns: p95,
-            p99_ns: p99,
-            p999_ns: p999,
-            max_ns,
-        });
+        return Ok((
+            Some(LatencyPercentiles {
+                p50_ns: p50,
+                p90_ns: p90,
+                p95_ns: p95,
+                p99_ns: p99,
+                p999_ns: p999,
+                max_ns,
+            }),
+            0,
+        ));
     }
 
-    // Validate all supplied sparse histograms up front.
-    let mut all_have_valid_hist = true;
+    // For multi-workload trials (`active.len() >= 2`), every active workload
+    // MUST supply a valid non-empty sparse HDR histogram matching its `ok` count
+    // so pooled quantiles are measured rather than approximated from 6 summary
+    // points.
+    let mut missing_histograms = 0usize;
     for r in &active {
         match &r.aggregate.latency_histogram {
             Some(hist) => {
                 hist.validate()?;
                 if hist.total_count == 0 {
-                    all_have_valid_hist = false;
+                    missing_histograms += 1;
+                } else if hist.total_count != r.aggregate.ok {
+                    return Err(ProviderError::Telemetry {
+                        reason: format!(
+                            "loadgen latency_histogram total_count ({}) does not match successful request count ({})",
+                            hist.total_count, r.aggregate.ok
+                        ),
+                    });
                 }
             }
-            None => all_have_valid_hist = false,
+            None => missing_histograms += 1,
         }
     }
 
-    if all_have_valid_hist {
-        // Lossless exact merge of per-workload sparse HDR histograms.
-        let mut total_count = 0u128;
-        let mut global_min = u64::MAX;
-        let mut global_max = 0u64;
-        let mut merged_bins: Vec<(u64, u64, u64)> = Vec::new();
-        for r in &active {
-            let hist = r
-                .aggregate
-                .latency_histogram
-                .as_ref()
-                .expect("checked all_have_valid_hist");
-            total_count = total_count.saturating_add(u128::from(hist.total_count));
-            global_min = global_min.min(hist.min_ns);
-            global_max = global_max.max(hist.max_ns);
-            merged_bins.extend_from_slice(&hist.bins);
+    if missing_histograms > 0 {
+        return Ok((None, missing_histograms));
+    }
+
+    // Lossless exact merge of per-workload sparse HDR histograms.
+    let mut total_count = 0u128;
+    let mut global_min = u64::MAX;
+    let mut global_max = 0u64;
+    let mut merged_bins: Vec<(u64, u64, u64)> = Vec::new();
+    for r in &active {
+        let hist = r
+            .aggregate
+            .latency_histogram
+            .as_ref()
+            .expect("checked missing_histograms == 0");
+        total_count = total_count.saturating_add(u128::from(hist.total_count));
+        global_min = global_min.min(hist.min_ns);
+        global_max = global_max.max(hist.max_ns);
+        for &(low, high, count) in &hist.bins {
+            let clamped_high = high.min(hist.max_ns).max(hist.min_ns);
+            let clamped_low = low.min(clamped_high);
+            merged_bins.push((clamped_low, clamped_high, count));
         }
-        merged_bins.sort_unstable_by_key(|&(low, high, _)| (high, low));
+    }
+    merged_bins.sort_unstable_by_key(|&(low, high, _)| (high, low));
 
-        let eval_q = |per_mille: u128| -> u64 {
-            let target_rank = (per_mille * total_count)
-                .div_ceil(1000)
-                .clamp(1, total_count);
-            let mut cumulative = 0u128;
-            for &(_, high, count) in &merged_bins {
-                cumulative = cumulative.saturating_add(u128::from(count));
-                if cumulative >= target_rank {
-                    return high.min(global_max).max(global_min);
-                }
+    let eval_q = |per_mille: u128| -> u64 {
+        let target_rank = (per_mille * total_count)
+            .div_ceil(1000)
+            .clamp(1, total_count);
+        let mut cumulative = 0u128;
+        for &(_, high, count) in &merged_bins {
+            cumulative = cumulative.saturating_add(u128::from(count));
+            if cumulative >= target_rank {
+                return high.min(global_max).max(global_min);
             }
-            global_max
-        };
+        }
+        global_max
+    };
 
-        let p50 = eval_q(500);
-        let p90 = eval_q(900).max(p50);
-        let p95 = eval_q(950).max(p90);
-        let p99 = eval_q(990).max(p95);
-        let p999 = eval_q(999).max(p99);
-        let max_ns = global_max.max(p999);
-        return Ok(LatencyPercentiles {
+    let p50 = eval_q(500);
+    let p90 = eval_q(900).max(p50);
+    let p95 = eval_q(950).max(p90);
+    let p99 = eval_q(990).max(p95);
+    let p999 = eval_q(999).max(p99);
+    let max_ns = global_max.max(p999);
+    Ok((
+        Some(LatencyPercentiles {
             p50_ns: p50,
             p90_ns: p90,
             p95_ns: p95,
             p99_ns: p99,
             p999_ns: p999,
             max_ns,
-        });
-    }
-
-    // Count-weighted conservative empirical CDF mixture fallback for summary-only
-    // (or mixed histogram/summary) reports, scaled in exact integer thousandths
-    // per successful request (500 + 400 + 50 + 40 + 9 + 1 = 1000).
-    let mut mass_by_ns: BTreeMap<u64, u128> = BTreeMap::new();
-    let mut total_mass = 0u128;
-    let mut global_max = 0u64;
-
-    for r in &active {
-        if let Some(ref hist) = r.aggregate.latency_histogram
-            && hist.total_count > 0
-        {
-            global_max = global_max.max(hist.max_ns);
-            for &(_, high, count) in &hist.bins {
-                let ns = high.min(hist.max_ns).max(hist.min_ns);
-                let mass = u128::from(count).saturating_mul(1000);
-                *mass_by_ns.entry(ns).or_insert(0) += mass;
-                total_mass = total_mass.saturating_add(mass);
-            }
-        } else {
-            let n = u128::from(r.aggregate.ok);
-            let s = r.aggregate.latency;
-            let p50 = s.p50_ns;
-            let p90 = s.p90_ns.max(p50);
-            let p95 = s.p95_ns.max(p90);
-            let p99 = s.p99_ns.max(p95);
-            let p999 = s.p999_ns.max(p99);
-            let max = s.max_ns.max(p999);
-            global_max = global_max.max(max);
-            for (ns, weight) in [
-                (p50, 500u128),
-                (p90, 400u128),
-                (p95, 50u128),
-                (p99, 40u128),
-                (p999, 9u128),
-                (max, 1u128),
-            ] {
-                let mass = n.saturating_mul(weight);
-                *mass_by_ns.entry(ns).or_insert(0) += mass;
-                total_mass = total_mass.saturating_add(mass);
-            }
-        }
-    }
-
-    let p50 = quantile_from_mass_map(&mass_by_ns, total_mass, 500);
-    let p90 = quantile_from_mass_map(&mass_by_ns, total_mass, 900).max(p50);
-    let p95 = quantile_from_mass_map(&mass_by_ns, total_mass, 950).max(p90);
-    let p99 = quantile_from_mass_map(&mass_by_ns, total_mass, 990).max(p95);
-    let p999 = quantile_from_mass_map(&mass_by_ns, total_mass, 999).max(p99);
-    let max_ns = global_max.max(p999);
-
-    Ok(LatencyPercentiles {
-        p50_ns: p50,
-        p90_ns: p90,
-        p95_ns: p95,
-        p99_ns: p99,
-        p999_ns: p999,
-        max_ns,
-    })
+        }),
+        0,
+    ))
 }
 
 /// Combine one or more per-workload [`LoadgenSummaryReport`]s into a unified
-/// trial summary using lossless merged HDR histograms when available (falling
-/// back to count-weighted empirical CDF mixture for summary-only reports),
-/// summed CPU saturation ratio across concurrent workloads, and preserved
-/// byte-cap / active-measurement-duration diagnostics.
+/// trial summary using lossless merged HDR histograms for mixed workloads
+/// (returning `latency: None` with `missing_latency_histograms > 0` if any
+/// active workload in a multi-workload trial omitted its histogram), summed CPU
+/// saturation ratio across concurrent workloads, and preserved byte-cap /
+/// active-measurement-duration diagnostics.
 pub fn aggregate_loadgen_reports(
     reports: &[LoadgenSummaryReport],
 ) -> Result<AggregatedLoadgenMetrics, ProviderError> {
@@ -2993,7 +3143,7 @@ pub fn aggregate_loadgen_reports(
         });
     }
 
-    let latency = combine_latency_distributions(reports)?;
+    let (latency, missing_latency_histograms) = combine_latency_distributions(reports)?;
     if reports.len() == 1 {
         let r = &reports[0];
         return Ok(AggregatedLoadgenMetrics {
@@ -3004,6 +3154,7 @@ pub fn aggregate_loadgen_reports(
             min_active_measure_duration_ms: r.active_measure_duration_ms,
             stopped_by_byte_cap: r.stopped_by_byte_cap,
             latency,
+            missing_latency_histograms,
             cpu_saturation_ratio: r.telemetry.cpu_saturation_ratio,
             saturated: r.telemetry.saturated,
             saturation_reasons: r.telemetry.saturation_reasons.clone(),
@@ -3054,6 +3205,7 @@ pub fn aggregate_loadgen_reports(
         min_active_measure_duration_ms: min_active_ms,
         stopped_by_byte_cap: any_byte_cap,
         latency,
+        missing_latency_histograms,
         cpu_saturation_ratio: all_cpu_known.then_some(cpu_sum),
         saturated: any_saturated,
         saturation_reasons: reasons,
@@ -3383,11 +3535,17 @@ impl ProcessTreeGuard {
         self.child.id()
     }
 
-    /// Non-blocking check for premature child exit; captures stderr if exited.
+    /// Non-blocking check for premature child exit; terminates any surviving
+    /// descendants in the child's process group and captures stderr if exited.
     pub fn has_exited(&mut self) -> Option<i32> {
         match self.child.try_wait() {
             Ok(Some(st)) => {
                 self.stopped = true;
+                terminate_detached_process_group(
+                    self.child.id(),
+                    self.use_sudo,
+                    Duration::from_millis(200),
+                );
                 self.finish_stderr(Duration::from_millis(500));
                 Some(st.code().unwrap_or(-1))
             }
@@ -3690,9 +3848,17 @@ pub fn evaluate_trial_observation(
     }
 
     // 4. Aggregate loadgen metrics, verify measurement window ran cleanly
-    //    (not truncated by `--max-bytes` or zero active duration / zero scheduled),
-    //    and check contamination (steal + loadgen CPU).
+    //    (not truncated by `--max-bytes`, zero active duration / zero scheduled,
+    //    or mixed-workload reports missing sparse latency histograms), and
+    //    check contamination (steal + loadgen CPU).
     let lg = aggregate_loadgen_reports(&obs.loadgen_reports)?;
+    let missing_mixed_latency_histograms = lg.latency.is_none();
+    if missing_mixed_latency_histograms {
+        discard_reasons.push(format!(
+            "mixed-workload trial cannot compute measured pooled latency percentiles: {} active workload report(s) omitted `latency_histogram`",
+            lg.missing_latency_histograms
+        ));
+    }
     if lg.stopped_by_byte_cap {
         let active_desc = lg
             .min_active_measure_duration_ms
@@ -3734,12 +3900,21 @@ pub fn evaluate_trial_observation(
             reason: discard_reasons.join("; "),
         }
     };
-    let retryable = !lg.stopped_by_byte_cap;
+    let retryable = !lg.stopped_by_byte_cap && !missing_mixed_latency_histograms;
 
     let timestamp_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
+
+    let latency = lg.latency.unwrap_or(LatencyPercentiles {
+        p50_ns: 0,
+        p90_ns: 0,
+        p95_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+        max_ns: 0,
+    });
 
     let record = TrialRecord {
         schema_version: TRIAL_SCHEMA_VERSION,
@@ -3756,7 +3931,7 @@ pub fn evaluate_trial_observation(
         offered_rps: spec.offered_rps,
         goodput_rps: lg.goodput_rps,
         error_rate: lg.error_rate,
-        latency: lg.latency,
+        latency,
         server_cpu_secs,
         completed_requests: lg.completed_requests,
         server_netns,
@@ -3830,31 +4005,153 @@ pub fn append_loadgen_barrier_args(
     args.push(measure_done_file.display().to_string());
 }
 
-/// RAII temporary barrier directory removed when the trial attempt finishes.
-struct BarrierDirGuard {
-    dir: PathBuf,
+static BARRIER_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically create a gate file (`measure.go`) inside `gate_dir` without ever
+/// following a symlink or overwriting an existing path: writes a unique
+/// `create_new` (`O_CREAT | O_EXCL`) temp file, sets explicit permissions, and
+/// links it into place with `fs::hard_link` (which fails with `AlreadyExists`
+/// if any entry or symlink already exists at `filename`).
+pub fn write_gate_file_atomic_nofollow(
+    gate_dir: &Path,
+    filename: &str,
+    contents: &[u8],
+    world_readable: bool,
+) -> Result<PathBuf, ProviderError> {
+    let mut comps = Path::new(filename).components();
+    let valid_name = matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !valid_name {
+        return Err(invalid_input(
+            "barrier.filename",
+            format!("gate filename `{filename}` must be a single path component"),
+        ));
+    }
+
+    let target = gate_dir.join(filename);
+    let seq = BARRIER_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = gate_dir.join(format!(".{filename}.tmp.{}.{seq}", std::process::id()));
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(if world_readable { 0o644 } else { 0o600 });
+    }
+    let mut file = open_opts.open(&tmp).map_err(|source| ProviderError::Io {
+        path: tmp.clone(),
+        source,
+    })?;
+    if let Err(source) = file.write_all(contents).and_then(|()| file.flush()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ProviderError::Io { path: tmp, source });
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if world_readable { 0o644 } else { 0o600 };
+        if let Err(source) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(ProviderError::Io { path: tmp, source });
+        }
+    }
+
+    let link_res = fs::hard_link(&tmp, &target);
+    let _ = fs::remove_file(&tmp);
+    link_res.map_err(|source| ProviderError::Io {
+        path: target.clone(),
+        source,
+    })?;
+    Ok(target)
+}
+
+/// RAII temporary barrier directories removed when the trial attempt finishes.
+///
+/// Strictly separates:
+/// - `gate_dir`: owned by the controller process (root when EUID 0), mode
+///   `0755` when dropping workloads to another UID (`0700` otherwise), holding
+///   the controller-written `measure.go` gate so config-controlled workloads
+///   can stat/read it but cannot plant symlinks or modify entries inside it.
+/// - `markers_dir`: owned by the workload UID:GID (mode `0700`), holding
+///   worker-written `warmup-*.done` and `measure-*.done` markers that the
+///   controller only inspects via `symlink_metadata`.
+#[derive(Debug)]
+pub struct BarrierDirGuard {
+    gate_dir: PathBuf,
+    markers_dir: PathBuf,
+    markers_drop_to: Option<(u32, u32)>,
+    world_readable_gate: bool,
 }
 
 impl BarrierDirGuard {
-    fn create(
+    /// Create fresh, separated `gate_dir` and `markers_dir` directories for a
+    /// trial attempt.
+    pub fn create(
         run_id: &str,
         attempt: usize,
         drop_to: Option<(u32, u32)>,
     ) -> Result<Self, ProviderError> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tokio-tune-barrier-{run_id}-{}-{attempt}-{nanos}",
-            std::process::id()
-        ));
-        // If running as UID 0 and dropping workloads to a non-root (uid, gid),
-        // create the 0700 barrier directory owned by that (uid, gid) via
-        // `setpriv` so dropped-privilege loadgen workers can write markers while
-        // other local users cannot access it.
         let running_as_root = matches!(detect_current_uid_gid(), Some((0, _)));
-        if running_as_root && let Some((uid, gid)) = drop_to {
+        let markers_drop_to = if running_as_root { drop_to } else { None };
+        let world_readable_gate = markers_drop_to.is_some();
+
+        let safe_run_id: String = run_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(40)
+            .collect();
+
+        let (gate_dir, markers_dir) = loop {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = BARRIER_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let suffix = format!(
+                "{safe_run_id}-{}-{attempt}-{nanos}-{seq}",
+                std::process::id()
+            );
+            let gate = std::env::temp_dir().join(format!("tokio-tune-gate-{suffix}"));
+            let markers = std::env::temp_dir().join(format!("tokio-tune-markers-{suffix}"));
+
+            // Atomic mkdir (`create_dir`, never `create_dir_all`) fails if a
+            // symlink or pre-existing directory is already at `gate`.
+            match fs::create_dir(&gate) {
+                Ok(()) => break (gate, markers),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(ProviderError::Io { path: gate, source });
+                }
+            }
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let gate_mode = if world_readable_gate { 0o755 } else { 0o700 };
+            if let Err(source) =
+                fs::set_permissions(&gate_dir, fs::Permissions::from_mode(gate_mode))
+            {
+                let _ = fs::remove_dir_all(&gate_dir);
+                return Err(ProviderError::Io {
+                    path: gate_dir,
+                    source,
+                });
+            }
+        }
+
+        if let Some((uid, gid)) = markers_drop_to {
             let status = Command::new("setpriv")
                 .args([
                     "--reuid",
@@ -3867,47 +4164,263 @@ impl BarrierDirGuard {
                     "mkdir",
                     "-m",
                     "700",
-                    &dir.display().to_string(),
+                    "--",
+                    &markers_dir.display().to_string(),
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
-                .map_err(|source| ProviderError::CommandIo {
-                    program: "setpriv".to_owned(),
-                    source,
+                .map_err(|source| {
+                    let _ = fs::remove_dir_all(&gate_dir);
+                    ProviderError::CommandIo {
+                        program: "setpriv".to_owned(),
+                        source,
+                    }
                 })?;
             if !status.success() {
+                let _ = fs::remove_dir_all(&gate_dir);
                 return Err(ProviderError::Telemetry {
                     reason: format!(
-                        "failed to create barrier directory `{}` as {uid}:{gid}",
-                        dir.display()
+                        "failed to create workload markers directory `{}` as {uid}:{gid}",
+                        markers_dir.display()
                     ),
                 });
             }
-            return Ok(Self { dir });
+        } else {
+            if let Err(source) = fs::create_dir(&markers_dir) {
+                let _ = fs::remove_dir_all(&gate_dir);
+                return Err(ProviderError::Io {
+                    path: markers_dir,
+                    source,
+                });
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(source) =
+                    fs::set_permissions(&markers_dir, fs::Permissions::from_mode(0o700))
+                {
+                    let _ = fs::remove_dir_all(&gate_dir);
+                    let _ = fs::remove_dir_all(&markers_dir);
+                    return Err(ProviderError::Io {
+                        path: markers_dir,
+                        source,
+                    });
+                }
+            }
         }
 
-        fs::create_dir_all(&dir).map_err(|source| ProviderError::Io {
-            path: dir.clone(),
-            source,
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
-        Ok(Self { dir })
+        Ok(Self {
+            gate_dir,
+            markers_dir,
+            markers_drop_to,
+            world_readable_gate,
+        })
     }
 
-    fn path(&self) -> &Path {
-        &self.dir
+    /// Controller-owned directory where `measure.go` is written.
+    #[must_use]
+    pub fn gate_dir(&self) -> &Path {
+        &self.gate_dir
+    }
+
+    /// Full path to `measure.go` inside [`Self::gate_dir`].
+    #[must_use]
+    pub fn gate_file(&self) -> PathBuf {
+        self.gate_dir.join("measure.go")
+    }
+
+    /// Workload-owned directory where worker marker files are created.
+    #[must_use]
+    pub fn markers_dir(&self) -> &Path {
+        &self.markers_dir
+    }
+
+    /// Whether `measure.go` needs `0644` permissions so dropped-privilege
+    /// workloads can read it across UID boundaries.
+    #[must_use]
+    pub const fn world_readable_gate(&self) -> bool {
+        self.world_readable_gate
     }
 }
 
 impl Drop for BarrierDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_dir_all(&self.gate_dir);
+        if let Some((uid, gid)) = self.markers_drop_to {
+            let removed_unpriv = Command::new("setpriv")
+                .args([
+                    "--reuid",
+                    &uid.to_string(),
+                    "--regid",
+                    &gid.to_string(),
+                    "--clear-groups",
+                    "--no-new-privs",
+                    "--",
+                    "rm",
+                    "-rf",
+                    "--",
+                    &self.markers_dir.display().to_string(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !removed_unpriv {
+                let _ = fs::remove_dir_all(&self.markers_dir);
+            }
+        } else {
+            let _ = fs::remove_dir_all(&self.markers_dir);
+        }
+    }
+}
+
+/// RAII worker-thread pool managing concurrent loadgen subprocesses for a trial
+/// attempt.
+///
+/// Guarantees that even on early error return (`?`) or unwind (e.g. a failed
+/// pre/post qdisc snapshot), every worker's measurement gate is unblocked with
+/// `"abort\n"`, every active child process group is terminated, and every
+/// worker thread is joined before [`BarrierDirGuard`], [`ProcessTreeGuard`], or
+/// [`SysctlTransaction`] drops.
+pub struct LoadgenWorkerPool {
+    handles: Vec<thread::JoinHandle<CancellableExec>>,
+    cancel: Arc<AtomicBool>,
+    gate_dir: PathBuf,
+    world_readable_gate: bool,
+    gate_released: bool,
+}
+
+impl LoadgenWorkerPool {
+    /// Spawn one background thread per command in `commands`, returning the
+    /// RAII pool guard alongside per-worker exit flags paired 1:1 with
+    /// `commands`.
+    #[must_use]
+    pub fn spawn(
+        commands: Vec<ExecRequest>,
+        gate_dir: PathBuf,
+        world_readable_gate: bool,
+    ) -> (Self, Vec<Arc<AtomicBool>>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::with_capacity(commands.len());
+        let mut exited_flags = Vec::with_capacity(commands.len());
+
+        for req in commands {
+            let exited = Arc::new(AtomicBool::new(false));
+            let exited_ref = Arc::clone(&exited);
+            let cancel_ref = Arc::clone(&cancel);
+            handles.push(thread::spawn(move || {
+                let runner = SystemCommandRunner;
+                let res = match runner.run_cancellable(&req, Some(&cancel_ref)) {
+                    CancellableExec::Cancelled => CancellableExec::Cancelled,
+                    CancellableExec::Completed(Ok(out)) => {
+                        if out.is_success() {
+                            CancellableExec::Completed(Ok(out))
+                        } else {
+                            CancellableExec::Completed(Err(ProviderError::CommandFailed {
+                                program: req.program,
+                                args: req.args,
+                                exit_code: out.exit_code,
+                                stderr: out.stderr,
+                            }))
+                        }
+                    }
+                    CancellableExec::Completed(Err(err)) => CancellableExec::Completed(Err(err)),
+                };
+                exited_ref.store(true, Ordering::Release);
+                res
+            }));
+            exited_flags.push(exited);
+        }
+
+        (
+            Self {
+                handles,
+                cancel,
+                gate_dir,
+                world_readable_gate,
+                gate_released: false,
+            },
+            exited_flags,
+        )
+    }
+
+    /// Atomically release `measure.go` with `"go\n"` inside the controller-owned
+    /// `gate_dir` without following symlinks.
+    pub fn release_gate_go(&mut self) -> Result<(), ProviderError> {
+        if self.gate_released {
+            return Ok(());
+        }
+        self.gate_released = true;
+        let _ = write_gate_file_atomic_nofollow(
+            &self.gate_dir,
+            "measure.go",
+            b"go\n",
+            self.world_readable_gate,
+        )?;
+        Ok(())
+    }
+
+    /// Signal cancellation, write `"abort\n"` to `measure.go` if not yet
+    /// released, and join every worker thread, returning any outputs and the
+    /// first genuine non-cancellation error observed.
+    pub fn abort_and_collect(mut self) -> (Vec<ExecOutput>, Option<ProviderError>) {
+        self.signal_abort();
+        self.drain_join()
+    }
+
+    /// Join every worker thread normally (without cancelling), returning all
+    /// successful outputs and the first error if any worker failed or panicked.
+    pub fn join_all(mut self) -> (Vec<ExecOutput>, Option<ProviderError>) {
+        self.drain_join()
+    }
+
+    fn signal_abort(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if !self.gate_released {
+            self.gate_released = true;
+            let _ = write_gate_file_atomic_nofollow(
+                &self.gate_dir,
+                "measure.go",
+                b"abort\n",
+                self.world_readable_gate,
+            );
+        }
+    }
+
+    fn drain_join(&mut self) -> (Vec<ExecOutput>, Option<ProviderError>) {
+        let mut outputs = Vec::with_capacity(self.handles.len());
+        let mut first_err: Option<ProviderError> = None;
+        for h in self.handles.drain(..) {
+            match h.join() {
+                Ok(CancellableExec::Completed(Ok(out))) => outputs.push(out),
+                Ok(CancellableExec::Completed(Err(err))) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Ok(CancellableExec::Cancelled) => {}
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(ProviderError::Telemetry {
+                            reason: "loadgen worker thread panicked".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        (outputs, first_err)
+    }
+}
+
+impl Drop for LoadgenWorkerPool {
+    fn drop(&mut self) {
+        if !self.handles.is_empty() {
+            self.signal_abort();
+            let _ = self.drain_join();
+        }
     }
 }
 
@@ -3916,14 +4429,20 @@ impl Drop for BarrierDirGuard {
 pub enum BarrierWaitStatus {
     /// Every expected marker file appeared before `timeout`.
     AllReady,
-    /// At least one worker thread exited before all markers appeared.
+    /// At least one worker thread exited while its corresponding marker file
+    /// was still missing.
     WorkerExitedEarly,
     /// `timeout` elapsed before all markers appeared.
     TimedOut,
 }
 
-/// Poll until every path in `markers` exists, or until any `worker_exited` flag
-/// becomes `true`, or until `timeout` expires.
+/// Poll until every path in `markers` exists (via `symlink_metadata`, never
+/// following symlinks), or until a worker whose paired marker is still missing
+/// sets its `worker_exited[idx]` flag to `true`, or until `timeout` expires.
+///
+/// Workers that already wrote their marker and exited cleanly do NOT trigger
+/// [`BarrierWaitStatus::WorkerExitedEarly`] while peer workloads are still
+/// completing.
 #[must_use]
 pub fn wait_for_barrier_files(
     markers: &[PathBuf],
@@ -3932,11 +4451,22 @@ pub fn wait_for_barrier_files(
 ) -> BarrierWaitStatus {
     let deadline = Instant::now() + timeout;
     loop {
-        if markers.iter().all(|p| p.exists()) {
+        if markers.iter().all(|p| fs::symlink_metadata(p).is_ok()) {
             return BarrierWaitStatus::AllReady;
         }
-        if worker_exited.iter().any(|f| f.load(Ordering::Acquire)) {
-            return BarrierWaitStatus::WorkerExitedEarly;
+        for (idx, marker) in markers.iter().enumerate() {
+            if fs::symlink_metadata(marker).is_ok() {
+                continue;
+            }
+            if let Some(flag) = worker_exited.get(idx)
+                && flag.load(Ordering::Acquire)
+            {
+                // Re-check marker after Acquire load to eliminate TOCTOU when a
+                // worker created its marker immediately before exiting.
+                if fs::symlink_metadata(marker).is_err() {
+                    return BarrierWaitStatus::WorkerExitedEarly;
+                }
+            }
         }
         if Instant::now() >= deadline {
             return BarrierWaitStatus::TimedOut;
@@ -3946,10 +4476,10 @@ pub fn wait_for_barrier_files(
 }
 
 /// Orchestrate a single live §8 trial inside an already-provisioned `LocalNetns`
-/// topology, including qdisc verification, sysctl snapshot/apply/restore,
-/// measurement-window-aligned server probe & `nstat -az` cross-check,
-/// `/proc/stat` steal-time sampling, safe stale probe-socket cleanup, and
-/// automatic retry on contamination.
+/// topology, including exclusive prefix lease verification, qdisc verification,
+/// sysctl snapshot/apply/restore, measurement-window-aligned server probe &
+/// `nstat -az` cross-check, `/proc/stat` steal-time sampling, safe stale
+/// probe-socket cleanup, and automatic retry on contamination.
 pub fn run_local_netns_trial(
     provider: &LocalNetns<SystemCommandRunner>,
     harness: &HarnessConfig,
@@ -3992,6 +4522,7 @@ pub fn run_local_netns_trial(
         .get("prefix")
         .cloned()
         .unwrap_or_else(|| provider.prefix_for_run(&nodes.run_id));
+    let _trial_lease = provider.ensure_prefix_lease(&prefix, &nodes.run_id)?;
     let mtu = provider.config().mtu;
     let host_fp = provider.fingerprint(&nodes.server)?;
     let server_ns = nodes.server.namespace.as_deref().ok_or_else(|| {
@@ -4098,20 +4629,22 @@ pub fn run_local_netns_trial(
             &mut target_guard,
         )?;
 
-        // 5. Launch weighted open-loop loadgen workers with a warmup/measure
-        //    barrier so server CPU, transport counters, nstat, steal time, and
-        //    qdisc snapshots strictly bracket the measured window (excluding
-        //    driver startup, connection setup, warmup traffic, and drain exit).
+        // 5. Launch weighted open-loop loadgen workers with strictly separated
+        //    controller-owned gate_dir (`measure.go`) and workload-owned
+        //    markers_dir (`warmup-*.done`, `measure-*.done`), managed by an
+        //    RAII `LoadgenWorkerPool` declared AFTER `barrier_dir` so any early
+        //    error/unwind aborts and joins all workers before cleanup.
         let barrier_dir = BarrierDirGuard::create(&spec.run_id, attempt, workload_drop_to)?;
-        let go_file = barrier_dir.path().join("measure.go");
+        let go_file = barrier_dir.gate_file();
         let mut warmup_markers = Vec::with_capacity(base_loadgen_args.len());
         let mut done_markers = Vec::with_capacity(base_loadgen_args.len());
-        let mut worker_exited = Vec::with_capacity(base_loadgen_args.len());
         let mut wrapped_loadgens = Vec::with_capacity(base_loadgen_args.len());
 
         for (idx, base_args) in base_loadgen_args.iter().enumerate() {
-            let w_done = barrier_dir.path().join(format!("warmup-{idx}.done"));
-            let m_done = barrier_dir.path().join(format!("measure-{idx}.done"));
+            let w_done = barrier_dir.markers_dir().join(format!("warmup-{idx}.done"));
+            let m_done = barrier_dir
+                .markers_dir()
+                .join(format!("measure-{idx}.done"));
             let mut args = base_args.clone();
             append_loadgen_barrier_args(&mut args, &w_done, &go_file, &m_done);
             let req = ExecRequest::new(spec.loadgen_bin.display().to_string())
@@ -4121,32 +4654,44 @@ pub fn run_local_netns_trial(
             wrapped_loadgens.push(provider.wrap_node_exec(client_node, &req)?);
             warmup_markers.push(w_done);
             done_markers.push(m_done);
-            worker_exited.push(Arc::new(AtomicBool::new(false)));
         }
 
-        let mut handles = Vec::with_capacity(wrapped_loadgens.len());
-        for (wrapped, exited_flag) in wrapped_loadgens.into_iter().zip(worker_exited.iter()) {
-            let flag = Arc::clone(exited_flag);
-            handles.push(thread::spawn(move || {
-                let runner = SystemCommandRunner;
-                let res = run_checked(&runner, &wrapped).and_then(|out| {
-                    serde_json::from_str::<LoadgenSummaryReport>(&out.stdout).map_err(|e| {
-                        ProviderError::Telemetry {
-                            reason: format!("invalid `tokio-tune-loadgen` JSON output: {e}"),
-                        }
-                    })
-                });
-                flag.store(true, Ordering::Release);
-                res
-            }));
-        }
+        let (mut worker_pool, worker_exited) = LoadgenWorkerPool::spawn(
+            wrapped_loadgens,
+            barrier_dir.gate_dir().to_path_buf(),
+            barrier_dir.world_readable_gate(),
+        );
 
-        // 6. Wait for all loadgen workers to finish connection setup + warmup,
-        //    then capture aligned `before` snapshots and release `go_file`.
+        // 6. Wait for all loadgen workers to finish connection setup + warmup.
+        //    Reject unsuccessful warmup barrier completion immediately after
+        //    aborting and joining every worker.
         let warmup_wait_timeout = spec.warmup + Duration::from_secs(45);
         let warmup_status =
             wait_for_barrier_files(&warmup_markers, &worker_exited, warmup_wait_timeout);
+        if warmup_status != BarrierWaitStatus::AllReady {
+            let (_, first_load_err) = worker_pool.abort_and_collect();
+            drop(barrier_dir);
+            target_guard.stop();
+            drop(probe_socket_cleanup);
+            let _ = sysctl_tx.restore();
+            if let Some(err) = first_load_err {
+                return Err(err);
+            }
+            return Err(match warmup_status {
+                BarrierWaitStatus::TimedOut => ProviderError::Timeout {
+                    command: "loadgen warmup-done barrier".to_owned(),
+                    timeout: warmup_wait_timeout,
+                },
+                BarrierWaitStatus::WorkerExitedEarly => ProviderError::Telemetry {
+                    reason: "loadgen worker exited before signaling warmup-done barrier".to_owned(),
+                },
+                BarrierWaitStatus::AllReady => unreachable!(),
+            });
+        }
 
+        // Capture aligned `before` snapshots; any `?` drops `worker_pool`
+        // cleanly (writing `"abort\n"`, cancelling & joining all workers)
+        // before `barrier_dir`, `target_guard`, and `sysctl_tx` unwind.
         let (qdisc_server_before, qdisc_client_before) =
             provider.read_endpoint_qdisc_stats(&prefix)?;
         let proc_stat_before = read_host_proc_stat_cpu().ok();
@@ -4167,14 +4712,36 @@ pub fn run_local_netns_trial(
             .as_ref()
             .map(|_| Err("Unix domain sockets are unsupported on this platform".to_owned()));
 
-        // Always release `go_file` (even if a peer exited early) so remaining
-        // loadgen workers never wait on the gate.
-        let _ = fs::write(&go_file, b"go\n");
+        // Atomically release `measure.go` inside the controller-owned gate_dir.
+        worker_pool.release_gate_go()?;
 
-        // 7. Wait for all loadgen workers to finish measuring + draining, then
-        //    immediately capture aligned `after` snapshots before joining.
+        // 7. Wait for EVERY loadgen worker to signal its `measure-*.done`
+        //    marker (ignoring clean exits of peers whose markers already exist).
+        //    Reject unsuccessful measurement barrier completion so post-trial
+        //    snapshots can never undercount server CPU or transport activity.
         let measure_wait_timeout = spec.duration + Duration::from_secs(45);
-        let _ = wait_for_barrier_files(&done_markers, &worker_exited, measure_wait_timeout);
+        let measure_status =
+            wait_for_barrier_files(&done_markers, &worker_exited, measure_wait_timeout);
+        if measure_status != BarrierWaitStatus::AllReady {
+            let (_, first_load_err) = worker_pool.abort_and_collect();
+            drop(barrier_dir);
+            target_guard.stop();
+            drop(probe_socket_cleanup);
+            let _ = sysctl_tx.restore();
+            if let Some(err) = first_load_err {
+                return Err(err);
+            }
+            return Err(match measure_status {
+                BarrierWaitStatus::TimedOut => ProviderError::Timeout {
+                    command: "loadgen measure-done barrier".to_owned(),
+                    timeout: measure_wait_timeout,
+                },
+                BarrierWaitStatus::WorkerExitedEarly => ProviderError::Telemetry {
+                    reason: "loadgen worker exited before signaling measure-done barrier; refusing misaligned post-measurement snapshots".to_owned(),
+                },
+                BarrierWaitStatus::AllReady => unreachable!(),
+            });
+        }
 
         #[cfg(unix)]
         let probe_after = harness
@@ -4193,30 +4760,11 @@ pub fn run_local_netns_trial(
         let nstat_server_after = provider.snapshot_nstat(server_ns).ok();
         let nstat_client_after = provider.snapshot_nstat(client_ns).ok();
         let proc_stat_after = read_host_proc_stat_cpu().ok();
-        let (qdisc_server_after, qdisc_client_after) =
-            provider.read_endpoint_qdisc_stats(&prefix)?;
+        let qdisc_after_res = provider.read_endpoint_qdisc_stats(&prefix);
 
-        // Always join every worker thread before propagating any error so no
-        // background loadgen child outlives the trial.
-        let mut loadgen_reports = Vec::with_capacity(handles.len());
-        let mut first_load_err: Option<ProviderError> = None;
-        for h in handles {
-            match h.join() {
-                Ok(Ok(rep)) => loadgen_reports.push(rep),
-                Ok(Err(err)) => {
-                    if first_load_err.is_none() {
-                        first_load_err = Some(err);
-                    }
-                }
-                Err(_) => {
-                    if first_load_err.is_none() {
-                        first_load_err = Some(ProviderError::Telemetry {
-                            reason: "loadgen worker thread panicked".to_owned(),
-                        });
-                    }
-                }
-            }
-        }
+        // Always join every worker thread before propagating any snapshot or
+        // worker error so no background loadgen child outlives the trial.
+        let (worker_outputs, first_load_err) = worker_pool.join_all();
         drop(barrier_dir);
 
         // 8. Stop server process tree, clean stale probe socket, and restore sysctls.
@@ -4226,14 +4774,24 @@ pub fn run_local_netns_trial(
             let _ = sysctl_tx.restore();
             return Err(err);
         }
-        if warmup_status == BarrierWaitStatus::TimedOut {
-            let _ = sysctl_tx.restore();
-            return Err(ProviderError::Timeout {
-                command: "loadgen warmup-done barrier".to_owned(),
-                timeout: warmup_wait_timeout,
-            });
-        }
+        let (qdisc_server_after, qdisc_client_after) = match qdisc_after_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = sysctl_tx.restore();
+                return Err(err);
+            }
+        };
         sysctl_tx.restore()?;
+
+        let mut loadgen_reports = Vec::with_capacity(worker_outputs.len());
+        for out in worker_outputs {
+            let rep = serde_json::from_str::<LoadgenSummaryReport>(&out.stdout).map_err(|e| {
+                ProviderError::Telemetry {
+                    reason: format!("invalid `tokio-tune-loadgen` JSON output: {e}"),
+                }
+            })?;
+            loadgen_reports.push(rep);
+        }
 
         let probe = match (probe_before, probe_after) {
             (Some(before), Some(after)) => ProbeObservation::configured(before, after),

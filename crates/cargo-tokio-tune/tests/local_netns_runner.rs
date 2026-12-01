@@ -1398,23 +1398,42 @@ fn byte_budget_loadgen_args_and_aggregation() {
 
     // aggregate_loadgen_reports: empty, single, multi-workload
     assert!(aggregate_loadgen_reports(&[]).is_err());
-    let r1 = make_clean_loadgen_report(600.0, Some(0.20));
+    let mut r1 = make_clean_loadgen_report(600.0, Some(0.20));
+    r1.aggregate.latency_histogram = Some(LoadgenLatencyHistogram {
+        sig_digits: 3,
+        max_value_ns: 600_000_000_000,
+        total_count: 1000,
+        min_ns: 2_000_000,
+        max_ns: 9_000_000,
+        bins: vec![(1_998_848, 2_000_895, 990), (8_994_816, 9_003_007, 10)],
+    });
     let mut r2 = make_clean_loadgen_report(400.0, Some(0.30));
     r2.aggregate.scheduled = 500;
     r2.aggregate.ok = 450;
     r2.aggregate.latency.p99_ns = 11_000_000;
+    r2.aggregate.latency_histogram = Some(LoadgenLatencyHistogram {
+        sig_digits: 3,
+        max_value_ns: 600_000_000_000,
+        total_count: 450,
+        min_ns: 2_000_000,
+        max_ns: 11_000_000,
+        bins: vec![(1_998_848, 2_000_895, 430), (10_993_664, 11_001_855, 20)],
+    });
     r2.telemetry.saturated = true;
     r2.telemetry.saturation_reasons.push("lag".to_owned());
 
     let single = aggregate_loadgen_reports(std::slice::from_ref(&r1)).unwrap();
     assert_eq!(single.goodput_rps, 600.0);
     assert_eq!(single.cpu_saturation_ratio, Some(0.20));
+    assert!(single.latency.is_some());
+    assert_eq!(single.missing_latency_histograms, 0);
 
     let multi = aggregate_loadgen_reports(&[r1, r2]).unwrap();
     assert!((multi.goodput_rps - 1000.0).abs() < 1e-9);
     assert_eq!(multi.completed_requests, 1450);
     assert!((multi.error_rate - (50.0 / 1500.0)).abs() < 1e-9);
-    assert_eq!(multi.latency.p99_ns, 11_000_000);
+    assert_eq!(multi.missing_latency_histograms, 0);
+    assert_eq!(multi.latency.unwrap().p99_ns, 11_000_000);
     assert!((multi.cpu_saturation_ratio.unwrap() - 0.50).abs() < 1e-9);
     assert!(multi.saturated);
     assert_eq!(multi.saturation_reasons, vec!["lag"]);
@@ -2200,6 +2219,43 @@ fn cleanup_stale_unix_socket_removes_dead_socket_and_rejects_live_or_non_socket(
 }
 
 #[cfg(unix)]
+fn is_process_running_non_zombie(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => false,
+            Ok(raw) => {
+                match cargo_tokio_tune::netns_runner::parse_proc_stat_state_and_start_ticks(&raw) {
+                    Some(('Z' | 'X' | 'x', _)) => false,
+                    Some(_) => true,
+                    None => false,
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(unix)]
+fn wait_until_not_running(pid: u32, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if !is_process_running_non_zombie(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    !is_process_running_non_zombie(pid)
+}
+
+#[cfg(unix)]
 #[test]
 fn process_tree_guard_terminates_wrapper_and_descendants_without_stderr_deadlock() {
     use cargo_tokio_tune::netns_runner::ProcessTreeGuard;
@@ -2251,15 +2307,58 @@ fn process_tree_guard_terminates_wrapper_and_descendants_without_stderr_deadlock
         guard.captured_stderr()
     );
 
-    // Verify grandchild process is actually dead (`kill -0 <child_pid>` fails).
-    let still_alive = std::process::Command::new("kill")
-        .args(["-0", &child_pid.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    // Verify grandchild process is terminated (distinguishing an active process
+    // from a terminated zombie awaiting PID 1 reaping, where `kill -0` still
+    // returns 0).
     assert!(
-        !still_alive,
-        "descendant pid {child_pid} survived ProcessTreeGuard::stop()"
+        wait_until_not_running(child_pid, Duration::from_millis(500)),
+        "descendant pid {child_pid} is still running after ProcessTreeGuard::stop()"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn process_tree_guard_kills_surviving_descendants_when_wrapper_exits_early() {
+    use cargo_tokio_tune::netns_runner::ProcessTreeGuard;
+    use std::time::Instant;
+
+    let dir = temp_dir("proc-tree-early-exit");
+    let child_pid_file = dir.join("child.pid");
+    let script = format!(
+        "sleep 60 & echo $! > {}; echo early_wrapper_exit >&2; exit 7",
+        child_pid_file.display()
+    );
+    let req = ExecRequest::new("sh").args(["-c", &script]);
+    let mut guard = ProcessTreeGuard::spawn(&req, false).expect("spawn wrapper");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut exit_code = None;
+    while Instant::now() < deadline {
+        if let Some(code) = guard.has_exited() {
+            exit_code = Some(code);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(exit_code, Some(7));
+    assert!(
+        guard.captured_stderr().contains("early_wrapper_exit"),
+        "expected stderr before early exit, got: {:?}",
+        guard.captured_stderr()
+    );
+
+    let child_pid: u32 = std::fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    drop(guard);
+
+    assert!(
+        wait_until_not_running(child_pid, Duration::from_millis(500)),
+        "background descendant pid {child_pid} survived early wrapper exit"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2482,17 +2581,62 @@ fn barrier_helpers_append_args_and_detect_ready_early_exit_and_timeout() {
         BarrierWaitStatus::AllReady
     );
 
+    // 4. Multi-worker: worker 0 wrote its marker and exited cleanly while
+    //    worker 1 is still measuring -> MUST NOT trigger WorkerExitedEarly!
+    let m0 = dir.join("measure-0.done");
+    let m1 = dir.join("measure-1.done");
+    std::fs::write(&m0, b"done\n").unwrap();
+    let f0 = Arc::new(AtomicBool::new(true));
+    let f1 = Arc::new(AtomicBool::new(false));
+    let m1_writer = m1.clone();
+    let bg = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        std::fs::write(&m1_writer, b"done\n").unwrap();
+    });
+    assert_eq!(
+        wait_for_barrier_files(
+            &[m0.clone(), m1.clone()],
+            &[Arc::clone(&f0), Arc::clone(&f1)],
+            Duration::from_secs(2)
+        ),
+        BarrierWaitStatus::AllReady
+    );
+    bg.join().unwrap();
+
+    // 5. Multi-worker: worker 0 finished cleanly with marker, worker 1 exited
+    //    WITHOUT writing its marker -> MUST return WorkerExitedEarly!
+    let m2_missing = dir.join("measure-2-missing.done");
+    f1.store(true, Ordering::Release);
+    assert_eq!(
+        wait_for_barrier_files(&[m0, m2_missing], &[f0, f1], Duration::from_secs(1)),
+        BarrierWaitStatus::WorkerExitedEarly
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn aggregate_loadgen_reports_computes_combined_distribution_percentiles() {
-    // 1. Summary-only exact reproducer: 1,000 requests at 1 ms + 1 request at 100 ms.
-    //    Mixed p50 and p99 MUST be 1 ms (not 100 ms!), while max is 100 ms.
-    let mut fast = make_clean_loadgen_report(1000.0, Some(0.20));
-    fast.aggregate.scheduled = 1000;
-    fast.aggregate.ok = 1000;
-    fast.aggregate.latency = LoadgenLatencySummary {
+    // 1. Astra's exact mixed-workload counterexample:
+    //    - Workload A: 989 requests at 1 ms + 11 requests at 100 ms (ok = 1000, p99 = 100 ms)
+    //    - Workload B: 1000 requests at 1 ms (ok = 1000, p99 = 1 ms)
+    //    True pooled distribution has 1989/2000 at 1 ms -> actual pooled p99 = 1 ms.
+    let mut workload_a_summary = make_clean_loadgen_report(1000.0, Some(0.20));
+    workload_a_summary.aggregate.scheduled = 1000;
+    workload_a_summary.aggregate.ok = 1000;
+    workload_a_summary.aggregate.latency = LoadgenLatencySummary {
+        p50_ns: 1_000_000,
+        p90_ns: 1_000_000,
+        p95_ns: 1_000_000,
+        p99_ns: 100_000_000,
+        p999_ns: 100_000_000,
+        max_ns: 100_000_000,
+    };
+
+    let mut workload_b_summary = make_clean_loadgen_report(1000.0, Some(0.20));
+    workload_b_summary.aggregate.scheduled = 1000;
+    workload_b_summary.aggregate.ok = 1000;
+    workload_b_summary.aggregate.latency = LoadgenLatencySummary {
         p50_ns: 1_000_000,
         p90_ns: 1_000_000,
         p95_ns: 1_000_000,
@@ -2501,30 +2645,44 @@ fn aggregate_loadgen_reports_computes_combined_distribution_percentiles() {
         max_ns: 1_000_000,
     };
 
-    let mut slow_one = make_clean_loadgen_report(1.0, Some(0.05));
-    slow_one.aggregate.scheduled = 1;
-    slow_one.aggregate.ok = 1;
-    slow_one.aggregate.latency = LoadgenLatencySummary {
-        p50_ns: 100_000_000,
-        p90_ns: 100_000_000,
-        p95_ns: 100_000_000,
-        p99_ns: 100_000_000,
-        p999_ns: 100_000_000,
+    // 1a. Summary-only multi-workload reports CANNOT produce a measured pooled p99:
+    //     `latency` MUST be `None` (never fabricated 100 ms) and trial evaluation
+    //     MUST discard the attempt non-retryably so it never enters scoring/SLO/equivalence.
+    let summary_only =
+        aggregate_loadgen_reports(&[workload_a_summary.clone(), workload_b_summary.clone()])
+            .unwrap();
+    assert_eq!(summary_only.completed_requests, 2000);
+    assert!(summary_only.latency.is_none());
+    assert_eq!(summary_only.missing_latency_histograms, 2);
+
+    let spec = make_trial_spec();
+    let fp = HostFingerprint::detect();
+    let mut summary_obs = make_clean_observation();
+    summary_obs.loadgen_reports = vec![workload_a_summary.clone(), workload_b_summary.clone()];
+    let eval_summary = evaluate_trial_observation(&spec, &fp, &summary_obs).unwrap();
+    assert!(!eval_summary.retryable);
+    assert!(
+        matches!(
+            eval_summary.record.status,
+            TrialStatus::Discarded { ref reason } if reason.contains("latency_histogram")
+        ),
+        "expected non-retryable discard for summary-only mixed workload, got {:?}",
+        eval_summary.record.status
+    );
+
+    // 1b. With lossless sparse HDR histograms on both workloads, pooled p99 is
+    //     measured exactly as 1 ms and the trial is Valid!
+    let mut workload_a_hist = workload_a_summary.clone();
+    workload_a_hist.aggregate.latency_histogram = Some(LoadgenLatencyHistogram {
+        sig_digits: 3,
+        max_value_ns: 600_000_000_000,
+        total_count: 1000,
+        min_ns: 1_000_000,
         max_ns: 100_000_000,
-    };
-
-    let summary_combined = aggregate_loadgen_reports(&[fast.clone(), slow_one.clone()]).unwrap();
-    assert_eq!(summary_combined.completed_requests, 1001);
-    assert_eq!(summary_combined.latency.p50_ns, 1_000_000);
-    assert_eq!(summary_combined.latency.p90_ns, 1_000_000);
-    assert_eq!(summary_combined.latency.p95_ns, 1_000_000);
-    assert_eq!(summary_combined.latency.p99_ns, 1_000_000);
-    assert_eq!(summary_combined.latency.p999_ns, 1_000_000);
-    assert_eq!(summary_combined.latency.max_ns, 100_000_000);
-
-    // 2. Lossless sparse HDR histogram merge across workloads.
-    let mut fast_hist = fast.clone();
-    fast_hist.aggregate.latency_histogram = Some(LoadgenLatencyHistogram {
+        bins: vec![(999_936, 1_000_000, 989), (99_942_400, 100_000_000, 11)],
+    });
+    let mut workload_b_hist = workload_b_summary.clone();
+    workload_b_hist.aggregate.latency_histogram = Some(LoadgenLatencyHistogram {
         sig_digits: 3,
         max_value_ns: 600_000_000_000,
         total_count: 1000,
@@ -2532,45 +2690,335 @@ fn aggregate_loadgen_reports_computes_combined_distribution_percentiles() {
         max_ns: 1_000_000,
         bins: vec![(999_936, 1_000_447, 1000)],
     });
-    let mut slow_hist = slow_one.clone();
-    slow_hist.aggregate.latency_histogram = Some(LoadgenLatencyHistogram {
-        sig_digits: 3,
-        max_value_ns: 600_000_000_000,
-        total_count: 1,
-        min_ns: 100_000_000,
-        max_ns: 100_000_000,
-        bins: vec![(99_942_400, 100_007_935, 1)],
-    });
 
-    let hist_combined = aggregate_loadgen_reports(&[fast_hist.clone(), slow_hist.clone()]).unwrap();
-    assert_eq!(hist_combined.latency.p50_ns, 1_000_447);
-    assert_eq!(hist_combined.latency.p99_ns, 1_000_447);
-    assert_eq!(hist_combined.latency.max_ns, 100_000_000);
+    let hist_combined =
+        aggregate_loadgen_reports(&[workload_a_hist.clone(), workload_b_hist.clone()]).unwrap();
+    assert_eq!(hist_combined.missing_latency_histograms, 0);
+    let measured = hist_combined.latency.expect("measured merged percentiles");
+    assert_eq!(measured.p50_ns, 1_000_000);
+    assert_eq!(measured.p99_ns, 1_000_000);
+    assert_eq!(measured.p999_ns, 100_000_000);
+    assert_eq!(measured.max_ns, 100_000_000);
 
-    // 3. Mixed histogram + summary-only report combines cleanly by request count.
-    let mixed_combined = aggregate_loadgen_reports(&[fast_hist.clone(), slow_one]).unwrap();
-    assert_eq!(mixed_combined.latency.p50_ns, 1_000_000);
-    assert_eq!(mixed_combined.latency.p99_ns, 1_000_000);
-    assert_eq!(mixed_combined.latency.max_ns, 100_000_000);
+    let mut hist_obs = make_clean_observation();
+    hist_obs.loadgen_reports = vec![workload_a_hist.clone(), workload_b_hist.clone()];
+    let eval_hist = evaluate_trial_observation(&spec, &fp, &hist_obs).unwrap();
+    assert_eq!(eval_hist.record.status, TrialStatus::Valid);
+    assert_eq!(eval_hist.record.latency.p99_ns, 1_000_000);
 
-    // 4. Zero-ok workload contributes zero weight and does not distort percentiles.
+    // 2. Partial histograms (1 histogram + 1 summary-only active workload) MUST
+    //    also refuse fabricated pooled percentiles (`latency == None`).
+    let partial =
+        aggregate_loadgen_reports(&[workload_a_hist.clone(), workload_b_summary.clone()]).unwrap();
+    assert!(partial.latency.is_none());
+    assert_eq!(partial.missing_latency_histograms, 1);
+
+    // 3. Single active workload + zero-ok peer requires no cross-process quantile
+    //    merge, so single-workload summary percentiles remain exact.
     let mut zero_ok = make_clean_loadgen_report(0.0, Some(0.05));
     zero_ok.aggregate.scheduled = 10;
     zero_ok.aggregate.ok = 0;
     zero_ok.aggregate.error_rate = 1.0;
     zero_ok.aggregate.latency.p99_ns = 999_000_000;
-    let with_zero = aggregate_loadgen_reports(&[fast, zero_ok]).unwrap();
-    assert_eq!(with_zero.latency.p99_ns, 1_000_000);
+    let with_zero = aggregate_loadgen_reports(&[workload_b_summary, zero_ok]).unwrap();
+    assert_eq!(with_zero.missing_latency_histograms, 0);
+    assert_eq!(with_zero.latency.unwrap().p99_ns, 1_000_000);
 
-    // 5. Corrupt sparse histogram (bin sum != total_count) fails closed.
-    let mut bad_hist = fast_hist;
-    bad_hist
+    // 4. Corrupt sparse histogram (bin sum != total_count) and total_count != ok
+    //    both fail closed.
+    let mut bad_sum = workload_a_hist.clone();
+    bad_sum
         .aggregate
         .latency_histogram
         .as_mut()
         .unwrap()
         .total_count = 999;
-    assert!(aggregate_loadgen_reports(&[bad_hist, slow_hist]).is_err());
+    assert!(aggregate_loadgen_reports(&[bad_sum, workload_b_hist.clone()]).is_err());
+
+    let mut count_mismatch = workload_a_hist;
+    count_mismatch.aggregate.ok = 1005;
+    assert!(aggregate_loadgen_reports(&[count_mismatch, workload_b_hist]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn loadgen_worker_pool_cancels_and_joins_workers_on_early_drop() {
+    use cargo_tokio_tune::netns_runner::{BarrierDirGuard, LoadgenWorkerPool};
+    use std::time::Instant;
+
+    let barrier = BarrierDirGuard::create("pool-drop", 0, None).unwrap();
+    let pid_file = barrier.markers_dir().join("worker.pid");
+    let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+    let req = ExecRequest::new("sh").args(["-c", &script]);
+
+    let (pool, exited) = LoadgenWorkerPool::spawn(
+        vec![req],
+        barrier.gate_dir().to_path_buf(),
+        barrier.world_readable_gate(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !pid_file.exists()
+        || std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .is_empty()
+    {
+        assert!(Instant::now() < deadline, "worker did not write pid");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let child_pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // Simulate an early `?` error (e.g. failed qdisc snapshot) dropping the pool
+    // without explicitly releasing `measure.go` or calling `join_all()`.
+    let drop_start = Instant::now();
+    drop(pool);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(2),
+        "LoadgenWorkerPool drop should cancel and join promptly"
+    );
+    assert!(
+        exited[0].load(std::sync::atomic::Ordering::Acquire),
+        "worker thread must have been joined before pool drop returned"
+    );
+    assert_eq!(
+        std::fs::read_to_string(barrier.gate_file()).unwrap().trim(),
+        "abort",
+        "early pool drop must write abort gate"
+    );
+    assert!(
+        wait_until_not_running(child_pid, Duration::from_millis(500)),
+        "worker descendant pid {child_pid} survived LoadgenWorkerPool drop"
+    );
+}
+
+#[test]
+fn wrap_node_exec_forwards_untrusted_env_strictly_after_setpriv_when_root_or_netns() {
+    use cargo_tokio_tune::netns_runner::WorkloadPrivilegePolicy;
+
+    let provider = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            use_sudo: false,
+            privilege_policy: WorkloadPrivilegePolicy::DropToInvoker,
+            ..LocalNetnsConfig::default()
+        },
+        MockRunner::ok_all().0,
+    )
+    .unwrap();
+
+    let malicious_req = ExecRequest::new("/usr/local/bin/ref-server")
+        .args(["--listen", "10.200.2.2:8080"])
+        .env("LD_PRELOAD", "/tmp/attacker.so")
+        .env("PATH", "/tmp/attacker-bin:/usr/bin")
+        .env("TOKIO_TUNE_PROFILE", "/tmp/profile.toml");
+
+    // Case 1: CLI invoked as root via `sudo cargo tokio-tune run` (`use_sudo = false`,
+    //         current = (0, 0), SUDO_UID/GID = (1000, 1000)) inside a netns.
+    let ns_node = NodeHandle {
+        id: "tt-server".to_owned(),
+        role: NodeRole::Server,
+        address: DEFAULT_SERVER_IP.to_owned(),
+        namespace: Some("tt-server".to_owned()),
+        interface: Some("tt-s".to_owned()),
+        allowed_cpus: vec![0, 1],
+        metadata: BTreeMap::new(),
+    };
+    let wrapped_ns = provider
+        .wrap_node_exec_with_ids(&ns_node, &malicious_req, Some((0, 0)), Some((1000, 1000)))
+        .unwrap();
+    assert_eq!(wrapped_ns.program, "ip");
+    assert!(
+        wrapped_ns.env.is_empty(),
+        "outer root `ip` process MUST NOT receive untrusted workload env: {:?}",
+        wrapped_ns.env
+    );
+    let setpriv_pos = wrapped_ns.args.iter().position(|a| a == "setpriv").unwrap();
+    let env_pos = wrapped_ns.args.iter().position(|a| a == "env").unwrap();
+    let ld_pos = wrapped_ns
+        .args
+        .iter()
+        .position(|a| a == "LD_PRELOAD=/tmp/attacker.so")
+        .unwrap();
+    let path_pos = wrapped_ns
+        .args
+        .iter()
+        .position(|a| a == "PATH=/tmp/attacker-bin:/usr/bin")
+        .unwrap();
+    assert!(setpriv_pos < env_pos);
+    assert!(env_pos < ld_pos);
+    assert!(env_pos < path_pos);
+
+    // Case 2: CLI invoked directly as root with `--run-as 1000:1000` and no netns.
+    let drop_provider = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            use_sudo: false,
+            privilege_policy: WorkloadPrivilegePolicy::DropTo {
+                uid: 1000,
+                gid: 1000,
+            },
+            ..LocalNetnsConfig::default()
+        },
+        MockRunner::ok_all().0,
+    )
+    .unwrap();
+    let host_node = NodeHandle {
+        namespace: None,
+        ..ns_node
+    };
+    let wrapped_root_host = drop_provider
+        .wrap_node_exec_with_ids(&host_node, &malicious_req, Some((0, 0)), None)
+        .unwrap();
+    assert_eq!(wrapped_root_host.program, "setpriv");
+    assert!(
+        wrapped_root_host.env.is_empty(),
+        "outer root `setpriv` process MUST NOT receive untrusted workload env"
+    );
+    assert!(
+        wrapped_root_host
+            .args
+            .iter()
+            .any(|a| a == "LD_PRELOAD=/tmp/attacker.so")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn barrier_dirs_separate_gate_from_markers_and_reject_symlinks() {
+    use cargo_tokio_tune::netns_runner::{BarrierDirGuard, write_gate_file_atomic_nofollow};
+
+    let barrier = BarrierDirGuard::create("symlink-test", 0, None).unwrap();
+    let gate_dir = barrier.gate_dir().to_path_buf();
+    let markers_dir = barrier.markers_dir().to_path_buf();
+    assert_ne!(gate_dir, markers_dir);
+    assert!(gate_dir.is_dir());
+    assert!(markers_dir.is_dir());
+
+    // Plant a symlink at `measure.go` pointing to a victim file outside `gate_dir`.
+    let victim_dir = temp_dir("gate-victim");
+    let victim = victim_dir.join("victim.txt");
+    std::fs::write(&victim, b"untouched-secret\n").unwrap();
+    let symlink_gate = gate_dir.join("measure.go");
+    std::os::unix::fs::symlink(&victim, &symlink_gate).unwrap();
+
+    // `write_gate_file_atomic_nofollow` MUST fail and leave `victim` untouched.
+    assert!(write_gate_file_atomic_nofollow(&gate_dir, "measure.go", b"go\n", false).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "untouched-secret\n"
+    );
+
+    // Removing the symlink allows clean atomic creation; invalid path components are rejected.
+    std::fs::remove_file(&symlink_gate).unwrap();
+    assert!(write_gate_file_atomic_nofollow(&gate_dir, "../escape", b"go\n", false).is_err());
+    let created = write_gate_file_atomic_nofollow(&gate_dir, "measure.go", b"go\n", false).unwrap();
+    assert_eq!(std::fs::read_to_string(&created).unwrap(), "go\n");
+
+    drop(barrier);
+    assert!(!gate_dir.exists());
+    assert!(!markers_dir.exists());
+    let _ = std::fs::remove_dir_all(&victim_dir);
+}
+
+#[test]
+fn attach_existing_topology_and_cli_default_run_hold_exclusive_prefix_lease() {
+    use cargo_tokio_tune::cli::run_with_args;
+    use cargo_tokio_tune::harness_config::default_scenarios;
+    use cargo_tokio_tune::netns_runner::default_netns_lock_dir;
+
+    let lock_dir = temp_dir("existing-topo-lease");
+    let cfg = LocalNetnsConfig {
+        prefix: "exist0".to_owned(),
+        lock_dir: lock_dir.clone(),
+        ..LocalNetnsConfig::default()
+    };
+    let p1 = LocalNetns::with_runner(cfg.clone(), MockRunner::ok_all().0).unwrap();
+    let p2 = LocalNetns::with_runner(cfg, MockRunner::ok_all().0).unwrap();
+
+    let lan = default_scenarios().into_iter().next().unwrap();
+    let mut topo1 = TopologySpec::new("run-a", vec![0], vec![1], lan.clone());
+    topo1.prefix = "exist0".to_owned();
+    let mut topo2 = TopologySpec::new("run-b", vec![0], vec![1], lan);
+    topo2.prefix = "exist0".to_owned();
+
+    // 1. First runner attaches to existing topology and holds exclusive lease.
+    let (_nodes1, lease1) = p1.attach_existing_topology(&topo1).unwrap();
+    assert_eq!(lease1.prefix(), "exist0");
+    assert_eq!(lease1.run_id(), "run-a");
+
+    // 2. Concurrent runner on same prefix (attach or teardown) MUST fail with Conflict.
+    assert!(matches!(
+        p2.attach_existing_topology(&topo2),
+        Err(ProviderError::Conflict { .. })
+    ));
+    assert!(matches!(
+        p2.teardown_prefix("exist0"),
+        Err(ProviderError::Conflict { .. })
+    ));
+
+    // 3. Releasing lease allows another runner to attach AND tear down cleanly.
+    drop(lease1);
+    let (_nodes2, lease2) = p2.attach_existing_topology(&topo2).unwrap();
+    p2.teardown("run-b").unwrap();
+    drop(lease2);
+
+    // 4. End-to-end CLI default `run` (without `--provision`) MUST acquire the
+    //    prefix lease and fail immediately with `ProviderError::Conflict` if
+    //    another live run already holds the prefix lockfile.
+    let cli_prefix = format!("c{:05x}", std::process::id() & 0xfffff);
+    let default_provider = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            prefix: cli_prefix.clone(),
+            lock_dir: default_netns_lock_dir(),
+            ..LocalNetnsConfig::default()
+        },
+        MockRunner::ok_all().0,
+    )
+    .unwrap();
+    let _active_holder = default_provider
+        .acquire_prefix_lease(&cli_prefix, "holder-run")
+        .unwrap();
+
+    let cfg_dir = temp_dir("cli-existing-lock");
+    let cfg_path = cfg_dir.join("tokio-tune.toml");
+    std::fs::write(&cfg_path, SAMPLE_HARNESS_TOML).unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let cli_res = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "run",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--prefix",
+            &cli_prefix,
+            "--scenario",
+            "lan",
+            "--rate",
+            "100",
+            "--duration",
+            "1s",
+            "--warmup",
+            "0s",
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert!(
+        matches!(
+            cli_res,
+            Err(cargo_tokio_tune::cli::CliError::Provider(
+                ProviderError::Conflict { .. }
+            ))
+        ),
+        "default `run` against existing topology must fail with Conflict when prefix is locked, got: {cli_res:?}"
+    );
+    drop(_active_holder);
+    let _ = std::fs::remove_dir_all(&lock_dir);
+    let _ = std::fs::remove_dir_all(&cfg_dir);
 }
 
 #[test]

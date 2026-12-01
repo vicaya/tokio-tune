@@ -24,10 +24,7 @@ use crate::netns_runner::{
     build_loadgen_args, detect_host_allowed_cpus, probe_ready_once, run_local_netns_trial,
     split_qdisc_and_sysctls, validate_qdisc_name, validate_supported_ready_probe,
 };
-use crate::provider::{
-    DEFAULT_NETNS_PREFIX, NodeHandle, NodeRole, Provider, ProviderError, ProvisionedNodes,
-    TopologySpec,
-};
+use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
 use crate::stats::{Regime, StatsError, append_trial_jsonl};
 use crate::sysctl::{
     DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError, HostKernelCaps, K8sVersion,
@@ -823,6 +820,7 @@ fn run_env<W: Write>(args: EnvArgs, stdout: &mut W) -> Result<(), CliError> {
             }
 
             let nodes = provider.provision(&topology)?;
+            let _setup_lease = provider.adopt_prefix_lease(&topology.prefix, &topology.run_id)?;
             if setup.json {
                 writeln!(stdout, "{}", serde_json::to_string_pretty(&nodes)?)?;
             } else {
@@ -998,40 +996,15 @@ fn run_trial_cmd<W1: Write, W2: Write>(
         return Ok(());
     }
 
-    let nodes = if args.provision {
-        provider.provision(&topology)?
+    // Hold an exclusive prefix lease across the ENTIRE trial operation
+    // (whether provisioning fresh namespaces or reusing an existing `env setup`
+    // topology), including any requested `--teardown`.
+    let (nodes, _prefix_lease) = if args.provision {
+        let nodes = provider.provision(&topology)?;
+        let lease = provider.adopt_prefix_lease(&topology.prefix, &topology.run_id)?;
+        (nodes, lease)
     } else {
-        let names = provider.names()?;
-        ProvisionedNodes {
-            run_id: args.run_id.clone(),
-            server: NodeHandle {
-                id: format!("{}-server", args.prefix),
-                role: NodeRole::Server,
-                address: DEFAULT_SERVER_IP.to_owned(),
-                namespace: Some(names.server_ns),
-                interface: Some(names.server_veth),
-                allowed_cpus: server_cpus,
-                metadata: BTreeMap::from([("prefix".to_owned(), args.prefix.clone())]),
-            },
-            clients: vec![NodeHandle {
-                id: format!("{}-client", args.prefix),
-                role: NodeRole::Client,
-                address: crate::netns_runner::DEFAULT_CLIENT_IP.to_owned(),
-                namespace: Some(names.client_ns),
-                interface: Some(names.client_veth),
-                allowed_cpus: client_cpus,
-                metadata: BTreeMap::from([("prefix".to_owned(), args.prefix.clone())]),
-            }],
-            router: Some(NodeHandle {
-                id: format!("{}-path", args.prefix),
-                role: NodeRole::Router,
-                address: crate::netns_runner::DEFAULT_PATH_SERVER_IP.to_owned(),
-                namespace: Some(names.path_ns),
-                interface: Some(names.path_server_veth),
-                allowed_cpus: Vec::new(),
-                metadata: BTreeMap::from([("prefix".to_owned(), args.prefix.clone())]),
-            }),
-        }
+        provider.attach_existing_topology(&topology)?
     };
 
     let spec = TrialExecutionSpec {
@@ -1068,6 +1041,7 @@ fn run_trial_cmd<W1: Write, W2: Write>(
     {
         writeln!(stderr, "warning: teardown failed: {td_err}")?;
     }
+    drop(_prefix_lease);
     let outcome = trial_res?;
 
     if let Some(ref out_path) = args.out {

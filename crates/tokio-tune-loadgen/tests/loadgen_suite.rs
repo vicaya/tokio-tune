@@ -2507,6 +2507,40 @@ async fn measurement_boundary_barrier_isolates_warmup_from_measured_window() {
     assert!(w2.exists());
     assert!(d2.exists());
 
+    // Also verify writing "abort\n" to measure_go_file aborts immediately without
+    // executing any measured requests.
+    let w3 = dir.join("warmup3.done");
+    let g3 = dir.join("abort.go");
+    let d3 = dir.join("measure3.done");
+    std::fs::write(&g3, b"abort\n").unwrap();
+    let count_before_abort = calls.load(Ordering::SeqCst);
+    let mut cfg_abort = LoadConfig::new(200.0, Duration::from_secs(5));
+    cfg_abort.warmup = Duration::ZERO;
+    cfg_abort.warmup_done_file = Some(w3.clone());
+    cfg_abort.measure_go_file = Some(g3);
+    cfg_abort.measure_done_file = Some(d3.clone());
+    let abort_err = run_load(
+        cfg_abort,
+        vec![WeightedWorkload::new(
+            1.0,
+            Arc::new(MockWorkload {
+                name: "abort".to_owned(),
+                est_bytes: 128,
+                tx: 64,
+                rx: 64,
+                delay: Duration::from_millis(5),
+                ok: true,
+                calls: Arc::clone(&calls),
+            }),
+        )],
+    )
+    .await
+    .expect_err("abort gate must error immediately");
+    assert!(abort_err.to_string().contains("aborted by harness"));
+    assert!(w3.exists());
+    assert!(!d3.exists());
+    assert_eq!(calls.load(Ordering::SeqCst), count_before_abort);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

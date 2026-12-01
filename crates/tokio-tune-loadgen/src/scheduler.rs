@@ -917,6 +917,17 @@ pub async fn run_load(
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
+                if let Ok(content) = std::fs::read_to_string(go_path)
+                    && content.trim().eq_ignore_ascii_case("abort")
+                {
+                    return Err(Error::InvalidConfig {
+                        field: "measure_go_file".to_owned(),
+                        reason: format!(
+                            "measurement aborted by harness via `{}`",
+                            go_path.display()
+                        ),
+                    });
+                }
             }
 
             // Phase 2: Aligned measurement window `[measure_start, measure_end]`.
