@@ -1272,13 +1272,31 @@ pub fn evaluate_network_health_guard(input: &NetworkHealthInput<'_>) -> NetworkH
                 ));
             }
             Some(xc) if !xc.is_ok() => {
+                let details: Vec<String> = xc
+                    .mismatches
+                    .iter()
+                    .take(8)
+                    .map(|m| {
+                        format!(
+                            "{}:probe={},nstat={}(tol={})",
+                            m.counter, m.probe_delta, m.nstat_delta, m.max_allowed_diff
+                        )
+                    })
+                    .collect();
+                let extra = xc.mismatches.len().saturating_sub(details.len());
+                let detail_str = if extra > 0 {
+                    format!("{}, ...(+{extra} more)", details.join(", "))
+                } else {
+                    details.join(", ")
+                };
                 discard_reasons.push(format!(
-                    "{ns_label} nstat cross-check failed (probe_complete={}, missing_in_nstat={:?}, missing_in_probe={:?}, nstat_regressed={:?}, mismatches={})",
+                    "{ns_label} nstat cross-check failed (probe_complete={}, missing_in_nstat={:?}, missing_in_probe={:?}, nstat_regressed={:?}, mismatches={}: [{}])",
                     xc.probe_complete,
                     xc.missing_in_nstat,
                     xc.missing_in_probe,
                     xc.nstat_regressed,
-                    xc.mismatches.len()
+                    xc.mismatches.len(),
+                    detail_str
                 ));
             }
             _ => {}

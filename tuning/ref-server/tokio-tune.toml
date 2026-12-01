@@ -46,7 +46,10 @@ name = "cross_region"
 netem = { delay = "40ms", jitter = "2ms", loss = "0.05%", rate = "1gbit", limit = 20000 }
 
 [slo]
-p99 = "50ms"
+# Effective cross_region SLO adds nominal RTT (80ms -> 260ms), leaving room for
+# a single 1-RTT fast retransmit (~165ms) under 0.05% packet loss so baseline
+# knee calibration does not collapse `idle` to noisy single-jiffy CPU rates.
+p99 = "180ms"
 max_error_rate = "1%"
 
 [objective]

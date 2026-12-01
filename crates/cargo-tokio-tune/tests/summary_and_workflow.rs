@@ -1349,3 +1349,141 @@ fn verify_accepts_proven_low_load_latency_improvement_with_neutral_cpu() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn netem_quiesce_delay_covers_unimpaired_delay_loss_and_upper_cap() {
+    use std::time::Duration;
+
+    use cargo_tokio_tune::harness_config::NetemConfig;
+    use cargo_tokio_tune::netns_runner::netem_quiesce_delay;
+    use tokio_tune::{DurationSpec, Percent};
+
+    // Unimpaired LAN: 0ms before measurement, small veth FIN drain after exit.
+    let lan = NetemConfig::default();
+    assert_eq!(netem_quiesce_delay(&lan, false), Duration::ZERO);
+    assert_eq!(netem_quiesce_delay(&lan, true), Duration::from_millis(25));
+
+    // Delay + jitter without loss: 2 * RTT + 4 * jitter + 100ms.
+    let delayed = NetemConfig {
+        delay: Some(DurationSpec::new(Duration::from_millis(40))),
+        jitter: Some(DurationSpec::new(Duration::from_millis(2))),
+        loss: None,
+        rate: None,
+        limit: None,
+    };
+    assert_eq!(
+        netem_quiesce_delay(&delayed, false),
+        Duration::from_millis(268)
+    );
+    assert_eq!(
+        netem_quiesce_delay(&delayed, true),
+        Duration::from_millis(268)
+    );
+
+    // Cross-region with packet loss: covers 3 * RTT + 4 * jitter + 250ms RTO drain.
+    let lossy = NetemConfig {
+        loss: Some(Percent::new(0.05).unwrap()),
+        ..delayed
+    };
+    assert_eq!(
+        netem_quiesce_delay(&lossy, true),
+        Duration::from_millis(498)
+    );
+
+    // Extreme synthetic RTT is capped at 1500ms.
+    let extreme = NetemConfig {
+        delay: Some(DurationSpec::new(Duration::from_secs(5))),
+        jitter: None,
+        loss: Some(Percent::new(1.0).unwrap()),
+        rate: None,
+        limit: None,
+    };
+    assert_eq!(
+        netem_quiesce_delay(&extreme, true),
+        Duration::from_millis(1_500)
+    );
+}
+
+#[test]
+fn network_health_guard_formats_nstat_counter_mismatch_details() {
+    use cargo_tokio_tune::stats::{
+        CrossCheckPolicy, GuardVerdict, NetworkHealthInput, evaluate_network_health_guard,
+    };
+    use tokio_tune_probe::{CounterMismatch, NstatCrossCheckReport, TransportCountersDelta};
+
+    let mut deltas = BTreeMap::new();
+    for key in [
+        "UdpRcvbufErrors",
+        "UdpSndbufErrors",
+        "UdpInErrors",
+        "TcpRetransSegs",
+        "TcpInSegs",
+        "TcpOutSegs",
+    ] {
+        deltas.insert(key.to_owned(), 0);
+    }
+    let complete_delta = TransportCountersDelta {
+        before_netns_inode: Some("net:[1]".to_owned()),
+        after_netns_inode: Some("net:[1]".to_owned()),
+        netns_verified: true,
+        netns_mismatch: false,
+        deltas,
+        missing_counters: Vec::new(),
+        regressed_counters: Vec::new(),
+        parse_errors: Vec::new(),
+        complete: true,
+    };
+    let ok_xc = NstatCrossCheckReport {
+        probe_complete: true,
+        missing_in_probe: Vec::new(),
+        missing_in_nstat: Vec::new(),
+        nstat_regressed: Vec::new(),
+        mismatches: Vec::new(),
+    };
+    let bad_xc = NstatCrossCheckReport {
+        probe_complete: true,
+        missing_in_probe: Vec::new(),
+        missing_in_nstat: Vec::new(),
+        nstat_regressed: Vec::new(),
+        mismatches: vec![
+            CounterMismatch {
+                counter: "TcpInSegs".to_owned(),
+                probe_delta: 1200,
+                nstat_delta: 1268,
+                max_allowed_diff: 64,
+            },
+            CounterMismatch {
+                counter: "TcpRetransSegs".to_owned(),
+                probe_delta: 0,
+                nstat_delta: 1,
+                max_allowed_diff: 0,
+            },
+        ],
+    };
+
+    let rep = evaluate_network_health_guard(&NetworkHealthInput {
+        scenario: "cross_region",
+        is_lan: false,
+        cross_check_policy: CrossCheckPolicy::RequireBoth,
+        candidate_server: Some(&complete_delta),
+        candidate_client: Some(&complete_delta),
+        baseline_server: None,
+        baseline_client: None,
+        server_cross_check: Some(&bad_xc),
+        client_cross_check: Some(&ok_xc),
+    });
+    match rep.verdict {
+        GuardVerdict::Discard { reason } => {
+            assert!(reason.contains("mismatches=2:"), "reason={reason}");
+            assert!(
+                reason.contains("TcpInSegs:probe=1200,nstat=1268(tol=64)"),
+                "reason={reason}"
+            );
+            assert!(
+                reason.contains("TcpRetransSegs:probe=0,nstat=1(tol=0)"),
+                "reason={reason}"
+            );
+        }
+        other => panic!("expected Discard verdict, got {other:?}"),
+    }
+}

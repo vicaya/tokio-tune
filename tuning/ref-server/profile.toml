@@ -2,7 +2,7 @@ schema_version = 2
 
 [network]
 target_rtt = "80ms"
-target_bandwidth = "1Gbit"
+target_bandwidth = "250Mbit"
 
 [runtime.main]
 flavor = "multi_thread"
