@@ -1272,12 +1272,25 @@ fn sysctl_transaction_drop_rollback_and_restore_error_aggregation() {
     assert_eq!(rb_cmds.last().unwrap(), "sysctl -w net.core.rmem_max=100");
 
     // 3. Restore failure attempts EVERY remaining key before returning error
-    let (mock_rf, log_rf) = MockRunner::with_responder(|req| {
+    let rf_state = Arc::new(Mutex::new(BTreeMap::from([
+        ("net.core.rmem_max".to_owned(), "100".to_owned()),
+        ("net.ipv4.tcp_notsent_lowat".to_owned(), "100".to_owned()),
+    ])));
+    let rf_state_cb = Arc::clone(&rf_state);
+    let (mock_rf, log_rf) = MockRunner::with_responder(move |req| {
         let joined = req.args.join(" ");
-        if joined.contains("-n ") {
+        if let Some(pos) = req.args.iter().position(|a| a == "-n")
+            && let Some(key) = req.args.get(pos + 1)
+        {
+            let val = rf_state_cb
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| "100".to_owned());
             return Ok(ExecOutput {
                 exit_code: 0,
-                stdout: "100\n".to_owned(),
+                stdout: format!("{val}\n"),
                 stderr: String::new(),
             });
         }
@@ -1287,6 +1300,15 @@ fn sysctl_transaction_drop_rollback_and_restore_error_aggregation() {
                 stdout: String::new(),
                 stderr: "restore failed".to_owned(),
             });
+        }
+        if let Some(pos) = req.args.iter().position(|a| a == "-w")
+            && let Some(kv) = req.args.get(pos + 1)
+            && let Some((k, v)) = kv.split_once('=')
+        {
+            rf_state_cb
+                .lock()
+                .unwrap()
+                .insert(k.to_owned(), v.to_owned());
         }
         Ok(ExecOutput {
             exit_code: 0,
@@ -4005,13 +4027,16 @@ fn failed_host_sysctl_restore_blocks_subsequent_baseline_until_recovered() {
     let k68 = Version::new(6, 8, 0);
     let lock_dir = temp_dir("dirty-host-sysctl-recovery");
 
-    // 1. Mock runner rejects restoring `net.core.rmem_max=212992`.
-    let (failing_restore_runner, _) = MockRunner::with_responder(|req| {
+    // 1. Mock runner applies `net.core.rmem_max=16777216` but rejects restoring `212992`.
+    let rmem_val = Arc::new(Mutex::new("212992".to_owned()));
+    let rmem_val_cb = Arc::clone(&rmem_val);
+    let (failing_restore_runner, _) = MockRunner::with_responder(move |req| {
         let joined = req.args.join(" ");
         if joined.contains("-n net.core.rmem_max") {
+            let cur = rmem_val_cb.lock().unwrap().clone();
             return Ok(ExecOutput {
                 exit_code: 0,
-                stdout: "212992\n".to_owned(),
+                stdout: format!("{cur}\n"),
                 stderr: String::new(),
             });
         }
@@ -4021,6 +4046,9 @@ fn failed_host_sysctl_restore_blocks_subsequent_baseline_until_recovered() {
                 stdout: String::new(),
                 stderr: "sysctl: restore rejected".to_owned(),
             });
+        }
+        if joined.contains("-w net.core.rmem_max=16777216") {
+            *rmem_val_cb.lock().unwrap() = "16777216".to_owned();
         }
         Ok(ExecOutput {
             exit_code: 0,
@@ -4876,18 +4904,27 @@ fn failing_sysctl_write_is_rolled_back_and_preserved_in_dirty_recovery_if_restor
     );
     let _ = std::fs::remove_dir_all(&lock_dir_a);
 
-    // Part B: if rollback restoration of the failing host-scoped sysctl ALSO
-    // fails, its original value MUST remain persisted in the dirty recovery
-    // record so subsequent baseline trials are blocked until recovery succeeds.
+    // Part B: simulate a real partial vector-valued write that mutates the first
+    // element (`4096 -> 8192`) before failing, followed by a failed rollback
+    // restore. Because readback (`8192 8192 16384`) differs from original
+    // (`4096 8192 16384`), the dirty recovery record MUST be retained and block
+    // subsequent baseline trials until recovery restores it.
     let lock_dir_b = temp_dir("sysctl-partial-rollback-dirty");
+    let udp_mem_cur = Arc::new(Mutex::new(orig_udp_mem.to_owned()));
+    let udp_mem_cb = Arc::clone(&udp_mem_cur);
     let (runner_b, _) = MockRunner::with_responder(move |req| {
         let joined = req.args.join(" ");
         if joined == "-n net.ipv4.udp_mem" {
+            let cur = udp_mem_cb.lock().unwrap().clone();
             return Ok(ExecOutput {
                 exit_code: 0,
-                stdout: format!("{orig_udp_mem}\n"),
+                stdout: format!("{cur}\n"),
                 stderr: String::new(),
             });
+        }
+        if joined == format!("-w net.ipv4.udp_mem={bad_udp_mem}") {
+            // Simulate kernel `do_proc_dointvec` mutating element 0 before erroring.
+            *udp_mem_cb.lock().unwrap() = "8192 8192 16384".to_owned();
         }
         // Fail both the candidate write AND the rollback restore write.
         Ok(ExecOutput {
@@ -4937,6 +4974,122 @@ fn failing_sysctl_write_is_rolled_back_and_preserved_in_dirty_recovery_if_restor
         "dirty recovery must restore partially mutated host sysctl original: {ok_cmds:?}"
     );
     let _ = std::fs::remove_dir_all(&lock_dir_b);
+
+    // Part C: readable, read-only host sysctl (`kernel.osrelease`) rejects both
+    // candidate write and rollback restore, but readback proves its value never
+    // changed. The transaction returns the write error WITHOUT retaining a dirty
+    // record, so the next baseline trial succeeds cleanly.
+    let lock_dir_c = temp_dir("sysctl-readonly-unchanged");
+    let (ro_runner, _) = MockRunner::with_responder(|req| {
+        let joined = req.args.join(" ");
+        if joined == "-n kernel.osrelease" {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "6.8.0-1018-azure\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        Ok(ExecOutput {
+            exit_code: 255,
+            stdout: String::new(),
+            stderr: "sysctl: permission denied on key \"kernel.osrelease\"".to_owned(),
+        })
+    });
+    let ro_entries = BTreeMap::from([("kernel.osrelease".to_owned(), "9.9.9".to_owned())]);
+    assert!(
+        SysctlTransaction::apply_with_lock_dir(
+            &ro_runner,
+            false,
+            "tt-server",
+            Some(&k68),
+            &ro_entries,
+            &lock_dir_c,
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        cargo_tokio_tune::netns_runner::inspect_dirty_host_sysctls(&lock_dir_c)
+            .unwrap()
+            .is_empty(),
+        "read-only unchanged host sysctl must NOT leave a dirty recovery record"
+    );
+    let baseline_after_ro = SysctlTransaction::apply_with_lock_dir(
+        &ro_runner,
+        false,
+        "tt-server",
+        Some(&k68),
+        &BTreeMap::new(),
+        &lock_dir_c,
+        false,
+    )
+    .expect("subsequent baseline must succeed when read-only sysctl never changed");
+    baseline_after_ro.restore().unwrap();
+    let _ = std::fs::remove_dir_all(&lock_dir_c);
+
+    // Part D: when readback fails after a failed restore, fail closed and keep
+    // the dirty record; when `recover_dirty_host_sysctls` later encounters an
+    // unwritable key whose readback matches its saved original, recovery clears
+    // the key cleanly.
+    let lock_dir_d = temp_dir("sysctl-readback-fail-closed");
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let (fail_readback_runner, _) = MockRunner::with_responder(move |req| {
+        let joined = req.args.join(" ");
+        if joined == "-n kernel.osrelease" {
+            let n = reads_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Initial pre-write snapshot succeeds.
+                return Ok(ExecOutput {
+                    exit_code: 0,
+                    stdout: "6.8.0-1018-azure\n".to_owned(),
+                    stderr: String::new(),
+                });
+            }
+            // Post-failure readback fails -> must fail closed and retain dirty record!
+            return Ok(ExecOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "sysctl readback failed".to_owned(),
+            });
+        }
+        Ok(ExecOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "sysctl write failed".to_owned(),
+        })
+    });
+    assert!(
+        SysctlTransaction::apply_with_lock_dir(
+            &fail_readback_runner,
+            false,
+            "tt-server",
+            Some(&k68),
+            &ro_entries,
+            &lock_dir_d,
+            false,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        cargo_tokio_tune::netns_runner::inspect_dirty_host_sysctls(&lock_dir_d)
+            .unwrap()
+            .get("kernel.osrelease")
+            .map(String::as_str),
+        Some("6.8.0-1018-azure"),
+        "failed readback after failed restore must retain dirty record"
+    );
+    // Once readback works again (even if write stays EACCES), recovery clears it.
+    assert_eq!(
+        recover_dirty_host_sysctls(&ro_runner, false, &lock_dir_d, false).unwrap(),
+        1
+    );
+    assert!(
+        cargo_tokio_tune::netns_runner::inspect_dirty_host_sysctls(&lock_dir_d)
+            .unwrap()
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(&lock_dir_d);
 }
 
 #[test]

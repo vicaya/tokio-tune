@@ -1133,10 +1133,26 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
                 &saved.key,
                 &saved.original_value,
             ) {
-                if saved.scope == SysctlScope::Host {
-                    dirty_host_sysctls.insert(saved.key.clone(), saved.original_value.clone());
+                // Verify via readback under the active lease: a readable,
+                // read-only sysctl (e.g. `kernel.osrelease`) rejects both the
+                // candidate write and rollback restore without changing value.
+                // Clear it only if readback succeeds and matches the saved
+                // original; keep it dirty/failed if readback fails or differs
+                // (including after a partial vector-valued write).
+                let unchanged = read_sysctl_value(
+                    self.runner,
+                    self.use_sudo,
+                    &self.server_ns,
+                    saved.scope,
+                    &saved.key,
+                )
+                .is_ok_and(|current| current == saved.original_value);
+                if !unchanged {
+                    if saved.scope == SysctlScope::Host {
+                        dirty_host_sysctls.insert(saved.key.clone(), saved.original_value.clone());
+                    }
+                    failures.push(format!("{}={}: {err}", saved.key, saved.original_value));
                 }
-                failures.push(format!("{}={}: {err}", saved.key, saved.original_value));
             }
         }
         if let Some(ref mut lease) = self.host_lease {
@@ -2315,7 +2331,18 @@ pub fn recover_dirty_host_sysctls<R: CommandRunner + ?Sized>(
     for (key, orig) in &dirty {
         match write_sysctl_value(runner, use_sudo, "", SysctlScope::Host, key, orig) {
             Ok(()) => recovered.push(key.clone()),
-            Err(err) => still_dirty.push(format!("{key}={orig}: {err}")),
+            Err(err) => {
+                // If an unwritable/read-only key was recorded (e.g. via a crash
+                // after snapshotting `pending_host_originals`) and its live
+                // value already equals the saved original, clear it cleanly.
+                let unchanged = read_sysctl_value(runner, use_sudo, "", SysctlScope::Host, key)
+                    .is_ok_and(|current| current == *orig);
+                if unchanged {
+                    recovered.push(key.clone());
+                } else {
+                    still_dirty.push(format!("{key}={orig}: {err}"));
+                }
+            }
         }
     }
     let finish_res = host_sysctl_lock_finish_recovery(
