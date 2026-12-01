@@ -38,7 +38,7 @@ use crate::stats::{
 };
 use crate::sysctl::{
     DEFAULT_EXPECTED_CONNECTIONS, DerivedOverrides, HostKernelCaps, K8sVersion, SearchedSysctls,
-    SysctlEmitOptions, SysctlPlan, VerifiedQdisc, emit_bundle, plan_sysctls,
+    SysctlEmitOptions, SysctlPlan, SysctlTier, VerifiedQdisc, emit_bundle, plan_sysctls,
 };
 
 // ============================================================================
@@ -450,9 +450,16 @@ pub fn run_explore<E: TrialExecutor>(
                 ),
             })?;
 
+    let shard_id = validate_shard_output_path(
+        "explore",
+        opts.shard,
+        &opts.runner_arch,
+        &plan.expected_explore_shards,
+        opts.out_path.as_deref(),
+    )?;
     let host_fp = executor.fingerprint()?;
     let host_class = host_fp.class_id();
-    let shard_id = canonical_shard_id(opts.shard, &opts.runner_arch);
+    let host_page_size = HostKernelCaps::detect_page_size();
 
     let base_profile = load_base_profile_optional(
         opts.base_profile
@@ -520,6 +527,12 @@ pub fn run_explore<E: TrialExecutor>(
         // Assigned shard candidate passes across all 4 fixed regimes.
         for cand in &assignment.candidates {
             let mat = apply_knobs_to_profile(&base_profile, &cand.knobs)?;
+            let effective_sysctls = derive_trial_sysctls_for_profile(
+                &mat.profile,
+                &host_fp,
+                host_page_size,
+                &mat.sysctls,
+            )?;
             let qdisc = mat
                 .qdisc
                 .unwrap_or_else(|| DEFAULT_ENDPOINT_QDISC.to_owned());
@@ -538,7 +551,7 @@ pub fn run_explore<E: TrialExecutor>(
                     pair_index: None,
                     ab_order: None,
                     profile: Some(mat.profile.clone()),
-                    sysctls: mat.sysctls.clone(),
+                    sysctls: effective_sysctls.clone(),
                     qdisc: qdisc.clone(),
                     knobs: cand.knobs.clone(),
                 };
@@ -1069,6 +1082,40 @@ fn evaluate_explore_candidate_scenario(
 
     let mut failures = Vec::new();
 
+    // 0. Require at least one shard with matched (baseline, candidate) observations
+    //    across ALL 4 fixed regimes so an interrupted/peak-only explore run can
+    //    never bypass low-load, idle CPU, or overload guards.
+    let mut complete_explore_shards: Option<BTreeSet<&str>> = None;
+    for regime in [
+        Regime::Idle,
+        Regime::Moderate,
+        Regime::Peak,
+        Regime::Overload,
+    ] {
+        let matched: BTreeSet<&str> = cand_shards
+            .iter()
+            .copied()
+            .filter(|&shard| {
+                baseline_by_srs.contains_key(&(scenario, regime, shard))
+                    && cand_by_srs.contains_key(&(scenario, regime, shard))
+            })
+            .collect();
+        if matched.is_empty() {
+            failures.push(format!(
+                "missing same-shard baseline/candidate explore observations for ({scenario}, {regime:?})"
+            ));
+        }
+        complete_explore_shards = Some(match complete_explore_shards.take() {
+            None => matched,
+            Some(existing) => existing.intersection(&matched).copied().collect(),
+        });
+    }
+    if failures.is_empty() && complete_explore_shards.is_none_or(|s| s.is_empty()) {
+        failures.push(format!(
+            "no single explore shard completed matched baseline/candidate observations across all 4 fixed regimes in `{scenario}`"
+        ));
+    }
+
     // 1. Low-load (`idle` + `moderate`) regression screen against same-shard baselines.
     for regime in [Regime::Idle, Regime::Moderate] {
         let mut p50_diffs = Vec::new();
@@ -1338,9 +1385,16 @@ pub fn run_confirm<E: TrialExecutor>(
         });
     }
 
+    let shard_id = validate_shard_output_path(
+        "confirm",
+        opts.shard,
+        &opts.runner_arch,
+        &plan.expected_confirm_shards,
+        opts.out_path.as_deref(),
+    )?;
     let host_fp = executor.fingerprint()?;
     let host_class = host_fp.class_id();
-    let shard_id = canonical_shard_id(opts.shard, &opts.runner_arch);
+    let host_page_size = HostKernelCaps::detect_page_size();
 
     let (prepared, used_global_fallback) = match plan.mode {
         PipelineMode::Verify => {
@@ -1350,11 +1404,17 @@ pub fn run_confirm<E: TrialExecutor>(
                 });
             }
             let committed = load_and_verify_committed_profile(opts.profile_path.as_deref(), plan)?;
+            let committed_sysctls = derive_trial_sysctls_for_profile(
+                &committed,
+                &host_fp,
+                host_page_size,
+                &BTreeMap::new(),
+            )?;
             (
                 vec![PreparedConfirmCandidate {
                     candidate_id: COMMITTED_CANDIDATE_ID.to_owned(),
                     profile: committed,
-                    sysctls: BTreeMap::new(),
+                    sysctls: committed_sysctls,
                     qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
                     knobs: BTreeMap::new(),
                 }],
@@ -1408,10 +1468,16 @@ pub fn run_confirm<E: TrialExecutor>(
             let mut list = Vec::with_capacity(specs.len());
             for spec in specs {
                 let mat = apply_knobs_to_profile(&base_profile, &spec.knobs)?;
+                let effective_sysctls = derive_trial_sysctls_for_profile(
+                    &mat.profile,
+                    &host_fp,
+                    host_page_size,
+                    &mat.sysctls,
+                )?;
                 list.push(PreparedConfirmCandidate {
                     candidate_id: spec.candidate_id,
                     profile: mat.profile,
-                    sysctls: mat.sysctls,
+                    sysctls: effective_sysctls,
                     qdisc: mat
                         .qdisc
                         .unwrap_or_else(|| DEFAULT_ENDPOINT_QDISC.to_owned()),
@@ -3455,6 +3521,100 @@ fn collect_jsonl_inputs(
         set.insert(f.clone());
     }
     Ok(set.into_iter().collect())
+}
+
+/// Derive the Tier-1 kernel buffer sysctl ceilings (`net.core.rmem_max`,
+/// `net.core.wmem_max`, `net.ipv4.tcp_rmem`, `net.ipv4.tcp_wmem`,
+/// `net.ipv4.udp_mem`, `net.core.optmem_max`) required by `profile` on `host_fp`
+/// via [`plan_sysctls`], overlaid with any candidate `searched_sysctls`.
+///
+/// Applying these ceilings transactionally before measuring candidate or
+/// committed profiles prevents the kernel from silently clamping requested
+/// socket buffers during tuning/confirmation while `emit` later publishes
+/// larger derived ceilings (§7.1, §8).
+pub fn derive_trial_sysctls_for_profile(
+    profile: &Profile,
+    host_fp: &HostFingerprint,
+    page_size_bytes: Option<u64>,
+    searched_sysctls: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, PipelineError> {
+    let resolved = profile.resolve(host_fp)?;
+    let mut sysctl_opts = SysctlEmitOptions::for_service("trial");
+    if let Some(ps) = page_size_bytes {
+        sysctl_opts.target_page_size_bytes = Some(ps);
+    }
+    let sysctl_plan = plan_sysctls(&resolved, &sysctl_opts)?;
+    if !sysctl_plan.coherence.errors.is_empty() {
+        let reasons: Vec<String> = sysctl_plan
+            .coherence
+            .errors
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        return Err(PipelineError::InvalidInput {
+            field: "sysctl.derived".to_owned(),
+            reason: format!(
+                "failed to derive coherent kernel buffer ceilings for trial: {}",
+                reasons.join("; ")
+            ),
+        });
+    }
+    let mut merged = BTreeMap::new();
+    for entry in sysctl_plan.entries {
+        if entry.tier == SysctlTier::Derived {
+            merged.insert(entry.key, entry.value);
+        }
+    }
+    for (k, v) in searched_sysctls {
+        merged.insert(k.clone(), v.clone());
+    }
+    Ok(merged)
+}
+
+/// Validate that `(shard, runner_arch)` corresponds to a planned shard in
+/// `expected_shards` and, when `out_path` is provided, that its filename
+/// matches the canonical `expected_file` required by `fit` / `emit` BEFORE
+/// provisioning or executing expensive trials.
+pub fn validate_shard_output_path(
+    stage: &str,
+    shard: usize,
+    runner_arch: &str,
+    expected_shards: &[ExpectedShard],
+    out_path: Option<&Path>,
+) -> Result<String, PipelineError> {
+    let norm_arch = normalize_runner_arch(runner_arch);
+    let shard_id = canonical_shard_id(shard, &norm_arch);
+    let expected_file = expected_shards
+        .iter()
+        .find(|e| e.shard == shard && e.arch == norm_arch)
+        .map(|e| e.expected_file.as_str());
+
+    if let Some(path) = out_path {
+        let Some(expected_name) = expected_file else {
+            let planned: Vec<&str> = expected_shards
+                .iter()
+                .map(|e| e.expected_file.as_str())
+                .collect();
+            return Err(PipelineError::InvalidInput {
+                field: "out".to_owned(),
+                reason: format!(
+                    "`{stage}` shard `{shard_id}` is not in plan.json expected shards (planned files: {})",
+                    planned.join(", ")
+                ),
+            });
+        };
+        let actual_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if actual_name != expected_name {
+            return Err(PipelineError::InvalidInput {
+                field: "out".to_owned(),
+                reason: format!(
+                    "`{stage} --out` filename `{actual_name}` must match the canonical planned filename `{expected_name}` for shard `{shard_id}` (for example, `{}`)",
+                    path.with_file_name(expected_name).display()
+                ),
+            });
+        }
+    }
+    Ok(shard_id)
 }
 
 fn verify_fit_candidates_against_plan(

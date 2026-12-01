@@ -5035,3 +5035,377 @@ fn round4_review_invariants_same_shard_fit_tune_verify_tune_retire_and_confirm_p
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round5_review_invariants_derived_trial_sysctls_all_fixed_regimes_and_canonical_out() {
+    use cargo_tokio_tune::pipeline::{
+        derive_trial_sysctls_for_profile, validate_shard_output_path,
+    };
+
+    let dir = temp_dir("round5-review");
+    let cfg_path = dir.join("tokio-tune.toml");
+    let profile_path = dir.join("profile.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    fs::write(&profile_path, SAMPLE_COMMITTED_PROFILE).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let intel = fp_intel();
+
+    // 1. Codex Code P1: Candidate and committed trials receive Tier-1 derived
+    //    kernel buffer ceilings (`rmem_max`, `wmem_max`, `tcp_rmem`, `tcp_wmem`,
+    //    `udp_mem`, `optmem_max`) transactionally while baselines remain unmodified.
+    let big_buf_profile = Profile::from_toml_str(
+        r#"
+schema_version = 2
+[network]
+target_rtt = "80ms"
+target_bandwidth = "1Gbit"
+[socket.quic_udp]
+recv_buffer = "32MiB"
+send_buffer = "16MiB"
+[quinn.public]
+socket = "quic_udp"
+receive_window = "bdp * 2"
+send_window = "bdp"
+"#,
+    )
+    .unwrap();
+    let searched = BTreeMap::from([("net.ipv4.tcp_notsent_lowat".to_owned(), "131072".to_owned())]);
+    let derived =
+        derive_trial_sysctls_for_profile(&big_buf_profile, &intel, Some(4096), &searched).unwrap();
+    assert_eq!(
+        derived.get("net.core.rmem_max").map(String::as_str),
+        Some("33554432"),
+        "derived rmem_max must cover 32MiB socket recv_buffer"
+    );
+    assert_eq!(
+        derived.get("net.core.wmem_max").map(String::as_str),
+        Some("16777216"),
+        "derived wmem_max must cover 16MiB socket send_buffer"
+    );
+    assert!(derived.contains_key("net.ipv4.tcp_rmem"));
+    assert!(derived.contains_key("net.ipv4.tcp_wmem"));
+    assert!(derived.contains_key("net.ipv4.udp_mem"));
+    assert!(derived.contains_key("net.core.optmem_max"));
+    assert_eq!(
+        derived
+            .get("net.ipv4.tcp_notsent_lowat")
+            .map(String::as_str),
+        Some("131072")
+    );
+
+    // Runtime-only profile without `[network]`, `[socket.*]`, or `[quinn.*]` emits
+    // zero derived sysctls.
+    let rt_only =
+        Profile::from_toml_str("schema_version = 2\n[runtime.main]\nevent_interval = 31\n")
+            .unwrap();
+    assert!(
+        derive_trial_sysctls_for_profile(&rt_only, &intel, Some(4096), &BTreeMap::new())
+            .unwrap()
+            .is_empty()
+    );
+
+    // Capturing executor verifies `run_explore` and `run_confirm` (both Tune & Verify)
+    // attach derived buffer ceilings to candidate/committed TrialRequests and NEVER to baselines.
+    struct CapturingExecutor {
+        inner: SyntheticExecutor,
+        captured: Vec<(String, bool, BTreeMap<String, String>)>,
+    }
+    impl TrialExecutor for CapturingExecutor {
+        fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
+            self.inner.fingerprint()
+        }
+        fn execute_trial(
+            &mut self,
+            harness: &HarnessConfig,
+            req: &TrialRequest,
+        ) -> Result<TrialRecord, PipelineError> {
+            self.captured.push((
+                req.candidate_id.clone(),
+                req.is_baseline,
+                req.sysctls.clone(),
+            ));
+            self.inner.execute_trial(harness, req)
+        }
+    }
+
+    let tune_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r5-derived-sysctls".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            min_shards_per_class: 1,
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(profile_path.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let mut cap_exec = CapturingExecutor {
+        inner: SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneMultiClass),
+        captured: Vec::new(),
+    };
+    let _ = run_explore(
+        &harness,
+        &tune_plan,
+        &ExploreOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            base_profile: Some(profile_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            ..ExploreOptions::default()
+        },
+        &mut cap_exec,
+    )
+    .unwrap();
+    assert!(
+        cap_exec
+            .captured
+            .iter()
+            .filter(|(_, is_base, _)| *is_base)
+            .all(|(_, _, sys)| sys.is_empty()),
+        "baseline explore trials must run with unmodified sysctls"
+    );
+    assert!(
+        cap_exec
+            .captured
+            .iter()
+            .filter(|(_, is_base, _)| !*is_base)
+            .all(|(_, _, sys)| sys.contains_key("net.core.rmem_max")
+                && sys.contains_key("net.core.wmem_max")
+                && sys.contains_key("net.ipv4.tcp_rmem")),
+        "candidate explore trials must include derived buffer ceilings"
+    );
+
+    // Verify-mode confirm must also pass derived ceilings for the committed profile.
+    let verify_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r5-verify-derived".to_owned(),
+            shards: 1,
+            min_shards_per_class: 1,
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(profile_path.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    cap_exec.captured.clear();
+    let _ = run_confirm(
+        &harness,
+        &verify_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 1,
+            profile_path: Some(profile_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            ..ConfirmOptions::default()
+        },
+        &mut cap_exec,
+    )
+    .unwrap();
+    assert!(
+        cap_exec
+            .captured
+            .iter()
+            .filter(|(cid, _, _)| cid == COMMITTED_CANDIDATE_ID)
+            .all(|(_, _, sys)| sys.contains_key("net.core.rmem_max")
+                && sys.contains_key("net.core.wmem_max")),
+        "committed profile confirm trials must apply derived buffer ceilings"
+    );
+
+    // 2. Astra: `fit` MUST reject a peak-only candidate missing Idle/Moderate/Overload
+    //    observations instead of letting it displace a fully measured candidate!
+    let c0 = &tune_plan.explore_shards[0].candidates[0];
+    let c1 = &tune_plan.explore_shards[0].candidates[1];
+    let peak_only_dir = dir.join("trials-peak-only");
+    fs::create_dir_all(&peak_only_dir).unwrap();
+    let peak_only_file = peak_only_dir.join("trials-0-X64.jsonl");
+    for scen in ["lan", "cross_region"] {
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            let write_row =
+                |cid: &str, is_base: bool, p99_ns: u64, knobs: &BTreeMap<String, KnobValue>| {
+                    append_trial_jsonl(
+                        &peak_only_file,
+                        &TrialRecord {
+                            schema_version: TRIAL_SCHEMA_VERSION,
+                            run_id: tune_plan.run_id.clone(),
+                            shard_id: "shard-0-X64".to_owned(),
+                            candidate_id: cid.to_owned(),
+                            is_baseline: is_base,
+                            host_class: intel.class_id(),
+                            host_fingerprint: intel.clone(),
+                            scenario: scen.to_owned(),
+                            regime,
+                            pair_index: None,
+                            ab_order: None,
+                            offered_rps: 5_000.0,
+                            goodput_rps: 5_000.0,
+                            error_rate: 0.0,
+                            latency: LatencyPercentiles {
+                                p50_ns: p99_ns / 2,
+                                p90_ns: p99_ns * 8 / 10,
+                                p95_ns: p99_ns * 9 / 10,
+                                p99_ns,
+                                p999_ns: p99_ns + 500_000,
+                                max_ns: p99_ns + 1_000_000,
+                            },
+                            server_cpu_secs: Some(1.0),
+                            completed_requests: 10_000,
+                            server_netns: Some(clean_netns_delta(0, 0)),
+                            client_netns: Some(clean_netns_delta(0, 0)),
+                            knobs: knobs.clone(),
+                            status: TrialStatus::Valid,
+                            timestamp_unix_ms: 1_700_000_000_000,
+                        },
+                    )
+                    .unwrap();
+                };
+            // Complete baseline across all 4 fixed regimes.
+            write_row(BASELINE_CANDIDATE_ID, true, 20_000_000, &BTreeMap::new());
+            // c0: PEAK ONLY (apparently 2x faster, 10ms vs 20ms, but zero Idle/Moderate/Overload!)
+            if regime == Regime::Peak {
+                write_row(&c0.candidate_id, false, 10_000_000, &c0.knobs);
+            }
+            // c1: fully measured across ALL 4 fixed regimes (16ms Peak vs 20ms baseline).
+            let c1_p99 = if regime == Regime::Peak {
+                16_000_000
+            } else {
+                20_000_000
+            };
+            write_row(&c1.candidate_id, false, c1_p99, &c1.knobs);
+        }
+    }
+    let fit_complete = run_fit(
+        &harness,
+        &tune_plan,
+        &FitOptions {
+            trials_dir: Some(peak_only_dir),
+            ..FitOptions::default()
+        },
+    )
+    .unwrap();
+    let cls_fit = &fit_complete.per_class[&intel.class_id()];
+    assert_eq!(
+        cls_fit.top_k.len(),
+        1,
+        "only the fully measured candidate may enter top_k"
+    );
+    assert_eq!(cls_fit.top_k[0].candidate.candidate_id, c1.candidate_id);
+    assert!(
+        cls_fit
+            .rejected
+            .iter()
+            .any(|r| r.candidate_id == c0.candidate_id
+                && r.reasons
+                    .iter()
+                    .any(|msg| msg.contains("missing same-shard"))),
+        "peak-only candidate must be rejected with missing-regime reason: {:?}",
+        cls_fit.rejected
+    );
+
+    // 3. Astra: Non-canonical `--out` filenames fail IMMEDIATELY before executing
+    //    any trials (both in library stages and in CLI) and name the canonical filename!
+    let bad_explore_out = dir.join("nightly-results.jsonl");
+    cap_exec.captured.clear();
+    let err = run_explore(
+        &harness,
+        &tune_plan,
+        &ExploreOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            base_profile: Some(profile_path.clone()),
+            out_path: Some(bad_explore_out.clone()),
+            ..ExploreOptions::default()
+        },
+        &mut cap_exec,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("trials-0-X64.jsonl"),
+        "error must name expected canonical filename: {err}"
+    );
+    assert!(
+        cap_exec.captured.is_empty(),
+        "must execute zero trials when --out filename is non-canonical"
+    );
+    assert!(!bad_explore_out.exists());
+
+    let bad_confirm_out = dir.join("nightly-confirm.jsonl");
+    let err_conf = run_confirm(
+        &harness,
+        &verify_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            profile_path: Some(profile_path),
+            out_path: Some(bad_confirm_out.clone()),
+            ..ConfirmOptions::default()
+        },
+        &mut cap_exec,
+    )
+    .unwrap_err();
+    assert!(
+        err_conf.to_string().contains("confirm-0-X64.jsonl"),
+        "error must name expected canonical filename: {err_conf}"
+    );
+    assert!(cap_exec.captured.is_empty());
+    assert!(!bad_confirm_out.exists());
+
+    // Unplanned arch with explicit `--out` also fails closed naming planned files.
+    assert!(
+        validate_shard_output_path(
+            "explore",
+            0,
+            "ARM64",
+            &tune_plan.expected_explore_shards,
+            Some(&dir.join("trials-0-ARM64.jsonl")),
+        )
+        .is_err()
+    );
+
+    // CLI `--dry-run` rejects non-canonical `--out` up front too.
+    let tune_plan_path = dir.join("tune-plan.json");
+    tune_plan.write_to_file(&tune_plan_path).unwrap();
+    let mut cli_out = Vec::new();
+    let mut cli_err = Vec::new();
+    let cli_res = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "explore",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            tune_plan_path.to_str().unwrap(),
+            "--shard",
+            "0",
+            "--runner-arch",
+            "X64",
+            "--out",
+            bad_explore_out.to_str().unwrap(),
+            "--dry-run",
+        ],
+        &mut cli_out,
+        &mut cli_err,
+    );
+    assert!(cli_res.is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

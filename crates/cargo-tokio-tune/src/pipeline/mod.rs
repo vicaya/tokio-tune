@@ -53,8 +53,8 @@ pub use sobol::{
 };
 pub use stages::{
     ConfirmOptions, ConfirmOutcome, EmitOptions, EmitOutcome, ExploreOptions, ExploreOutcome,
-    FitOptions, PlanOptions, build_plan, render_emit_report_md, run_confirm, run_emit, run_explore,
-    run_fit,
+    FitOptions, PlanOptions, build_plan, derive_trial_sysctls_for_profile, render_emit_report_md,
+    run_confirm, run_emit, run_explore, run_fit, validate_shard_output_path,
 };
 
 /// Schema version stamped on `plan.json`, `fit.json`, and `emit-report.json`.
@@ -1162,6 +1162,19 @@ impl TrialExecutor for LocalNetnsExecutor<'_, SystemCommandRunner> {
             Some(p) => Some(TempProfileFile::write(p)?),
             None => None,
         };
+        let effective_sysctls = if !req.is_baseline
+            && let Some(ref profile) = req.profile
+        {
+            let host_fp = self.fingerprint()?;
+            derive_trial_sysctls_for_profile(
+                profile,
+                &host_fp,
+                crate::sysctl::HostKernelCaps::detect_page_size(),
+                &req.sysctls,
+            )?
+        } else {
+            req.sysctls.clone()
+        };
         let spec = TrialExecutionSpec {
             run_id: req.run_id.clone(),
             shard_id: req.shard_id.clone(),
@@ -1180,7 +1193,7 @@ impl TrialExecutor for LocalNetnsExecutor<'_, SystemCommandRunner> {
             } else {
                 req.qdisc.clone()
             },
-            sysctls: req.sysctls.clone(),
+            sysctls: effective_sysctls,
             knobs: req.knobs.clone(),
             loadgen_bin: self.loadgen_bin.clone(),
             quinn_ca_cert: self.quinn_ca_cert.clone(),

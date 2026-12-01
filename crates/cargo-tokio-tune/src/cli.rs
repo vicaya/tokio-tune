@@ -37,7 +37,7 @@ use crate::pipeline::{
     ConfirmOptions, DEFAULT_MIN_SHARDS_PER_CLASS, DEFAULT_TOP_K, EmitOptions, ExploreOptions,
     FitOptions, FitResult, GhaRunner, GhaRunnerMetadata, LocalNetnsExecutor, PipelineError,
     PipelineMode, PlanManifest, PlanOptions, build_plan, normalize_runner_arch, run_confirm,
-    run_emit, run_explore, run_fit,
+    run_emit, run_explore, run_fit, validate_shard_output_path,
 };
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
 use crate::stats::{
@@ -1920,6 +1920,13 @@ fn run_explore_cmd<W1: Write, W2: Write>(
         .as_deref()
         .map(normalize_runner_arch)
         .unwrap_or(gha_meta.runner_arch);
+    let _ = validate_shard_output_path(
+        "explore",
+        args.shard,
+        &runner_arch,
+        &plan.expected_explore_shards,
+        args.out.as_deref(),
+    )?;
 
     if args.netns.dry_run {
         let summary = serde_json::json!({
@@ -2043,6 +2050,13 @@ fn run_confirm_cmd<W1: Write, W2: Write>(
         .as_deref()
         .map(normalize_runner_arch)
         .unwrap_or(gha_meta.runner_arch);
+    let _ = validate_shard_output_path(
+        "confirm",
+        args.shard,
+        &runner_arch,
+        &plan.expected_confirm_shards,
+        args.out.as_deref(),
+    )?;
 
     if args.netns.dry_run {
         let summary = serde_json::json!({
