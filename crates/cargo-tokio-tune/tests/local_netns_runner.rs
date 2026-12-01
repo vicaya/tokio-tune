@@ -3992,6 +3992,265 @@ fn cross_uid_helper_dispatch_and_lock_edge_cases() {
 }
 
 #[test]
+fn failed_host_sysctl_restore_blocks_subsequent_baseline_until_recovered() {
+    use cargo_tokio_tune::cli::run_with_args;
+    use cargo_tokio_tune::netns_runner::{
+        HostSysctlLockMode, host_sysctl_lock_acquire_direct, inspect_dirty_host_sysctls,
+        recover_dirty_host_sysctls,
+    };
+
+    let k68 = Version::new(6, 8, 0);
+    let lock_dir = temp_dir("dirty-host-sysctl-recovery");
+
+    // 1. Mock runner rejects restoring `net.core.rmem_max=212992`.
+    let (failing_restore_runner, _) = MockRunner::with_responder(|req| {
+        let joined = req.args.join(" ");
+        if joined.contains("-n net.core.rmem_max") {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "212992\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if joined.contains("-w net.core.rmem_max=212992") {
+            return Ok(ExecOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "sysctl: restore rejected".to_owned(),
+            });
+        }
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    });
+
+    let host_override = BTreeMap::from([("net.core.rmem_max".to_owned(), "16777216".to_owned())]);
+    let tx1 = SysctlTransaction::apply_with_lock_dir(
+        &failing_restore_runner,
+        false,
+        "a-server",
+        Some(&k68),
+        &host_override,
+        &lock_dir,
+        false,
+    )
+    .unwrap();
+    assert!(
+        tx1.restore().is_err(),
+        "failed restore write must return Err"
+    );
+
+    // 2. Dirty recovery record MUST remain persisted with original default `212992`.
+    let dirty = inspect_dirty_host_sysctls(&lock_dir).unwrap();
+    assert_eq!(
+        dirty,
+        BTreeMap::from([("net.core.rmem_max".to_owned(), "212992".to_owned())])
+    );
+
+    // 3. Direct shared lease AND subsequent baseline trial using the failing
+    //    runner MUST BOTH be rejected with Conflict while dirty record persists.
+    assert!(matches!(
+        host_sysctl_lock_acquire_direct(
+            &lock_dir,
+            HostSysctlLockMode::Shared,
+            "baseline-direct",
+            std::process::id(),
+        ),
+        Err(ProviderError::Conflict { .. })
+    ));
+    let empty_baseline = BTreeMap::new();
+    assert!(matches!(
+        SysctlTransaction::apply_with_lock_dir(
+            &failing_restore_runner,
+            false,
+            "b-server",
+            Some(&k68),
+            &empty_baseline,
+            &lock_dir,
+            false,
+        ),
+        Err(ProviderError::Conflict { .. })
+    ));
+    assert_eq!(
+        inspect_dirty_host_sysctls(&lock_dir)
+            .unwrap()
+            .get("net.core.rmem_max")
+            .map(String::as_str),
+        Some("212992"),
+        "dirty record must remain preserved when recovery write fails"
+    );
+
+    // 4. Once sysctl writes succeed again, the next baseline automatically
+    //    recovers `net.core.rmem_max=212992` BEFORE acquiring its shared lease.
+    let (ok_runner, ok_log) = MockRunner::ok_all();
+    let tx_base = SysctlTransaction::apply_with_lock_dir(
+        &ok_runner,
+        false,
+        "b-server",
+        Some(&k68),
+        &empty_baseline,
+        &lock_dir,
+        false,
+    )
+    .unwrap();
+    let recovery_cmds: Vec<String> = ok_log.lock().unwrap().iter().map(cmd_str).collect();
+    assert!(
+        recovery_cmds
+            .iter()
+            .any(|c| c == "sysctl -w net.core.rmem_max=212992"),
+        "expected automatic host default recovery write, got: {recovery_cmds:?}"
+    );
+    assert!(inspect_dirty_host_sysctls(&lock_dir).unwrap().is_empty());
+    tx_base.restore().unwrap();
+
+    // 5. Dead/crashed exclusive writer with `pending_host_originals` has its
+    //    originals promoted into `dirty_host_sysctls`, blocking baselines until
+    //    `recover_dirty_host_sysctls` restores them.
+    let host_lock = lock_dir.join("__host_sysctls__.lock");
+    std::fs::write(
+        &host_lock,
+        r#"{"holders":[{"run_id":"crashed-writer","pid":999999993,"proc_start_ticks":1,"exclusive":true,"pending_host_originals":{"net.core.wmem_max":"212992"}}]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        host_sysctl_lock_acquire_direct(
+            &lock_dir,
+            HostSysctlLockMode::Shared,
+            "after-crash",
+            std::process::id(),
+        ),
+        Err(ProviderError::Conflict { .. })
+    ));
+    let (rec_runner, rec_log) = MockRunner::ok_all();
+    assert_eq!(
+        recover_dirty_host_sysctls(&rec_runner, false, &lock_dir, false).unwrap(),
+        1
+    );
+    assert!(
+        rec_log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(cmd_str)
+            .any(|c| c == "sysctl -w net.core.wmem_max=212992")
+    );
+    assert!(inspect_dirty_host_sysctls(&lock_dir).unwrap().is_empty());
+    assert!(!host_lock.exists());
+
+    // 6. Hidden CLI `__internal-lock` dirty-host recovery roundtrip.
+    let pid_s = std::process::id().to_string();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "host-acquire-exclusive",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "__host_sysctls__",
+            "--run-id",
+            "cli-w1",
+            "--holder-pid",
+            &pid_s,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "host-record-originals",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "__host_sysctls__",
+            "--run-id",
+            "cli-w1",
+            "--holder-pid",
+            &pid_s,
+            "--dirty-json",
+            r#"{"net.core.rmem_max":"212992"}"#,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "host-release",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "__host_sysctls__",
+            "--run-id",
+            "cli-w1",
+            "--holder-pid",
+            &pid_s,
+            "--dirty-json",
+            r#"{"net.core.rmem_max":"212992"}"#,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    out.clear();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "host-begin-recovery",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "__host_sysctls__",
+            "--run-id",
+            "cli-rec1",
+            "--holder-pid",
+            &pid_s,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let parsed_dirty: BTreeMap<String, String> = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        parsed_dirty.get("net.core.rmem_max").map(String::as_str),
+        Some("212992")
+    );
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "__internal-lock",
+            "host-finish-recovery",
+            "--lock-dir",
+            lock_dir.to_str().unwrap(),
+            "--name",
+            "__host_sysctls__",
+            "--run-id",
+            "cli-rec1",
+            "--holder-pid",
+            &pid_s,
+            "--dirty-json",
+            r#"["net.core.rmem_max"]"#,
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert!(inspect_dirty_host_sysctls(&lock_dir).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&lock_dir);
+}
+
+#[test]
 fn barrier_privilege_plan_supports_sudo_run_as_and_rejects_unprivileged_uid_switch() {
     use cargo_tokio_tune::netns_runner::BarrierPrivilegePlan;
 
@@ -4907,7 +5166,10 @@ max_error_rate = "0.1%"
 #[test]
 #[ignore = "requires Linux CAP_NET_ADMIN / root privileges for ip netns + tc netem"]
 fn privileged_linux_netns_lan_and_cross_region_ref_server_trials() {
-    use cargo_tokio_tune::netns_runner::run_local_netns_trial;
+    use cargo_tokio_tune::netns_runner::{
+        WorkloadPrivilegePolicy, build_workload_helper_request, detect_current_uid_gid,
+        detect_sudo_uid_gid, resolve_workload_uid_gid_for_mode, run_local_netns_trial,
+    };
 
     let cargo_bin = PathBuf::from(env!("CARGO_BIN_EXE_cargo-tokio-tune"));
     let target_dir = cargo_bin
@@ -4924,12 +5186,56 @@ fn privileged_linux_netns_lan_and_cross_region_ref_server_trials() {
         "build tokio-tune-loadgen first: `cargo build -p tokio-tune-loadgen`"
     );
 
-    let dir = temp_dir("live-netns");
-    let probe_sock = dir.join("probe.sock");
-    let ca_cert = dir.join("ca.pem");
     let use_sudo = std::env::var("TOKIO_TUNE_TEST_SUDO")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+
+    // Keep controller artifacts in `controller_dir` and give the isolated
+    // workload identity (e.g. `65534:65534` under `TOKIO_TUNE_TEST_SUDO=1`, or
+    // `SUDO_UID` under `sudo`) its own private writable `workload_dir` (`0711`)
+    // for `ca.pem` and `probe.sock`.
+    let controller_dir = temp_dir("live-netns-ctrl");
+    let workload_dir = std::env::temp_dir().join(format!(
+        "tokio-tune-live-netns-wl-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let current_uid_gid = detect_current_uid_gid();
+    let workload_drop_to = resolve_workload_uid_gid_for_mode(
+        WorkloadPrivilegePolicy::DropToInvoker,
+        current_uid_gid,
+        detect_sudo_uid_gid(),
+        use_sudo,
+    )
+    .expect("resolve workload identity for live netns test");
+    let mkdir_req = build_workload_helper_request(
+        "mkdir",
+        vec![
+            "-m".to_owned(),
+            "711".to_owned(),
+            "--".to_owned(),
+            workload_dir.display().to_string(),
+        ],
+        current_uid_gid,
+        workload_drop_to,
+        use_sudo,
+    )
+    .expect("build workload fixture mkdir request");
+    let mkdir_out = SystemCommandRunner
+        .run(&mkdir_req)
+        .expect("create workload fixture dir");
+    assert!(
+        mkdir_out.is_success(),
+        "failed to create workload fixture dir `{}`: {}",
+        workload_dir.display(),
+        mkdir_out.stderr
+    );
+
+    let probe_sock = workload_dir.join("probe.sock");
+    let ca_cert = workload_dir.join("ca.pem");
 
     let allowed = detect_host_allowed_cpus();
     let (server_cpus, client_cpus) = cargo_tokio_tune::harness_config::CpuAllocation::Half
@@ -5006,7 +5312,6 @@ max_error_rate = "5%"
 
     let run_result = (|| -> Result<(), ProviderError> {
         for scen_name in ["lan", "cross_region"] {
-            let _ = std::fs::remove_file(&probe_sock);
             let spec = TrialExecutionSpec {
                 run_id: "live-it".to_owned(),
                 shard_id: "local-0".to_owned(),
@@ -5053,6 +5358,19 @@ max_error_rate = "5%"
     })();
 
     let _ = provider.teardown("live-it");
-    let _ = std::fs::remove_dir_all(&dir);
+    if let Ok(rm_req) = build_workload_helper_request(
+        "rm",
+        vec![
+            "-rf".to_owned(),
+            "--".to_owned(),
+            workload_dir.display().to_string(),
+        ],
+        current_uid_gid,
+        workload_drop_to,
+        use_sudo,
+    ) {
+        let _ = SystemCommandRunner.run(&rm_req);
+    }
+    let _ = std::fs::remove_dir_all(&controller_dir);
     run_result.expect("live lan and cross_region trials should succeed");
 }

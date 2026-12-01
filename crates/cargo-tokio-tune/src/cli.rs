@@ -25,11 +25,12 @@ use crate::netns_runner::{
     HostSysctlLockMode, LocalNetns, LocalNetnsConfig, TrialExecutionSpec, WorkloadPrivilegePolicy,
     allocate_byte_budget, build_loadgen_args, cleanup_stale_unix_socket_for_workload,
     detect_current_uid_gid, detect_host_allowed_cpus, detect_sudo_uid_gid,
-    host_sysctl_lock_acquire_direct, host_sysctl_lock_release_direct, lock_file_acquire_direct,
-    lock_file_release_direct, lock_file_verify_direct, probe_ready_once,
-    resolve_workload_uid_gid_for_mode, run_local_netns_trial, select_lock_dir,
-    split_qdisc_and_sysctls, stat_owned_unix_socket, validate_qdisc_name,
-    validate_supported_ready_probe,
+    host_sysctl_lock_acquire_direct, host_sysctl_lock_begin_recovery_direct,
+    host_sysctl_lock_finish_recovery_direct, host_sysctl_lock_record_originals_direct,
+    host_sysctl_lock_release_with_dirty_direct, lock_file_acquire_direct, lock_file_release_direct,
+    lock_file_verify_direct, probe_ready_once, resolve_workload_uid_gid_for_mode,
+    run_local_netns_trial, select_lock_dir, split_qdisc_and_sysctls, stat_owned_unix_socket,
+    validate_qdisc_name, validate_supported_ready_probe,
 };
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
 use crate::stats::{
@@ -525,6 +526,9 @@ pub struct InternalLockArgs {
     /// Whether the invoking controller already tracks ownership in-process.
     #[arg(long)]
     pub owned_in_process: bool,
+    /// Optional JSON payload for host-sysctl originals, dirty map, or recovered keys.
+    #[arg(long)]
+    pub dirty_json: Option<String>,
 }
 
 /// Supported actions for `cargo-tokio-tune __internal-lock`.
@@ -540,8 +544,14 @@ pub enum InternalLockAction {
     HostAcquireShared,
     /// Acquire an exclusive host-sysctl writer lease on `__host_sysctls__`.
     HostAcquireExclusive,
-    /// Release a shared or exclusive host-sysctl lease owned by `(holder_pid, run_id)`.
+    /// Record snapshotted host-sysctl originals onto the active exclusive lease.
+    HostRecordOriginals,
+    /// Release a shared or exclusive host-sysctl lease (optionally recording dirty keys).
     HostRelease,
+    /// Claim exclusive recovery of any dirty host-sysctl records and print them as JSON.
+    HostBeginRecovery,
+    /// Clear recovered host-sysctl keys and release the recovery lease.
+    HostFinishRecovery,
 }
 
 /// Normalize Cargo subcommand invocation (`cargo tokio-tune ...` passes
@@ -607,7 +617,7 @@ where
         Command::InternalProbeSocketCleanup(args) => {
             run_internal_probe_socket_cleanup(args, stdout)
         }
-        Command::InternalLock(args) => run_internal_lock(args, stderr),
+        Command::InternalLock(args) => run_internal_lock(args, stdout, stderr),
     }
 }
 
@@ -1246,7 +1256,11 @@ fn run_internal_probe_socket_cleanup<W: Write>(
     Ok(())
 }
 
-fn run_internal_lock<W: Write>(args: InternalLockArgs, stderr: &mut W) -> Result<(), CliError> {
+fn run_internal_lock<W1: Write, W2: Write>(
+    args: InternalLockArgs,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<(), CliError> {
     let require_run_id = |label: &str| -> Result<&str, CliError> {
         args.run_id.as_deref().ok_or_else(|| {
             CliError::Provider(ProviderError::InvalidInput {
@@ -1254,6 +1268,17 @@ fn run_internal_lock<W: Write>(args: InternalLockArgs, stderr: &mut W) -> Result
                 reason: format!("`__internal-lock {label}` requires `--run-id`"),
             })
         })
+    };
+    let parse_map = |raw: Option<&str>| -> Result<BTreeMap<String, String>, CliError> {
+        match raw {
+            Some(s) => serde_json::from_str::<BTreeMap<String, String>>(s).map_err(|e| {
+                CliError::Provider(ProviderError::InvalidInput {
+                    field: "dirty_json".to_owned(),
+                    reason: format!("invalid JSON map for `--dirty-json`: {e}"),
+                })
+            }),
+            None => Ok(BTreeMap::new()),
+        }
     };
     let res = match args.action {
         InternalLockAction::Acquire => {
@@ -1294,9 +1319,53 @@ fn run_internal_lock<W: Write>(args: InternalLockArgs, stderr: &mut W) -> Result
             )
             .map(|_| ())
         }
+        InternalLockAction::HostRecordOriginals => {
+            let run_id = require_run_id("host-record-originals")?;
+            let originals = parse_map(args.dirty_json.as_deref())?;
+            host_sysctl_lock_record_originals_direct(
+                &args.lock_dir,
+                run_id,
+                args.holder_pid,
+                &originals,
+            )
+        }
         InternalLockAction::HostRelease => {
             let run_id = require_run_id("host-release")?;
-            host_sysctl_lock_release_direct(&args.lock_dir, run_id, args.holder_pid)
+            let dirty = parse_map(args.dirty_json.as_deref())?;
+            host_sysctl_lock_release_with_dirty_direct(
+                &args.lock_dir,
+                run_id,
+                args.holder_pid,
+                &dirty,
+            )
+        }
+        InternalLockAction::HostBeginRecovery => {
+            let run_id = require_run_id("host-begin-recovery")?;
+            match host_sysctl_lock_begin_recovery_direct(&args.lock_dir, run_id, args.holder_pid) {
+                Ok(dirty) => {
+                    writeln!(stdout, "{}", serde_json::to_string(&dirty)?)?;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        }
+        InternalLockAction::HostFinishRecovery => {
+            let run_id = require_run_id("host-finish-recovery")?;
+            let recovered = match args.dirty_json.as_deref() {
+                Some(s) => serde_json::from_str::<Vec<String>>(s).map_err(|e| {
+                    CliError::Provider(ProviderError::InvalidInput {
+                        field: "dirty_json".to_owned(),
+                        reason: format!("invalid JSON list for `--dirty-json`: {e}"),
+                    })
+                })?,
+                None => Vec::new(),
+            };
+            host_sysctl_lock_finish_recovery_direct(
+                &args.lock_dir,
+                run_id,
+                args.holder_pid,
+                &recovered,
+            )
         }
     };
     if let Err(ProviderError::Conflict { ref reason, .. }) = res {

@@ -897,17 +897,38 @@ impl HostSysctlLease {
         })
     }
 
-    fn release(&mut self) {
+    fn record_pending_originals(
+        &self,
+        originals: &BTreeMap<String, String>,
+    ) -> Result<(), ProviderError> {
+        if originals.is_empty() {
+            return Ok(());
+        }
+        host_sysctl_lock_record_originals(
+            &self.lock_dir,
+            &self.run_id,
+            std::process::id(),
+            originals,
+            self.use_sudo_helper,
+        )
+    }
+
+    fn release_with_dirty(&mut self, dirty_host_sysctls: &BTreeMap<String, String>) {
         if self.released {
             return;
         }
         self.released = true;
-        host_sysctl_lock_release(
+        host_sysctl_lock_release_with_dirty(
             &self.lock_dir,
             &self.run_id,
             std::process::id(),
+            dirty_host_sysctls,
             self.use_sudo_helper,
         );
+    }
+
+    fn release(&mut self) {
+        self.release_with_dirty(&BTreeMap::new());
     }
 }
 
@@ -920,7 +941,8 @@ impl Drop for HostSysctlLease {
 /// RAII transaction that snapshots original sysctl values, applies candidate
 /// settings in the right scope (netns vs host), coordinates host-wide sysctl
 /// access via a readers-writer [`HOST_SYSCTL_LOCK_NAME`] lease (shared for
-/// baseline/netns-only trials, exclusive for host-scoped writers), rolls back
+/// baseline/netns-only trials, exclusive for host-scoped writers), preserves
+/// dirty-host recovery records whenever host restoration fails, rolls back
 /// immediately on partial apply failure, and guarantees restoration on
 /// [`Self::restore`] or [`Drop`] (§8).
 pub struct SysctlTransaction<'a, R: CommandRunner + ?Sized> {
@@ -959,15 +981,19 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
         )
     }
 
-    /// Snapshot original values and apply `entries`, acquiring a host-wide
-    /// readers-writer lease in `lock_dir` BEFORE snapshotting:
+    /// Snapshot original values and apply `entries`, first recovering any
+    /// outstanding dirty host-sysctl record left by a prior failed restoration
+    /// (failing closed with [`ProviderError::Conflict`] if recovery cannot
+    /// restore every dirty key), then acquiring a host-wide readers-writer
+    /// lease in `lock_dir` BEFORE snapshotting:
     /// - [`HostSysctlLockMode::Exclusive`] when any entry has
     ///   [`SysctlScope::Host`]
     /// - [`HostSysctlLockMode::Shared`] for baseline (`entries.is_empty()`) and
     ///   netns-only trials that depend on unmodified host defaults
     ///
     /// The lease is held across the entire measurement window and released only
-    /// after restoration completes.
+    /// after restoration completes (preserving any keys whose host restoration
+    /// fails in the persistent recovery record).
     pub fn apply_with_lock_dir(
         runner: &'a R,
         use_sudo: bool,
@@ -994,6 +1020,12 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
             }
         }
 
+        // Attempt recovery of any outstanding dirty host-scoped sysctls left by
+        // a prior failed restoration or crashed writer before admitting ANY new
+        // trial (including baseline or netns-only trials). If recovery fails,
+        // this returns `ProviderError::Conflict` and preserves the dirty record.
+        let _ = recover_dirty_host_sysctls(runner, use_sudo, lock_dir, use_sudo_lock_helper)?;
+
         // Acquire the host-wide readers-writer lease BEFORE reading any sysctl
         // so host-scoped writers cannot overlap with each other OR with
         // baseline/netns-only trials whose measurements rely on host defaults.
@@ -1006,18 +1038,18 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
             "sysctl-{server_ns}-{}",
             BARRIER_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let host_lease = Some(HostSysctlLease::acquire(
-            lock_dir,
-            lock_mode,
-            &lease_id,
-            use_sudo_lock_helper,
-        )?);
+        let host_lease =
+            HostSysctlLease::acquire(lock_dir, lock_mode, &lease_id, use_sudo_lock_helper)?;
 
         // Phase 1: snapshot every original value before modifying anything.
         let mut plan: Vec<(SavedSysctl, String)> = Vec::with_capacity(entries.len());
+        let mut host_originals = BTreeMap::new();
         for (k, v) in entries {
             let scope = classify_sysctl_scope(k, kernel);
             let orig = read_sysctl_value(runner, use_sudo, &server_ns, scope, k)?;
+            if scope == SysctlScope::Host {
+                host_originals.insert(k.clone(), orig.clone());
+            }
             plan.push((
                 SavedSysctl {
                     key: k.clone(),
@@ -1028,6 +1060,11 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
             ));
         }
 
+        // Persist original host defaults onto the active exclusive lease BEFORE
+        // writing any host-scoped sysctl so even an abrupt crash/SIGKILL leaves
+        // a recoverable original-value record for subsequent trials.
+        host_lease.record_pending_originals(&host_originals)?;
+
         // Phase 2: apply sequentially; immediately roll back if any write fails.
         let mut tx = Self {
             runner,
@@ -1035,7 +1072,7 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
             server_ns,
             applied: Vec::with_capacity(plan.len()),
             restored: false,
-            host_lease,
+            host_lease: Some(host_lease),
         };
         for (saved, desired) in plan {
             if let Err(err) = write_sysctl_value(
@@ -1061,8 +1098,10 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
     }
 
     /// Explicitly restore all modified sysctls in reverse order and release any
-    /// host-wide sysctl lease after restoration completes, returning any error
-    /// encountered (always attempting every key before returning).
+    /// host-wide sysctl lease after restoration completes (persisting any
+    /// unrecovered host-scoped originals into the dirty recovery record),
+    /// returning any error encountered (always attempting every key before
+    /// returning).
     pub fn restore(mut self) -> Result<(), ProviderError> {
         self.restore_in_place()
     }
@@ -1073,6 +1112,7 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
         }
         self.restored = true;
         let mut failures = Vec::new();
+        let mut dirty_host_sysctls = BTreeMap::new();
         for saved in self.applied.iter().rev() {
             if let Err(err) = write_sysctl_value(
                 self.runner,
@@ -1082,11 +1122,14 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
                 &saved.key,
                 &saved.original_value,
             ) {
+                if saved.scope == SysctlScope::Host {
+                    dirty_host_sysctls.insert(saved.key.clone(), saved.original_value.clone());
+                }
                 failures.push(format!("{}={}: {err}", saved.key, saved.original_value));
             }
         }
         if let Some(ref mut lease) = self.host_lease {
-            lease.release();
+            lease.release_with_dirty(&dirty_host_sysctls);
         }
         if failures.is_empty() {
             Ok(())
@@ -1862,17 +1905,109 @@ struct HostSysctlHolder {
     #[serde(default)]
     proc_start_ticks: Option<u64>,
     exclusive: bool,
+    /// Original host-scoped sysctl defaults snapshotted by this exclusive
+    /// writer prior to applying overrides. Promoted into `dirty_host_sysctls`
+    /// if the writer process dies before completing restoration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_host_originals: BTreeMap<String, String>,
 }
 
 /// Readers-writer state atomically stored in `<lock_dir>/__host_sysctls__.lock`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 struct HostSysctlLockState {
     holders: Vec<HostSysctlHolder>,
+    /// Host-scoped sysctls whose restoration failed (or whose exclusive writer
+    /// crashed before completing restoration), mapping `key -> original_value`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dirty_host_sysctls: BTreeMap<String, String>,
+}
+
+fn load_host_sysctl_state(lock_path: &Path) -> Result<HostSysctlLockState, ProviderError> {
+    match read_lockfile_nofollow(lock_path) {
+        Ok(text) => serde_json::from_str::<HostSysctlLockState>(&text).map_err(|_| {
+            ProviderError::Conflict {
+                resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
+                reason: format!(
+                    "host sysctl lockfile `{}` could not be parsed",
+                    lock_path.display()
+                ),
+            }
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HostSysctlLockState::default()),
+        Err(source) => Err(ProviderError::Io {
+            path: lock_path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn save_or_remove_host_sysctl_state(
+    lock_dir: &Path,
+    lock_path: &Path,
+    state: &HostSysctlLockState,
+) -> Result<(), ProviderError> {
+    if state.holders.is_empty() && state.dirty_host_sysctls.is_empty() {
+        let _ = fs::remove_file(lock_path);
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(state).map_err(|e| ProviderError::Telemetry {
+        reason: format!("serialize host sysctl lock state: {e}"),
+    })?;
+    write_lockfile_atomic(lock_dir, lock_path, &bytes)
+}
+
+/// Remove provably dead holders and promote any `pending_host_originals` from
+/// crashed exclusive writers into `dirty_host_sysctls` (preserving earliest
+/// recorded original defaults). Returns `true` if any holder was pruned.
+fn prune_dead_host_holders(state: &mut HostSysctlLockState, caller_pid: u32) -> bool {
+    let mut kept = Vec::with_capacity(state.holders.len());
+    let mut pruned_any = false;
+    for holder in state.holders.drain(..) {
+        if holder.pid != caller_pid && is_process_provably_dead(holder.pid, holder.proc_start_ticks)
+        {
+            pruned_any = true;
+            for (k, orig) in holder.pending_host_originals {
+                state.dirty_host_sysctls.entry(k).or_insert(orig);
+            }
+        } else {
+            kept.push(holder);
+        }
+    }
+    state.holders = kept;
+    pruned_any
+}
+
+fn format_dirty_host_summary(dirty: &BTreeMap<String, String>) -> String {
+    dirty
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Inspect any outstanding dirty host-scoped sysctl recovery records in
+/// `lock_dir` (including promoting crashed dead-writer records).
+pub fn inspect_dirty_host_sysctls(
+    lock_dir: &Path,
+) -> Result<BTreeMap<String, String>, ProviderError> {
+    if fs::symlink_metadata(lock_dir).is_err() {
+        return Ok(BTreeMap::new());
+    }
+    let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
+    let lock_path = lock_dir.join(format!("{HOST_SYSCTL_LOCK_NAME}.lock"));
+    let mut state = load_host_sysctl_state(&lock_path)?;
+    if prune_dead_host_holders(&mut state, std::process::id()) {
+        save_or_remove_host_sysctl_state(lock_dir, &lock_path, &state)?;
+    }
+    Ok(state.dirty_host_sysctls)
 }
 
 /// Directly acquire a [`HostSysctlLockMode::Shared`] or
 /// [`HostSysctlLockMode::Exclusive`] lease on `<lock_dir>/__host_sysctls__.lock`
 /// under `.lock-ctl.flock` with crash-safe atomic publishing.
+///
+/// Refuses BOTH shared and exclusive leases with [`ProviderError::Conflict`]
+/// while any unrecovered `dirty_host_sysctls` record is outstanding.
 pub fn host_sysctl_lock_acquire_direct(
     lock_dir: &Path,
     mode: HostSysctlLockMode,
@@ -1885,30 +2020,21 @@ pub fn host_sysctl_lock_acquire_direct(
     let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
     let lock_path = lock_dir.join(format!("{HOST_SYSCTL_LOCK_NAME}.lock"));
 
-    let mut state = match read_lockfile_nofollow(&lock_path) {
-        Ok(text) => serde_json::from_str::<HostSysctlLockState>(&text).map_err(|_| {
-            ProviderError::Conflict {
-                resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
-                reason: format!(
-                    "host sysctl lockfile `{}` could not be parsed",
-                    lock_path.display()
-                ),
-            }
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostSysctlLockState::default(),
-        Err(source) => {
-            return Err(ProviderError::Io {
-                path: lock_path,
-                source,
-            });
-        }
-    };
+    let mut state = load_host_sysctl_state(&lock_path)?;
+    let pruned = prune_dead_host_holders(&mut state, holder_pid);
 
-    // Prune holders whose processes are provably dead (safe because `.lock-ctl.flock`
-    // serializes all transitions).
-    state
-        .holders
-        .retain(|h| h.pid == holder_pid || !is_process_provably_dead(h.pid, h.proc_start_ticks));
+    if !state.dirty_host_sysctls.is_empty() {
+        if pruned {
+            save_or_remove_host_sysctl_state(lock_dir, &lock_path, &state)?;
+        }
+        return Err(ProviderError::Conflict {
+            resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
+            reason: format!(
+                "cannot acquire host-sysctl lease for `{run_id}`: prior host-scoped sysctl restoration failed and recovery is pending for [{}]",
+                format_dirty_host_summary(&state.dirty_host_sysctls)
+            ),
+        });
+    }
 
     match mode {
         HostSysctlLockMode::Exclusive => {
@@ -1945,43 +2071,217 @@ pub fn host_sysctl_lock_acquire_direct(
         pid: holder_pid,
         proc_start_ticks: read_proc_start_ticks(holder_pid),
         exclusive: mode == HostSysctlLockMode::Exclusive,
+        pending_host_originals: BTreeMap::new(),
     });
-    let bytes = serde_json::to_vec(&state).map_err(|e| ProviderError::Telemetry {
-        reason: format!("serialize host sysctl lock state: {e}"),
-    })?;
-    write_lockfile_atomic(lock_dir, &lock_path, &bytes)?;
+    save_or_remove_host_sysctl_state(lock_dir, &lock_path, &state)?;
     Ok(lock_path)
 }
 
+/// Record snapshotted original host-scoped sysctl values onto the active
+/// exclusive holder `(holder_pid, run_id)` before applying overrides so an
+/// abrupt crash preserves recovery state.
+pub fn host_sysctl_lock_record_originals_direct(
+    lock_dir: &Path,
+    run_id: &str,
+    holder_pid: u32,
+    originals: &BTreeMap<String, String>,
+) -> Result<(), ProviderError> {
+    if originals.is_empty() {
+        return Ok(());
+    }
+    let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
+    let lock_path = lock_dir.join(format!("{HOST_SYSCTL_LOCK_NAME}.lock"));
+    let mut state = load_host_sysctl_state(&lock_path)?;
+    let Some(holder) = state
+        .holders
+        .iter_mut()
+        .find(|h| h.pid == holder_pid && h.run_id == run_id && h.exclusive)
+    else {
+        return Err(ProviderError::Conflict {
+            resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
+            reason: format!(
+                "cannot record host sysctl originals: active exclusive lease `{run_id}` (pid {holder_pid}) not found"
+            ),
+        });
+    };
+    for (k, orig) in originals {
+        holder
+            .pending_host_originals
+            .entry(k.clone())
+            .or_insert_with(|| orig.clone());
+    }
+    save_or_remove_host_sysctl_state(lock_dir, &lock_path, &state)
+}
+
 /// Directly release a shared or exclusive host-sysctl lease owned by
-/// `(holder_pid, run_id)` under `.lock-ctl.flock`.
+/// `(holder_pid, run_id)` under `.lock-ctl.flock` without dirty entries.
 pub fn host_sysctl_lock_release_direct(
     lock_dir: &Path,
     run_id: &str,
     holder_pid: u32,
+) -> Result<(), ProviderError> {
+    host_sysctl_lock_release_with_dirty_direct(lock_dir, run_id, holder_pid, &BTreeMap::new())
+}
+
+/// Directly release a shared or exclusive host-sysctl lease owned by
+/// `(holder_pid, run_id)` under `.lock-ctl.flock`, merging any unrecovered
+/// `dirty_host_sysctls` into the persistent recovery record so subsequent
+/// trials cannot proceed until restoration succeeds.
+pub fn host_sysctl_lock_release_with_dirty_direct(
+    lock_dir: &Path,
+    run_id: &str,
+    holder_pid: u32,
+    dirty_host_sysctls: &BTreeMap<String, String>,
 ) -> Result<(), ProviderError> {
     if fs::symlink_metadata(lock_dir).is_err() {
         return Ok(());
     }
     let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
     let lock_path = lock_dir.join(format!("{HOST_SYSCTL_LOCK_NAME}.lock"));
-    let Ok(text) = read_lockfile_nofollow(&lock_path) else {
+    let Ok(mut state) = load_host_sysctl_state(&lock_path) else {
         return Ok(());
     };
-    let Ok(mut state) = serde_json::from_str::<HostSysctlLockState>(&text) else {
-        return Ok(());
-    };
-    state.holders.retain(|h| {
-        let is_self = h.pid == holder_pid && h.run_id == run_id;
-        let is_dead = h.pid != holder_pid && is_process_provably_dead(h.pid, h.proc_start_ticks);
-        !is_self && !is_dead
-    });
-    if state.holders.is_empty() {
-        let _ = fs::remove_file(&lock_path);
-    } else if let Ok(bytes) = serde_json::to_vec(&state) {
-        let _ = write_lockfile_atomic(lock_dir, &lock_path, &bytes);
+    let _ = prune_dead_host_holders(&mut state, holder_pid);
+    state
+        .holders
+        .retain(|h| !(h.pid == holder_pid && h.run_id == run_id));
+    for (k, orig) in dirty_host_sysctls {
+        state
+            .dirty_host_sysctls
+            .entry(k.clone())
+            .or_insert_with(|| orig.clone());
     }
+    let _ = save_or_remove_host_sysctl_state(lock_dir, &lock_path, &state);
     Ok(())
+}
+
+/// Exclusively claim recovery ownership of any outstanding `dirty_host_sysctls`
+/// in `lock_dir`. Returns an empty map immediately if no dirty records exist.
+pub fn host_sysctl_lock_begin_recovery_direct(
+    lock_dir: &Path,
+    run_id: &str,
+    holder_pid: u32,
+) -> Result<BTreeMap<String, String>, ProviderError> {
+    if holder_pid == 0 {
+        return Err(invalid_input("lock.holder_pid", "holder_pid must be > 0"));
+    }
+    if fs::symlink_metadata(lock_dir).is_err() {
+        return Ok(BTreeMap::new());
+    }
+    let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
+    let lock_path = lock_dir.join(format!("{HOST_SYSCTL_LOCK_NAME}.lock"));
+    let mut state = load_host_sysctl_state(&lock_path)?;
+    let pruned = prune_dead_host_holders(&mut state, holder_pid);
+    if state.dirty_host_sysctls.is_empty() {
+        if pruned {
+            save_or_remove_host_sysctl_state(lock_dir, &lock_path, &state)?;
+        }
+        return Ok(BTreeMap::new());
+    }
+    if let Some(active) = state.holders.first() {
+        if pruned {
+            save_or_remove_host_sysctl_state(lock_dir, &lock_path, &state)?;
+        }
+        return Err(ProviderError::Conflict {
+            resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
+            reason: format!(
+                "cannot recover dirty host sysctls [{}]: active holder `{}` (pid {}) holds host sysctl lease",
+                format_dirty_host_summary(&state.dirty_host_sysctls),
+                active.run_id,
+                active.pid
+            ),
+        });
+    }
+    state.holders.push(HostSysctlHolder {
+        run_id: run_id.to_owned(),
+        pid: holder_pid,
+        proc_start_ticks: read_proc_start_ticks(holder_pid),
+        exclusive: true,
+        pending_host_originals: BTreeMap::new(),
+    });
+    save_or_remove_host_sysctl_state(lock_dir, &lock_path, &state)?;
+    Ok(state.dirty_host_sysctls)
+}
+
+/// Complete a recovery attempt, clearing ONLY `recovered_keys` from
+/// `dirty_host_sysctls` and releasing the exclusive recovery holder
+/// `(holder_pid, run_id)`.
+pub fn host_sysctl_lock_finish_recovery_direct(
+    lock_dir: &Path,
+    run_id: &str,
+    holder_pid: u32,
+    recovered_keys: &[String],
+) -> Result<(), ProviderError> {
+    if fs::symlink_metadata(lock_dir).is_err() {
+        return Ok(());
+    }
+    let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
+    let lock_path = lock_dir.join(format!("{HOST_SYSCTL_LOCK_NAME}.lock"));
+    let Ok(mut state) = load_host_sysctl_state(&lock_path) else {
+        return Ok(());
+    };
+    for key in recovered_keys {
+        state.dirty_host_sysctls.remove(key);
+    }
+    state
+        .holders
+        .retain(|h| !(h.pid == holder_pid && h.run_id == run_id));
+    save_or_remove_host_sysctl_state(lock_dir, &lock_path, &state)
+}
+
+/// Attempt to restore every outstanding dirty host-scoped sysctl recorded in
+/// `lock_dir` back to its preserved original default value.
+///
+/// - Returns `Ok(0)` immediately if no dirty recovery record is present.
+/// - Returns `Ok(n)` if all `n` dirty keys were restored and cleared.
+/// - Returns `Err(ProviderError::Conflict)` if any dirty key still fails to
+///   restore (retaining the unrecovered keys in `__host_sysctls__.lock` so
+///   subsequent baseline and candidate trials remain blocked).
+pub fn recover_dirty_host_sysctls<R: CommandRunner + ?Sized>(
+    runner: &R,
+    use_sudo: bool,
+    lock_dir: &Path,
+    use_sudo_lock_helper: bool,
+) -> Result<usize, ProviderError> {
+    let recovery_run_id = format!(
+        "recover-{}",
+        BARRIER_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let pid = std::process::id();
+    let dirty =
+        host_sysctl_lock_begin_recovery(lock_dir, &recovery_run_id, pid, use_sudo_lock_helper)?;
+    if dirty.is_empty() {
+        return Ok(0);
+    }
+
+    let mut recovered = Vec::new();
+    let mut still_dirty = Vec::new();
+    for (key, orig) in &dirty {
+        match write_sysctl_value(runner, use_sudo, "", SysctlScope::Host, key, orig) {
+            Ok(()) => recovered.push(key.clone()),
+            Err(err) => still_dirty.push(format!("{key}={orig}: {err}")),
+        }
+    }
+    let _ = host_sysctl_lock_finish_recovery(
+        lock_dir,
+        &recovery_run_id,
+        pid,
+        &recovered,
+        use_sudo_lock_helper,
+    );
+
+    if still_dirty.is_empty() {
+        Ok(recovered.len())
+    } else {
+        Err(ProviderError::Conflict {
+            resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
+            reason: format!(
+                "prior host-scoped sysctl restoration failed and recovery failed for {} key(s) ({}); refusing subsequent trials until host defaults are restored",
+                still_dirty.len(),
+                still_dirty.join("; ")
+            ),
+        })
+    }
 }
 
 fn resolve_lock_helper_exe() -> PathBuf {
@@ -2014,6 +2314,72 @@ fn run_sudo_lock_helper(
     )
 }
 
+struct SudoLockHelperReq<'a> {
+    action: &'a str,
+    lock_dir: &'a Path,
+    name: &'a str,
+    run_id: Option<&'a str>,
+    holder_pid: u32,
+    owned_by_self_in_process: bool,
+    dirty_json: Option<&'a str>,
+}
+
+fn run_sudo_lock_helper_with_payload(
+    runner: &dyn CommandRunner,
+    req_info: &SudoLockHelperReq<'_>,
+) -> Result<String, ProviderError> {
+    let exe = resolve_lock_helper_exe();
+    let mut args = vec![
+        "-n".to_owned(),
+        exe.display().to_string(),
+        "__internal-lock".to_owned(),
+        req_info.action.to_owned(),
+        "--lock-dir".to_owned(),
+        req_info.lock_dir.display().to_string(),
+        "--name".to_owned(),
+        req_info.name.to_owned(),
+        "--holder-pid".to_owned(),
+        req_info.holder_pid.to_string(),
+    ];
+    if let Some(rid) = req_info.run_id {
+        args.push("--run-id".to_owned());
+        args.push(rid.to_owned());
+    }
+    if req_info.owned_by_self_in_process {
+        args.push("--owned-in-process".to_owned());
+    }
+    if let Some(payload) = req_info.dirty_json {
+        args.push("--dirty-json".to_owned());
+        args.push(payload.to_owned());
+    }
+    let req = ExecRequest::new("sudo")
+        .args(args)
+        .timeout(Duration::from_secs(10));
+    let out = runner.run(&req)?;
+    if out.is_success() {
+        return Ok(out.stdout);
+    }
+    let stderr = out.stderr.trim();
+    if let Some(reason) = stderr.strip_prefix("LOCK_CONFLICT:") {
+        return Err(ProviderError::Conflict {
+            resource: req_info.name.to_owned(),
+            reason: reason.trim().to_owned(),
+        });
+    }
+    if stderr.contains("provider resource conflict") {
+        return Err(ProviderError::Conflict {
+            resource: req_info.name.to_owned(),
+            reason: stderr.to_owned(),
+        });
+    }
+    Err(ProviderError::CommandFailed {
+        program: req.program,
+        args: req.args,
+        exit_code: out.exit_code,
+        stderr: stderr.to_owned(),
+    })
+}
+
 /// Runner-injectable variant of the privileged `sudo -n cargo-tokio-tune __internal-lock`
 /// lock helper used by non-root `--sudo` runs and deterministic unit tests.
 pub fn run_sudo_lock_helper_with_runner(
@@ -2025,52 +2391,19 @@ pub fn run_sudo_lock_helper_with_runner(
     holder_pid: u32,
     owned_by_self_in_process: bool,
 ) -> Result<(), ProviderError> {
-    let exe = resolve_lock_helper_exe();
-    let mut args = vec![
-        "-n".to_owned(),
-        exe.display().to_string(),
-        "__internal-lock".to_owned(),
-        action.to_owned(),
-        "--lock-dir".to_owned(),
-        lock_dir.display().to_string(),
-        "--name".to_owned(),
-        name.to_owned(),
-        "--holder-pid".to_owned(),
-        holder_pid.to_string(),
-    ];
-    if let Some(rid) = run_id {
-        args.push("--run-id".to_owned());
-        args.push(rid.to_owned());
-    }
-    if owned_by_self_in_process {
-        args.push("--owned-in-process".to_owned());
-    }
-    let req = ExecRequest::new("sudo")
-        .args(args)
-        .timeout(Duration::from_secs(10));
-    let out = runner.run(&req)?;
-    if out.is_success() {
-        return Ok(());
-    }
-    let stderr = out.stderr.trim();
-    if let Some(reason) = stderr.strip_prefix("LOCK_CONFLICT:") {
-        return Err(ProviderError::Conflict {
-            resource: name.to_owned(),
-            reason: reason.trim().to_owned(),
-        });
-    }
-    if stderr.contains("provider resource conflict") {
-        return Err(ProviderError::Conflict {
-            resource: name.to_owned(),
-            reason: stderr.to_owned(),
-        });
-    }
-    Err(ProviderError::CommandFailed {
-        program: req.program,
-        args: req.args,
-        exit_code: out.exit_code,
-        stderr: stderr.to_owned(),
-    })
+    run_sudo_lock_helper_with_payload(
+        runner,
+        &SudoLockHelperReq {
+            action,
+            lock_dir,
+            name,
+            run_id,
+            holder_pid,
+            owned_by_self_in_process,
+            dirty_json: None,
+        },
+    )
+    .map(|_| ())
 }
 
 fn lock_file_acquire(
@@ -2163,18 +2496,128 @@ fn host_sysctl_lock_acquire(
     }
 }
 
-fn host_sysctl_lock_release(lock_dir: &Path, run_id: &str, holder_pid: u32, use_sudo_helper: bool) {
+fn host_sysctl_lock_record_originals(
+    lock_dir: &Path,
+    run_id: &str,
+    holder_pid: u32,
+    originals: &BTreeMap<String, String>,
+    use_sudo_helper: bool,
+) -> Result<(), ProviderError> {
     if use_sudo_helper {
-        let _ = run_sudo_lock_helper(
-            "host-release",
-            lock_dir,
-            HOST_SYSCTL_LOCK_NAME,
-            Some(run_id),
-            holder_pid,
-            false,
+        let payload = serde_json::to_string(originals).map_err(|e| ProviderError::Telemetry {
+            reason: format!("serialize host sysctl originals: {e}"),
+        })?;
+        run_sudo_lock_helper_with_payload(
+            &SystemCommandRunner,
+            &SudoLockHelperReq {
+                action: "host-record-originals",
+                lock_dir,
+                name: HOST_SYSCTL_LOCK_NAME,
+                run_id: Some(run_id),
+                holder_pid,
+                owned_by_self_in_process: false,
+                dirty_json: Some(&payload),
+            },
+        )?;
+        Ok(())
+    } else {
+        host_sysctl_lock_record_originals_direct(lock_dir, run_id, holder_pid, originals)
+    }
+}
+
+fn host_sysctl_lock_release_with_dirty(
+    lock_dir: &Path,
+    run_id: &str,
+    holder_pid: u32,
+    dirty_host_sysctls: &BTreeMap<String, String>,
+    use_sudo_helper: bool,
+) {
+    if use_sudo_helper {
+        let payload = (!dirty_host_sysctls.is_empty())
+            .then(|| serde_json::to_string(dirty_host_sysctls).ok())
+            .flatten();
+        let _ = run_sudo_lock_helper_with_payload(
+            &SystemCommandRunner,
+            &SudoLockHelperReq {
+                action: "host-release",
+                lock_dir,
+                name: HOST_SYSCTL_LOCK_NAME,
+                run_id: Some(run_id),
+                holder_pid,
+                owned_by_self_in_process: false,
+                dirty_json: payload.as_deref(),
+            },
         );
     } else {
-        let _ = host_sysctl_lock_release_direct(lock_dir, run_id, holder_pid);
+        let _ = host_sysctl_lock_release_with_dirty_direct(
+            lock_dir,
+            run_id,
+            holder_pid,
+            dirty_host_sysctls,
+        );
+    }
+}
+
+fn host_sysctl_lock_begin_recovery(
+    lock_dir: &Path,
+    run_id: &str,
+    holder_pid: u32,
+    use_sudo_helper: bool,
+) -> Result<BTreeMap<String, String>, ProviderError> {
+    if use_sudo_helper {
+        let stdout = run_sudo_lock_helper_with_payload(
+            &SystemCommandRunner,
+            &SudoLockHelperReq {
+                action: "host-begin-recovery",
+                lock_dir,
+                name: HOST_SYSCTL_LOCK_NAME,
+                run_id: Some(run_id),
+                holder_pid,
+                owned_by_self_in_process: false,
+                dirty_json: None,
+            },
+        )?;
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        serde_json::from_str::<BTreeMap<String, String>>(trimmed).map_err(|e| {
+            ProviderError::Telemetry {
+                reason: format!("invalid JSON from `__internal-lock host-begin-recovery`: {e}"),
+            }
+        })
+    } else {
+        host_sysctl_lock_begin_recovery_direct(lock_dir, run_id, holder_pid)
+    }
+}
+
+fn host_sysctl_lock_finish_recovery(
+    lock_dir: &Path,
+    run_id: &str,
+    holder_pid: u32,
+    recovered_keys: &[String],
+    use_sudo_helper: bool,
+) -> Result<(), ProviderError> {
+    if use_sudo_helper {
+        let payload =
+            serde_json::to_string(recovered_keys).map_err(|e| ProviderError::Telemetry {
+                reason: format!("serialize recovered host sysctl keys: {e}"),
+            })?;
+        run_sudo_lock_helper_with_payload(
+            &SystemCommandRunner,
+            &SudoLockHelperReq {
+                action: "host-finish-recovery",
+                lock_dir,
+                name: HOST_SYSCTL_LOCK_NAME,
+                run_id: Some(run_id),
+                holder_pid,
+                owned_by_self_in_process: false,
+                dirty_json: Some(&payload),
+            },
+        )?;
+        Ok(())
+    } else {
+        host_sysctl_lock_finish_recovery_direct(lock_dir, run_id, holder_pid, recovered_keys)
     }
 }
 
