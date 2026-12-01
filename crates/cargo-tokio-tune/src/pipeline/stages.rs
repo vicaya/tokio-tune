@@ -1000,8 +1000,14 @@ fn verify_and_read_committed_sysctl_files(
     }
 
     // Enforce exact match between on-disk `sysctl/99-<svc>[.<class>].conf` files
-    // belonging to the pinned service and `plan.json`.
+    // belonging to the pinned service and `plan.json` (filtering expected hashes
+    // by `pinned_service` as well so existing schema-v1 plans that hashed
+    // multiple services remain compatible while preserving strict checks on the
+    // pinned service's own companions).
     for (expected_name, expected_sha) in expected_hashes {
+        if !companion_belongs_to_service(expected_name, pinned_service) {
+            continue;
+        }
         match actual_hashes.get(expected_name) {
             Some(actual_sha) if actual_sha == expected_sha => {}
             Some(actual_sha) => {
@@ -3316,20 +3322,68 @@ pub fn run_emit(
                 });
             }
 
+            // Include every host class discovered during `explore` (`fit.per_class`)
+            // in coverage accounting: if confirmation shards never landed on an
+            // explored class, record its 0-shard coverage gap and mark it
+            // `InsufficientCoverage` so another class's winning knobs and
+            // searched sysctls are NEVER promoted into the unconditional base
+            // profile or base `99-<svc>.conf` without corroboration on that class.
+            if let Some(ref fit) = fit_opt {
+                for (explored_class, explored_summary) in &fit.per_class {
+                    if per_class_reports.contains_key(explored_class) {
+                        continue;
+                    }
+                    coverage_gaps.push(CoverageGap {
+                        host_class: explored_class.clone(),
+                        observed: 0,
+                        required: plan.min_shards_per_class,
+                        message: format!(
+                            "{explored_class}: discovered during explore ({} shard(s)) but received 0 confirm shards (< {} required)",
+                            explored_summary.shards_observed.len(),
+                            plan.min_shards_per_class,
+                        ),
+                    });
+                    per_class_reports.insert(
+                        explored_class.clone(),
+                        ClassEmitReport {
+                            host_class: explored_class.clone(),
+                            host_fingerprint: explored_summary.host_fingerprint.clone(),
+                            shards_observed: Vec::new(),
+                            shards_with_complete_pairs: Vec::new(),
+                            valid_pairs: 0,
+                            discarded_trials: 0,
+                            verdict: ClassVerdict::InsufficientCoverage,
+                            selected_candidate_id: BASELINE_CANDIDATE_ID.to_owned(),
+                            selected_knobs: BTreeMap::new(),
+                            scenarios: Vec::new(),
+                            rejected: explored_summary.rejected.clone(),
+                            coherence_warnings: Vec::new(),
+                            coherence_errors: Vec::new(),
+                        },
+                    );
+                }
+            }
+
             // Only promote shared knobs/sysctls into the unconditional base
-            // profile and base `99-<svc>.conf` when EVERY observed class adopted
-            // and NO planned confirm shard is missing. Otherwise keep the base
-            // profile/sysctls untouched for non-adopting classes and scope all
-            // adopted settings strictly to exact full-class `[[...when]]` blocks
-            // and `sysctl/99-<svc>.<class>.conf` companions.
+            // profile and base `99-<svc>.conf` when EVERY known class (across
+            // both explore and confirm) adopted and NO planned confirm shard is
+            // missing. Otherwise keep the base profile/sysctls untouched for
+            // non-adopting or unconfirmed classes and scope all adopted settings
+            // strictly to exact full-class `[[...when]]` blocks and
+            // `sysctl/99-<svc>.<class>.conf` companions.
             let promote_shared_to_base =
                 adopted_by_class.len() == per_class_reports.len() && missing_shards.is_empty();
 
+            let confirmed_classes: Vec<String> = per_class_reports
+                .values()
+                .filter(|c| !c.shards_observed.is_empty())
+                .map(|c| c.host_class.clone())
+                .collect();
             let meta = Meta {
                 generated_by: Some(format!("cargo-tokio-tune {}", env!("CARGO_PKG_VERSION"))),
                 git_rev: opts.git_rev.clone(),
                 versions: BTreeMap::new(),
-                classes: per_class_reports.keys().cloned().collect(),
+                classes: confirmed_classes.clone(),
                 scenarios: plan.scenarios.clone(),
                 workflow_run: opts.workflow_run.clone(),
                 validated_on: Vec::new(),
@@ -3382,15 +3436,14 @@ pub fn run_emit(
                     .get(&cls_report.host_class)
                     .copied()
                     .flatten();
-                let effective_cls_ps = cls_page_size
-                    .or(opts.host_caps.page_size_bytes)
-                    .unwrap_or(DEFAULT_PAGE_SIZE_BYTES);
+                let effective_cls_ps_opt = cls_page_size.or(base_page_size_opt);
+                let effective_cls_ps = effective_cls_ps_opt.unwrap_or(DEFAULT_PAGE_SIZE_BYTES);
                 let (errs, warns, cls_plan) = check_profile_coherence(
                     &emitted_profile,
                     &cls_report.host_fingerprint,
                     opts,
                     expected_connections,
-                    cls_page_size,
+                    effective_cls_ps_opt,
                     DerivedOverrides::default(),
                     BaselineSysctls::default(),
                     cls_searched,
@@ -3433,7 +3486,7 @@ pub fn run_emit(
                 expected_connections,
                 base_page_size_opt,
                 shared_searched.clone(),
-                per_class_reports.keys().cloned().collect(),
+                confirmed_classes,
             );
             sysctl_opts.derived_overrides = merged_derived;
             let bundle = emit_bundle(&resolved_for_bundle, &sysctl_opts)?;
@@ -3445,8 +3498,9 @@ pub fn run_emit(
 
             // Build class-specific companion sysctl bundles for any observed
             // class whose searched sysctls differ from `shared_searched` OR
-            // whose worker kernel page size differs from the base bundle's page
-            // size when page-denominated `net.ipv4.udp_mem` is emitted.
+            // whose confirmed worker kernel page size differs from the base
+            // bundle's page size when page-denominated `net.ipv4.udp_mem` is
+            // emitted.
             let mut class_bundles = Vec::new();
             for (host_class, cls_report) in &per_class_reports {
                 let cls_searched = per_class_searched
@@ -3454,11 +3508,10 @@ pub fn run_emit(
                     .cloned()
                     .unwrap_or_else(|| shared_searched.clone());
                 let cls_page_size = class_page_sizes.get(host_class).copied().flatten();
-                let effective_cls_ps = cls_page_size
-                    .or(opts.host_caps.page_size_bytes)
-                    .unwrap_or(DEFAULT_PAGE_SIZE_BYTES);
-                let needs_page_size_companion =
-                    base_has_udp_mem && effective_cls_ps != base_effective_page_size;
+                let effective_cls_ps = cls_page_size.unwrap_or(base_effective_page_size);
+                let needs_page_size_companion = base_has_udp_mem
+                    && cls_page_size.is_some()
+                    && effective_cls_ps != base_effective_page_size;
                 if cls_searched == shared_searched && !needs_page_size_companion {
                     continue;
                 }
