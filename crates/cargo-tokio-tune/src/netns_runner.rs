@@ -1074,7 +1074,12 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
         // a recoverable original-value record for subsequent trials.
         host_lease.record_pending_originals(&host_originals)?;
 
-        // Phase 2: apply sequentially; immediately roll back if any write fails.
+        // Phase 2: apply sequentially; register each key for rollback BEFORE
+        // writing because Linux vector-valued sysctl handlers (e.g.
+        // `do_proc_dointvec` on `net.ipv4.udp_mem`) can mutate earlier elements
+        // before rejecting a later element. Rolling back on write failure then
+        // restores the attempted key too, and any failed restore preserves its
+        // original in the dirty recovery record.
         let mut tx = Self {
             runner,
             use_sudo,
@@ -1084,18 +1089,15 @@ impl<'a, R: CommandRunner + ?Sized> SysctlTransaction<'a, R> {
             host_lease: Some(host_lease),
         };
         for (saved, desired) in plan {
-            if let Err(err) = write_sysctl_value(
-                tx.runner,
-                tx.use_sudo,
-                &tx.server_ns,
-                saved.scope,
-                &saved.key,
-                &desired,
-            ) {
+            let scope = saved.scope;
+            let key = saved.key.clone();
+            tx.applied.push(saved);
+            if let Err(err) =
+                write_sysctl_value(tx.runner, tx.use_sudo, &tx.server_ns, scope, &key, &desired)
+            {
                 let _ = tx.restore_in_place();
                 return Err(err);
             }
-            tx.applied.push(saved);
         }
         Ok(tx)
     }

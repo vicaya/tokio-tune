@@ -4786,7 +4786,157 @@ fn trial_jsonl_output_pinned_with_nofollow_blocks_preexisting_and_mid_trial_syml
     write_trials_jsonl(&nested_clean, std::slice::from_ref(&eval.record)).unwrap();
     assert_eq!(read_trials_jsonl(&nested_clean).unwrap().len(), 1);
 
+    // 6. Search-only (`0111`) ancestor and write+search-only (`0300`) output
+    //    directories succeed via `O_PATH | O_DIRECTORY | O_NOFOLLOW` without
+    //    requiring directory read/list permission.
+    use std::os::unix::fs::PermissionsExt;
+    let trav_dir = dir.join("trav-0111");
+    let wx_dir = trav_dir.join("out-0300");
+    std::fs::create_dir_all(&wx_dir).unwrap();
+    let wx_existing = wx_dir.join("existing.jsonl");
+    std::fs::write(&wx_existing, b"").unwrap();
+    std::fs::set_permissions(&wx_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    std::fs::set_permissions(&trav_dir, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+    let wx_write_res = write_trials_jsonl(&wx_existing, std::slice::from_ref(&eval.record));
+    let wx_append_res = open_trial_jsonl_append_nofollow(&wx_dir.join("created.jsonl"));
+
+    // Restore directory modes before asserting and cleaning up.
+    std::fs::set_permissions(&trav_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&wx_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    wx_write_res.expect("write_trials_jsonl must succeed in 0300 dir under 0111 ancestor");
+    assert_eq!(read_trials_jsonl(&wx_existing).unwrap().len(), 1);
+    let mut created_f =
+        wx_append_res.expect("open_trial_jsonl_append_nofollow must succeed in 0300 dir");
+    append_trial_jsonl_to_writer(&mut created_f, &wx_dir.join("created.jsonl"), &eval.record)
+        .unwrap();
+    assert_eq!(
+        read_trials_jsonl(&wx_dir.join("created.jsonl"))
+            .unwrap()
+            .len(),
+        1
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failing_sysctl_write_is_rolled_back_and_preserved_in_dirty_recovery_if_restore_fails() {
+    use cargo_tokio_tune::netns_runner::recover_dirty_host_sysctls;
+
+    let k68 = Version::new(6, 8, 0);
+    let orig_udp_mem = "4096 8192 16384";
+    let bad_udp_mem = "8192 invalid 32768";
+
+    // Part A: failing vector-valued sysctl write immediately triggers rollback
+    // for the attempted key itself (restoring `net.ipv4.udp_mem` to its original).
+    let lock_dir_a = temp_dir("sysctl-partial-rollback-ok");
+    let (runner_a, log_a) = MockRunner::with_responder(move |req| {
+        let joined = req.args.join(" ");
+        if joined == "-n net.ipv4.udp_mem" {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: format!("{orig_udp_mem}\n"),
+                stderr: String::new(),
+            });
+        }
+        if joined == format!("-w net.ipv4.udp_mem={bad_udp_mem}") {
+            return Ok(ExecOutput {
+                exit_code: 255,
+                stdout: String::new(),
+                stderr: "sysctl: setting key \"net.ipv4.udp_mem\": Invalid argument".to_owned(),
+            });
+        }
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    });
+    let entries = BTreeMap::from([("net.ipv4.udp_mem".to_owned(), bad_udp_mem.to_owned())]);
+    assert!(
+        SysctlTransaction::apply_with_lock_dir(
+            &runner_a,
+            false,
+            "tt-server",
+            Some(&k68),
+            &entries,
+            &lock_dir_a,
+            false,
+        )
+        .is_err()
+    );
+    let cmds_a: Vec<String> = log_a.lock().unwrap().iter().map(cmd_str).collect();
+    assert!(
+        cmds_a
+            .iter()
+            .any(|c| c == &format!("sysctl -w net.ipv4.udp_mem={orig_udp_mem}")),
+        "failing sysctl write must immediately attempt rollback of attempted key: {cmds_a:?}"
+    );
+    let _ = std::fs::remove_dir_all(&lock_dir_a);
+
+    // Part B: if rollback restoration of the failing host-scoped sysctl ALSO
+    // fails, its original value MUST remain persisted in the dirty recovery
+    // record so subsequent baseline trials are blocked until recovery succeeds.
+    let lock_dir_b = temp_dir("sysctl-partial-rollback-dirty");
+    let (runner_b, _) = MockRunner::with_responder(move |req| {
+        let joined = req.args.join(" ");
+        if joined == "-n net.ipv4.udp_mem" {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: format!("{orig_udp_mem}\n"),
+                stderr: String::new(),
+            });
+        }
+        // Fail both the candidate write AND the rollback restore write.
+        Ok(ExecOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "sysctl write failed".to_owned(),
+        })
+    });
+    assert!(
+        SysctlTransaction::apply_with_lock_dir(
+            &runner_b,
+            false,
+            "tt-server",
+            Some(&k68),
+            &entries,
+            &lock_dir_b,
+            false,
+        )
+        .is_err()
+    );
+
+    // Subsequent baseline trial with the failing runner MUST fail closed (dirty
+    // recovery cannot restore `net.ipv4.udp_mem`).
+    assert!(
+        SysctlTransaction::apply_with_lock_dir(
+            &runner_b,
+            false,
+            "tt-server",
+            Some(&k68),
+            &BTreeMap::new(),
+            &lock_dir_b,
+            false,
+        )
+        .is_err()
+    );
+
+    // Once sysctl writes succeed again, recovery restores `net.ipv4.udp_mem` to
+    // its saved original and clears the dirty record.
+    let (ok_runner, ok_log) = MockRunner::ok_all();
+    let recovered = recover_dirty_host_sysctls(&ok_runner, false, &lock_dir_b, false).unwrap();
+    assert_eq!(recovered, 1);
+    let ok_cmds: Vec<String> = ok_log.lock().unwrap().iter().map(cmd_str).collect();
+    assert!(
+        ok_cmds
+            .iter()
+            .any(|c| c == &format!("sysctl -w net.ipv4.udp_mem={orig_udp_mem}")),
+        "dirty recovery must restore partially mutated host sysctl original: {ok_cmds:?}"
+    );
+    let _ = std::fs::remove_dir_all(&lock_dir_b);
 }
 
 #[test]

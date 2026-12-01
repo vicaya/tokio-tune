@@ -1996,9 +1996,13 @@ fn open_dir_nofollow_linux(
 ) -> Result<fs::File, StatsError> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    // `O_PATH` pins the directory dentry without requiring read (list)
+    // permission, supporting search-only (`0111`) ancestors and
+    // write-and-search-only (`0300`) output directories while still enforcing
+    // `O_DIRECTORY | O_NOFOLLOW` atomically in the kernel.
     OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(target)
         .map_err(|source| StatsError::Io {
             path: full_path_for_err.to_path_buf(),
