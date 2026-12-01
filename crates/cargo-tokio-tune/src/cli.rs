@@ -37,7 +37,8 @@ use crate::pipeline::{
     ConfirmOptions, DEFAULT_CONFIRM_REPLICATES, DEFAULT_MIN_SHARDS_PER_CLASS, DEFAULT_TOP_K,
     EmitOptions, ExploreOptions, FitOptions, FitResult, GhaRunner, GhaRunnerMetadata,
     LocalNetnsExecutor, PipelineError, PipelineMode, PlanManifest, PlanOptions, build_plan,
-    normalize_runner_arch, run_confirm, run_emit, run_explore, run_fit, validate_shard_output_path,
+    normalize_runner_arch, run_confirm, run_emit, run_explore, run_fit, validate_safe_identifier,
+    validate_shard_output_path,
 };
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
 use crate::stats::{
@@ -821,7 +822,8 @@ pub struct EmitArgs {
     #[arg(short, long)]
     pub profile: Option<PathBuf>,
 
-    /// Output directory (`tuning/<svc>/` in `tune` mode; report-only in `verify` mode).
+    /// Output directory (defaults to `tuning/<svc>/` in `tune` mode; optional
+    /// report-only directory in `verify` mode).
     #[arg(short, long)]
     pub out_dir: Option<PathBuf>,
 
@@ -2170,12 +2172,20 @@ fn run_emit_cmd<W1: Write, W2: Write>(
         .service
         .or_else(|| plan.service.clone())
         .unwrap_or_else(|| "service".to_owned());
+    let out_dir = match (mode, args.out_dir) {
+        (_, Some(dir)) => Some(dir),
+        (PipelineMode::Tune, None) => {
+            validate_safe_identifier("service", &service)?;
+            Some(PathBuf::from("tuning").join(&service))
+        }
+        (PipelineMode::Verify, None) => None,
+    };
     let mut opts = EmitOptions::new(mode, service);
     opts.confirm_dir = args.confirm_dir;
     opts.confirm_files = args.confirm_files;
     opts.fit_path = args.fit;
     opts.profile_path = args.profile;
-    opts.out_dir = args.out_dir;
+    opts.out_dir = out_dir;
     opts.k8s_version = args.k8s_version;
     opts.target_kernel = args.target_kernel;
     opts.expected_connections = args.expected_conns;

@@ -11262,3 +11262,223 @@ fn round14_review_invariants_standalone_verify_defaults_and_shard_independent_co
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round15_cli_emit_tune_defaults_to_tuning_service_dir_while_verify_stays_report_only() {
+    use std::process::Command;
+
+    let dir = temp_dir("round15-emit-default-outdir");
+    let intel = fp_intel();
+
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+
+    // 1. Tune mode without `--out-dir` writes full bundle under `<cwd>/tuning/<svc>/`.
+    let mut tune_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r15-default-tune-out".to_owned(),
+            service: Some("api-r15".to_owned()),
+            shards: 1,
+            confirm_shards: Some(1),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            min_shards_per_class: 1,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let cand_knobs = BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]);
+    let fit_path = dir.join("fit.json");
+    authorize_synthetic_candidates(
+        &mut tune_plan,
+        &fit_path,
+        &[(&intel, "cand-r15", &cand_knobs)],
+    );
+    let tune_plan_path = dir.join("tune-plan.json");
+    tune_plan.write_to_file(&tune_plan_path).unwrap();
+    let fit = FitResult::from_file(&fit_path).unwrap();
+
+    let tune_confirm_dir = dir.join("tune-confirm");
+    fs::create_dir_all(&tune_confirm_dir).unwrap();
+    let mut tune_exec = SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneAlwaysImprove)
+        .with_page_size(4096);
+    run_confirm(
+        &harness,
+        &tune_plan,
+        Some(&fit),
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(tune_confirm_dir.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut tune_exec,
+    )
+    .unwrap();
+
+    let tune_cwd = dir.join("tune-cwd");
+    fs::create_dir_all(&tune_cwd).unwrap();
+    let tune_bin = Command::new(env!("CARGO_BIN_EXE_cargo-tokio-tune"))
+        .current_dir(&tune_cwd)
+        .args([
+            "emit",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            tune_plan_path.to_str().unwrap(),
+            "--mode",
+            "tune",
+            "--confirm-dir",
+            tune_confirm_dir.to_str().unwrap(),
+            "--fit",
+            fit_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tune_bin.status.success(),
+        "emit --mode tune without --out-dir must succeed; stderr={}",
+        String::from_utf8_lossy(&tune_bin.stderr)
+    );
+    let tune_report: EmitReport = serde_json::from_slice(&tune_bin.stdout).unwrap();
+    assert_eq!(tune_report.service, "api-r15");
+    assert!(!tune_report.written_files.is_empty());
+
+    let expected_bundle = tune_cwd.join("tuning/api-r15");
+    assert!(expected_bundle.join("profile.toml").is_file());
+    assert!(expected_bundle.join("sysctl/99-api-r15.conf").is_file());
+    assert!(expected_bundle.join("k8s-sysctls.yaml").is_file());
+    assert!(expected_bundle.join("host-notes.md").is_file());
+    assert!(expected_bundle.join("report.md").is_file());
+    assert!(expected_bundle.join("emit-report.json").is_file());
+
+    // Emitted profile reflects the adopted knob.
+    let emitted = Profile::from_file(expected_bundle.join("profile.toml")).unwrap();
+    assert_eq!(
+        emitted.resolve(&intel).unwrap().runtime["main"].event_interval,
+        Some(31)
+    );
+
+    // 2. Unsafe `--service` without `--out-dir` fails closed before creating any directory.
+    let mut bad_out = Vec::new();
+    let mut bad_err = Vec::new();
+    let bad_res = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "emit",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            tune_plan_path.to_str().unwrap(),
+            "--mode",
+            "tune",
+            "--service",
+            "../escape",
+            "--confirm-dir",
+            tune_confirm_dir.to_str().unwrap(),
+            "--fit",
+            fit_path.to_str().unwrap(),
+        ],
+        &mut bad_out,
+        &mut bad_err,
+    );
+    assert!(
+        matches!(
+            bad_res,
+            Err(CliError::Pipeline(PipelineError::InvalidInput { ref field, .. }))
+                if field == "service"
+        ),
+        "unsafe service name without --out-dir must fail closed: {bad_res:?}"
+    );
+
+    // 3. Verify mode without `--out-dir` remains report-only (creates NO `tuning/` directory).
+    let committed_profile = expected_bundle.join("profile.toml");
+    let verify_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r15-default-verify-out".to_owned(),
+            service: Some("api-r15".to_owned()),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(committed_profile.clone()),
+            min_shards_per_class: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let verify_plan_path = dir.join("verify-plan.json");
+    verify_plan.write_to_file(&verify_plan_path).unwrap();
+
+    let verify_confirm_dir = dir.join("verify-confirm");
+    fs::create_dir_all(&verify_confirm_dir).unwrap();
+    let mut verify_exec =
+        SyntheticExecutor::new(intel, SyntheticProfile::VerifyPass).with_page_size(4096);
+    run_confirm(
+        &harness,
+        &verify_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(committed_profile.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(verify_confirm_dir.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut verify_exec,
+    )
+    .unwrap();
+
+    let verify_cwd = dir.join("verify-cwd");
+    fs::create_dir_all(&verify_cwd).unwrap();
+    let verify_bin = Command::new(env!("CARGO_BIN_EXE_cargo-tokio-tune"))
+        .current_dir(&verify_cwd)
+        .args([
+            "emit",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            verify_plan_path.to_str().unwrap(),
+            "--mode",
+            "verify",
+            "--confirm-dir",
+            verify_confirm_dir.to_str().unwrap(),
+            "--profile",
+            committed_profile.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_bin.status.success(),
+        "emit --mode verify without --out-dir must succeed; stderr={}",
+        String::from_utf8_lossy(&verify_bin.stderr)
+    );
+    let verify_report: EmitReport = serde_json::from_slice(&verify_bin.stdout).unwrap();
+    assert!(verify_report.overall_passed);
+    assert!(verify_report.written_files.is_empty());
+    assert!(
+        !verify_cwd.join("tuning").exists(),
+        "emit --mode verify without --out-dir must remain report-only and not create tuning/"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
