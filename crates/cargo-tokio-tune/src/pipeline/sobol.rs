@@ -1418,6 +1418,224 @@ pub fn extract_profile_knobs_for_host(
     Ok(knobs)
 }
 
+fn runtime_override_has_tuning(ov: &RuntimeOverride) -> bool {
+    ov.worker_threads.is_some()
+        || ov.max_blocking_threads.is_some()
+        || ov.event_interval.is_some()
+        || ov.global_queue_interval.is_some()
+        || ov.max_io_events_per_tick.is_some()
+        || ov.disable_lifo_slot.is_some()
+}
+
+fn quinn_override_has_tuning(ov: &QuinnOverride) -> bool {
+    ov.endpoints.is_some()
+        || ov.congestion.is_some()
+        || ov.initial_rtt.is_some()
+        || ov.receive_window.is_some()
+        || ov.stream_receive_window.is_some()
+        || ov.send_window.is_some()
+        || ov.max_concurrent_bidi_streams.is_some()
+        || ov.initial_mtu.is_some()
+        || ov.mtu_discovery.is_some()
+        || ov.keep_alive_interval.is_some()
+        || ov.max_idle_timeout.is_some()
+        || ov.ack_frequency.is_some()
+}
+
+fn cpu_class_portion_matches(hm: &HostMatch, fp: &HostFingerprint) -> Result<bool, PipelineError> {
+    let cpu_only = HostMatch {
+        cpu_vendor: hm.cpu_vendor.clone(),
+        cpu_model: hm.cpu_model.clone(),
+        arch: hm.arch.clone(),
+        cpus: hm.cpus,
+        l3_cache: None,
+        kernel: None,
+        numa_nodes: None,
+    };
+    if cpu_only.is_empty() {
+        return Ok(true);
+    }
+    Ok(cpu_only.matches(fp)?)
+}
+
+/// Inspect a materialized confirmed `profile` across all `observed_fps` in one
+/// host class and compute the [`HostMatch`] required to preserve any untouched
+/// non-CPU-class predicates (`kernel`, `l3_cache`, `numa_nodes`) declared on
+/// base-profile `[[...when]]` overrides.
+///
+/// Returns `(host_match, has_extra_predicates)`. When `has_extra_predicates` is
+/// `true`, `emit` must not promote adopted knobs into the unconditional base
+/// section and must attach `host_match` to the class's emitted `[[...when]]`
+/// overrides so hosts outside the confirmed predicate fall back cleanly to
+/// measured defaults. Fails closed if observed shards span incompatible
+/// `kernel`, `l3_cache`, or `numa_nodes` values in the presence of such rules.
+pub fn effective_host_match_for_confirmed_profile(
+    profile: &Profile,
+    observed_fps: &[HostFingerprint],
+    rep_fp: &HostFingerprint,
+) -> Result<(HostMatch, bool), PipelineError> {
+    let fps: Vec<&HostFingerprint> = if observed_fps.is_empty() {
+        vec![rep_fp]
+    } else {
+        observed_fps.iter().collect()
+    };
+
+    let mut relevant_matches: Vec<&HostMatch> = Vec::new();
+    for rt in profile.runtime.values() {
+        for ov in &rt.when {
+            if runtime_override_has_tuning(ov) {
+                relevant_matches.push(&ov.host_match);
+            }
+        }
+    }
+    for sock in profile.socket.values() {
+        for ov in &sock.when {
+            if !is_socket_override_empty(ov) {
+                relevant_matches.push(&ov.host_match);
+            }
+        }
+    }
+    for q in profile.quinn.values() {
+        for ov in &q.when {
+            if quinn_override_has_tuning(ov) {
+                relevant_matches.push(&ov.host_match);
+            }
+        }
+    }
+    for h in profile.h2.values() {
+        for ov in &h.when {
+            if !is_h2_override_empty(ov) {
+                relevant_matches.push(&ov.host_match);
+            }
+        }
+    }
+    for h1 in profile.http1.values() {
+        for ov in &h1.when {
+            if !is_http1_override_empty(ov) {
+                relevant_matches.push(&ov.host_match);
+            }
+        }
+    }
+
+    let mut saw_kernel_pred = false;
+    let mut saw_unmatched_kernel_pred = false;
+    let mut matching_kernel_reqs: Vec<String> = Vec::new();
+    let mut saw_l3_pred = false;
+    let mut saw_numa_pred = false;
+
+    for hm in relevant_matches {
+        if !cpu_class_portion_matches(hm, rep_fp)? {
+            continue;
+        }
+        if let Some(ref kreq) = hm.kernel {
+            saw_kernel_pred = true;
+            if hm.matches(rep_fp)? {
+                if !matching_kernel_reqs.contains(kreq) {
+                    matching_kernel_reqs.push(kreq.clone());
+                }
+            } else {
+                saw_unmatched_kernel_pred = true;
+            }
+        }
+        if hm.l3_cache.is_some() {
+            saw_l3_pred = true;
+        }
+        if hm.numa_nodes.is_some() {
+            saw_numa_pred = true;
+        }
+    }
+
+    let mut host_match = exact_host_match_for_fingerprint(rep_fp)?;
+    let mut has_extra = false;
+
+    if saw_kernel_pred {
+        has_extra = true;
+        if !saw_unmatched_kernel_pred && !matching_kernel_reqs.is_empty() {
+            let combined = matching_kernel_reqs.join(", ");
+            let parsed =
+                semver::VersionReq::parse(&combined).map_err(|e| PipelineError::InvalidInput {
+                    field: "profile.when.match.kernel".to_owned(),
+                    reason: format!("cannot combine kernel predicates `{combined}`: {e}"),
+                })?;
+            for fp in &fps {
+                let Some(ref ver) = fp.kernel else {
+                    return Err(PipelineError::InvalidInput {
+                        field: "profile.when.match.kernel".to_owned(),
+                        reason: format!(
+                            "host class `{}` is missing kernel version required by kernel-conditioned base override `{combined}`",
+                            rep_fp.class_id()
+                        ),
+                    });
+                };
+                if !parsed.matches(ver) {
+                    return Err(PipelineError::InvalidInput {
+                        field: "profile.when.match.kernel".to_owned(),
+                        reason: format!(
+                            "observed shard kernel `{ver}` in host class `{}` does not match preserved kernel predicate `{combined}`",
+                            rep_fp.class_id()
+                        ),
+                    });
+                }
+            }
+            host_match.kernel = Some(combined);
+        } else {
+            let kernels: BTreeSet<Option<&semver::Version>> =
+                fps.iter().map(|fp| fp.kernel.as_ref()).collect();
+            if kernels.len() == 1
+                && let Some(Some(ver)) = kernels.into_iter().next()
+            {
+                host_match.kernel = Some(format!("={ver}"));
+            } else {
+                return Err(PipelineError::InvalidInput {
+                    field: "profile.when.match.kernel".to_owned(),
+                    reason: format!(
+                        "host class `{}` has kernel-conditioned base overrides but observed shards span distinct or missing kernel versions; cannot safely collapse into a single class override",
+                        rep_fp.class_id()
+                    ),
+                });
+            }
+        }
+    }
+
+    if saw_l3_pred {
+        has_extra = true;
+        let l3s: BTreeSet<Option<ByteSize>> = fps.iter().map(|fp| fp.l3_cache).collect();
+        if l3s.len() == 1
+            && let Some(Some(l3)) = l3s.into_iter().next()
+        {
+            host_match.l3_cache = Some(l3);
+        } else {
+            return Err(PipelineError::InvalidInput {
+                field: "profile.when.match.l3_cache".to_owned(),
+                reason: format!(
+                    "host class `{}` has l3_cache-conditioned base overrides but observed shards span distinct or missing L3 cache sizes",
+                    rep_fp.class_id()
+                ),
+            });
+        }
+    }
+
+    if saw_numa_pred {
+        has_extra = true;
+        let numas: BTreeSet<Option<usize>> = fps.iter().map(|fp| fp.numa_nodes).collect();
+        if numas.len() == 1
+            && let Some(Some(n)) = numas.into_iter().next()
+        {
+            host_match.numa_nodes = Some(n);
+        } else {
+            return Err(PipelineError::InvalidInput {
+                field: "profile.when.match.numa_nodes".to_owned(),
+                reason: format!(
+                    "host class `{}` has numa_nodes-conditioned base overrides but observed shards span distinct or missing NUMA node counts",
+                    rep_fp.class_id()
+                ),
+            });
+        }
+    }
+
+    Ok((host_match, has_extra))
+}
+
 /// Synthesize a validated Schema v2 [`Profile`] from a base profile and
 /// per-host-class adopted knob maps.
 ///
@@ -1440,6 +1658,24 @@ pub fn synthesize_emitted_profile(
     promote_shared_to_base: bool,
     meta: Meta,
 ) -> Result<Profile, PipelineError> {
+    let mut with_matches = BTreeMap::new();
+    for (class_id, (fp, knobs)) in adopted_by_class {
+        let host_match = exact_host_match_for_fingerprint(fp)?;
+        with_matches.insert(class_id.clone(), (fp.clone(), host_match, knobs.clone()));
+    }
+    synthesize_emitted_profile_with_matches(base, &with_matches, promote_shared_to_base, meta)
+}
+
+/// Variant of [`synthesize_emitted_profile`] accepting an explicit [`HostMatch`]
+/// per adopting host class (used by `emit` to preserve extra predicates such as
+/// `kernel`, `l3_cache`, or `numa_nodes` from untouched base-profile `when`
+/// rules alongside the exact full CPU-class fields).
+pub fn synthesize_emitted_profile_with_matches(
+    base: &Profile,
+    adopted_by_class: &BTreeMap<String, (HostFingerprint, HostMatch, BTreeMap<String, KnobValue>)>,
+    promote_shared_to_base: bool,
+    meta: Meta,
+) -> Result<Profile, PipelineError> {
     let mut profile = base.clone();
     profile.schema_version = SUPPORTED_SCHEMA_VERSION;
     profile.meta = Some(meta);
@@ -1450,10 +1686,14 @@ pub fn synthesize_emitted_profile(
     }
 
     // Extract non-sysctl knobs per adopted class.
-    let mut class_profile_knobs: BTreeMap<&str, (&HostFingerprint, BTreeMap<String, KnobValue>)> =
-        BTreeMap::new();
+    type ClassEntry<'a> = (
+        &'a HostFingerprint,
+        &'a HostMatch,
+        BTreeMap<String, KnobValue>,
+    );
+    let mut class_profile_knobs: BTreeMap<&str, ClassEntry<'_>> = BTreeMap::new();
     let mut all_keys = BTreeSet::new();
-    for (class_id, (fp, knobs)) in adopted_by_class {
+    for (class_id, (fp, host_match, knobs)) in adopted_by_class {
         let filtered: BTreeMap<String, KnobValue> = knobs
             .iter()
             .filter(|(k, _)| !k.starts_with("sysctl."))
@@ -1462,7 +1702,7 @@ pub fn synthesize_emitted_profile(
         for k in filtered.keys() {
             all_keys.insert(k.clone());
         }
-        class_profile_knobs.insert(class_id.as_str(), (fp, filtered));
+        class_profile_knobs.insert(class_id.as_str(), (fp, host_match, filtered));
     }
 
     // Only promote identical knobs into the unconditional base profile when
@@ -1476,7 +1716,7 @@ pub fn synthesize_emitted_profile(
             let mut unique_json = BTreeSet::new();
             let mut sample_val: Option<&KnobValue> = None;
             let mut present_in_all = true;
-            for (_, knobs) in class_profile_knobs.values() {
+            for (_, _, knobs) in class_profile_knobs.values() {
                 if let Some(v) = knobs.get(key) {
                     let encoded = serde_json::to_string(v).unwrap_or_default();
                     unique_json.insert(encoded);
@@ -1504,7 +1744,7 @@ pub fn synthesize_emitted_profile(
 
     // Emit per-class `[[...when]]` overrides for all class-scoped knobs.
     if !when_keys.is_empty() {
-        for (fp, knobs) in class_profile_knobs.values() {
+        for (fp, host_match, knobs) in class_profile_knobs.values() {
             let class_diff: BTreeMap<String, KnobValue> = knobs
                 .iter()
                 .filter(|(k, _)| when_keys.contains(k.as_str()))
@@ -1513,8 +1753,7 @@ pub fn synthesize_emitted_profile(
             if class_diff.is_empty() {
                 continue;
             }
-            let host_match = exact_host_match_for_fingerprint(fp)?;
-            append_when_overrides(&mut profile, fp, &host_match, &class_diff)?;
+            append_when_overrides(&mut profile, fp, host_match, &class_diff)?;
         }
     }
 

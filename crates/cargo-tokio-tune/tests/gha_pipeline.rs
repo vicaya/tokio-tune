@@ -1550,6 +1550,8 @@ fn pipeline_security_integrity_mode_mismatch_and_dry_run_checks() {
             tune_plan_path.to_str().unwrap(),
             "--shard",
             "0",
+            "--runner-arch",
+            "X64",
             "--dry-run",
         ],
         &mut dry_out,
@@ -1559,6 +1561,7 @@ fn pipeline_security_integrity_mode_mismatch_and_dry_run_checks() {
     let dry_exp_json: serde_json::Value = serde_json::from_slice(&dry_out).unwrap();
     assert_eq!(dry_exp_json["dry_run"], true);
     assert_eq!(dry_exp_json["stage"], "explore");
+    assert_eq!(dry_exp_json["out"], "trials-0-X64.jsonl");
 
     dry_out.clear();
     dry_err.clear();
@@ -1572,6 +1575,8 @@ fn pipeline_security_integrity_mode_mismatch_and_dry_run_checks() {
             verify_plan_path.to_str().unwrap(),
             "--shard",
             "0",
+            "--runner-arch",
+            "X64",
             "--dry-run",
         ],
         &mut dry_out,
@@ -1582,6 +1587,7 @@ fn pipeline_security_integrity_mode_mismatch_and_dry_run_checks() {
     assert_eq!(dry_conf_json["dry_run"], true);
     assert_eq!(dry_conf_json["stage"], "confirm");
     assert_eq!(dry_conf_json["mode"], "verify");
+    assert_eq!(dry_conf_json["out"], "confirm-0-X64.jsonl");
 
     // 6. Symlink ancestor on `--out` fails closed (`plan.write_to_file`).
     #[cfg(unix)]
@@ -9579,6 +9585,817 @@ worker_threads = "cgroup"
         RuntimeFlavor::CurrentThread
     );
     assert_eq!(ct_arm_res.runtime["main"].worker_threads, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn round12_review_invariants_default_out_kernel_predicates_knee_net_health_and_shard_consensus() {
+    let dir = temp_dir("round12-invariants");
+    let intel = fp_intel();
+    let intel_class = intel.class_id();
+
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+
+    // -------------------------------------------------------------------------
+    // 1. Codex Code P2 (4758727087): `explore` and `confirm` default `--out` to
+    //    canonical `trials-<shard>-<arch>.jsonl` / `confirm-<shard>-<arch>.jsonl`
+    //    and validate that canonical path against plan.json expected shards.
+    // -------------------------------------------------------------------------
+    let p1_plan_path = dir.join("p1-plan.json");
+    let p1_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r12-default-out".to_owned(),
+            shards: 2,
+            confirm_shards: Some(2),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    p1_plan.write_to_file(&p1_plan_path).unwrap();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "explore",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            p1_plan_path.to_str().unwrap(),
+            "--shard",
+            "1",
+            "--runner-arch",
+            "X64",
+            "--dry-run",
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let exp_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(exp_json["out"], "trials-1-X64.jsonl");
+
+    // Unplanned arch (`ARM64` not in plan) is rejected even when `--out` is omitted.
+    out.clear();
+    let bad_arch = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "explore",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            p1_plan_path.to_str().unwrap(),
+            "--shard",
+            "0",
+            "--runner-arch",
+            "ARM64",
+            "--dry-run",
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert!(matches!(
+        bad_arch,
+        Err(CliError::Pipeline(PipelineError::InvalidInput { ref field, .. })) if field == "out"
+    ));
+
+    out.clear();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "confirm",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            p1_plan_path.to_str().unwrap(),
+            "--shard",
+            "1",
+            "--runner-arch",
+            "X64",
+            "--dry-run",
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let conf_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(conf_json["out"], "confirm-1-X64.jsonl");
+
+    // -------------------------------------------------------------------------
+    // 2. Codex Code P2 (4758727093): Preserve non-CPU-class host predicates
+    //    (`kernel`, `l3_cache`, `numa_nodes`) on untouched base-profile overrides
+    //    and reject class aggregation when shards resolve divergent configs.
+    // -------------------------------------------------------------------------
+    let kernel_base_toml = r#"
+schema_version = 2
+
+[network]
+target_rtt = "60ms"
+target_bandwidth = "1Gbit"
+
+[runtime.main]
+max_blocking_threads = 256
+
+[[runtime.main.when]]
+match = { kernel = ">=6.8" }
+max_blocking_threads = 512
+"#;
+    let kernel_base_path = dir.join("kernel-base.toml");
+    fs::write(&kernel_base_path, kernel_base_toml).unwrap();
+
+    let mut intel_k61 = intel.clone();
+    intel_k61.kernel = Some(Version::new(6, 1, 0));
+    let mut intel_k68 = intel.clone();
+    intel_k68.kernel = Some(Version::new(6, 8, 0));
+    let mut intel_k69 = intel.clone();
+    intel_k69.kernel = Some(Version::new(6, 9, 0));
+    assert_eq!(intel_k61.class_id(), intel_class);
+    assert_eq!(intel_k68.class_id(), intel_class);
+    assert_eq!(intel_k69.class_id(), intel_class);
+
+    let mut k_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r12-kernel-pred".to_owned(),
+            shards: 2,
+            confirm_shards: Some(2),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(kernel_base_path.clone()),
+            min_shards_per_class: 2,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let k_knobs = BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]);
+    let k_fit_path = dir.join("k-fit.json");
+    authorize_synthetic_candidates(
+        &mut k_plan,
+        &k_fit_path,
+        &[(&intel_k68, "cand-k", &k_knobs)],
+    );
+    let k_fit = FitResult::from_file(&k_fit_path).unwrap();
+
+    // 2a. Divergent kernels (6.1 -> 256 vs 6.8 -> 512) in the same CPU class -> FAIL CLOSED!
+    let k_div_confirm = dir.join("k-div-confirm");
+    fs::create_dir_all(&k_div_confirm).unwrap();
+    for (shard, fp) in [(0usize, &intel_k61), (1usize, &intel_k68)] {
+        let mut ex = SyntheticExecutor::new(fp.clone(), SyntheticProfile::TuneAlwaysImprove);
+        run_confirm(
+            &harness,
+            &k_plan,
+            Some(&k_fit),
+            &ConfirmOptions {
+                shard,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                profile_path: Some(kernel_base_path.clone()),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(k_div_confirm.join(format!("confirm-{shard}-X64.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+    let mut k_div_emit = EmitOptions::new(PipelineMode::Tune, "api-r12-kdiv");
+    k_div_emit.confirm_dir = Some(k_div_confirm);
+    k_div_emit.fit_path = Some(k_fit_path.clone());
+    k_div_emit.profile_path = Some(kernel_base_path.clone());
+    let k_div_err = run_emit(&harness, &k_plan, &k_div_emit);
+    assert!(
+        matches!(k_div_err, Err(PipelineError::InvalidInput { ref field, .. }) if field == "profile"),
+        "shards in same CPU class resolving different kernel-dependent base settings MUST fail closed: {k_div_err:?}"
+    );
+
+    // 2b. Compatible kernels (6.8 and 6.9, both matching `>=6.8`) -> preserve `kernel = ">=6.8"`
+    //     on emitted `[[runtime.main.when]]` and do NOT promote to unconditional base!
+    let k_ok_confirm = dir.join("k-ok-confirm");
+    fs::create_dir_all(&k_ok_confirm).unwrap();
+    for (shard, fp) in [(0usize, &intel_k68), (1usize, &intel_k69)] {
+        let mut ex = SyntheticExecutor::new(fp.clone(), SyntheticProfile::TuneAlwaysImprove);
+        run_confirm(
+            &harness,
+            &k_plan,
+            Some(&k_fit),
+            &ConfirmOptions {
+                shard,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                profile_path: Some(kernel_base_path.clone()),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(k_ok_confirm.join(format!("confirm-{shard}-X64.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+    let mut k_ok_emit = EmitOptions::new(PipelineMode::Tune, "api-r12-kok");
+    k_ok_emit.confirm_dir = Some(k_ok_confirm);
+    k_ok_emit.fit_path = Some(k_fit_path);
+    k_ok_emit.profile_path = Some(kernel_base_path);
+    let k_ok_res = run_emit(&harness, &k_plan, &k_ok_emit).unwrap();
+    let k_emitted = k_ok_res.emitted_profile.as_ref().unwrap();
+    assert_eq!(
+        k_emitted.runtime["main"].max_blocking_threads, None,
+        "kernel-conditioned unsearched settings must NOT be promoted unconditionally to base"
+    );
+    assert_eq!(
+        k_emitted.runtime["main"].event_interval, None,
+        "adopting class with kernel predicate must stay scoped inside `when` rules"
+    );
+    assert!(
+        k_emitted.runtime["main"]
+            .when
+            .iter()
+            .any(|ov| ov.host_match.kernel.as_deref() == Some(">=6.8")),
+        "emitted override must preserve `kernel = \">=6.8\"` predicate: {:?}",
+        k_emitted.runtime["main"].when
+    );
+    // Kernel 6.8 and 6.9 resolve the confirmed settings; kernel 6.1 falls back to untuned defaults!
+    assert_eq!(
+        k_emitted.resolve(&intel_k68).unwrap().runtime["main"].max_blocking_threads,
+        Some(512)
+    );
+    assert_eq!(
+        k_emitted.resolve(&intel_k69).unwrap().runtime["main"].event_interval,
+        Some(31)
+    );
+    assert_eq!(
+        k_emitted.resolve(&intel_k61).unwrap().runtime["main"].max_blocking_threads,
+        None
+    );
+    assert_eq!(
+        k_emitted.resolve(&intel_k61).unwrap().runtime["main"].event_interval,
+        None
+    );
+
+    // 2c. Unmatched kernel rule + L3/NUMA predicate pins exact observed kernel/L3/NUMA.
+    let extra_pred_toml = r#"
+schema_version = 2
+
+[runtime.main]
+max_blocking_threads = 256
+
+[[runtime.main.when]]
+match = { kernel = "<6.5", l3_cache = "48MiB", numa_nodes = 1 }
+max_blocking_threads = 128
+"#;
+    let extra_pred_path = dir.join("extra-pred.toml");
+    fs::write(&extra_pred_path, extra_pred_toml).unwrap();
+    let extra_prof = Profile::from_file(&extra_pred_path).unwrap();
+    let (pinned_hm, has_extra) =
+        cargo_tokio_tune::pipeline::effective_host_match_for_confirmed_profile(
+            &extra_prof,
+            std::slice::from_ref(&intel_k68),
+            &intel_k68,
+        )
+        .unwrap();
+    assert!(has_extra);
+    assert_eq!(pinned_hm.kernel.as_deref(), Some("=6.8.0"));
+    assert_eq!(pinned_hm.l3_cache, intel_k68.l3_cache);
+    assert_eq!(pinned_hm.numa_nodes, intel_k68.numa_nodes);
+
+    // -------------------------------------------------------------------------
+    // 3. Codex Code P2 (4758727107): Knee samples introducing UDP buffer errors
+    //    MUST fail the network-health guard and NEVER justify adoption or pass
+    //    verification even when all four fixed regimes pass cleanly!
+    // -------------------------------------------------------------------------
+    let mut knee_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r12-knee-nethealth".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            min_shards_per_class: 1,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let knee_cand_knobs =
+        BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]);
+    let knee_fit_path = dir.join("knee-fit.json");
+    authorize_synthetic_candidates(
+        &mut knee_plan,
+        &knee_fit_path,
+        &[(&intel, "cand-knee-udp-err", &knee_cand_knobs)],
+    );
+    let knee_confirm_dir = dir.join("knee-confirm");
+    fs::create_dir_all(&knee_confirm_dir).unwrap();
+    let knee_file = knee_confirm_dir.join("confirm-0-X64.jsonl");
+    let mut neutral_exec =
+        SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneNoImprovement);
+    let default_base = cargo_tokio_tune::pipeline::default_base_profile_for_harness(&harness);
+
+    for scen in ["lan", "cross_region"] {
+        for pair_idx in 0..4usize {
+            let order = if pair_idx.is_multiple_of(2) {
+                AbOrder::Ab
+            } else {
+                AbOrder::Ba
+            };
+            // All four fixed regimes pass cleanly with neutral peak p99 (no fixed-regime win).
+            for regime in [
+                Regime::Idle,
+                Regime::Moderate,
+                Regime::Peak,
+                Regime::Overload,
+            ] {
+                for (cid, is_base, knobs) in [
+                    (BASELINE_CANDIDATE_ID, true, BTreeMap::new()),
+                    ("cand-knee-udp-err", false, knee_cand_knobs.clone()),
+                ] {
+                    let req = TrialRequest {
+                        run_id: knee_plan.run_id.clone(),
+                        shard_id: "shard-0-X64".to_owned(),
+                        candidate_id: cid.to_owned(),
+                        is_baseline: is_base,
+                        scenario_name: scen.to_owned(),
+                        regime,
+                        offered_rps: 5_000.0,
+                        duration: Duration::from_secs(1),
+                        warmup: Duration::from_millis(100),
+                        pair_index: Some(pair_idx),
+                        ab_order: Some(order),
+                        profile: Some(default_base.clone()),
+                        sysctls: BTreeMap::new(),
+                        qdisc: "fq".to_owned(),
+                        expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+                        sysctls_materialized: true,
+                        knobs,
+                    };
+                    let rec = neutral_exec.execute_trial(&harness, &req).unwrap();
+                    append_trial_jsonl(&knee_file, &rec).unwrap();
+                }
+            }
+            // Paired Regime::Knee: candidate achieves +50% higher offered_rps (15k vs 10k)
+            // BUT introduces 25 UdpRcvbufErrors at that knee!
+            let base_req = TrialRequest {
+                run_id: knee_plan.run_id.clone(),
+                shard_id: "shard-0-X64".to_owned(),
+                candidate_id: BASELINE_CANDIDATE_ID.to_owned(),
+                is_baseline: true,
+                scenario_name: scen.to_owned(),
+                regime: Regime::Knee,
+                offered_rps: 10_000.0 + (pair_idx as f64) * 20.0,
+                duration: Duration::from_secs(1),
+                warmup: Duration::from_millis(100),
+                pair_index: Some(pair_idx),
+                ab_order: Some(order),
+                profile: Some(default_base.clone()),
+                sysctls: BTreeMap::new(),
+                qdisc: "fq".to_owned(),
+                expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+                sysctls_materialized: true,
+                knobs: BTreeMap::new(),
+            };
+            let base_knee_rec = neutral_exec.execute_trial(&harness, &base_req).unwrap();
+            append_trial_jsonl(&knee_file, &base_knee_rec).unwrap();
+
+            let cand_req = TrialRequest {
+                candidate_id: "cand-knee-udp-err".to_owned(),
+                is_baseline: false,
+                offered_rps: 15_000.0 + (pair_idx as f64) * 30.0,
+                knobs: knee_cand_knobs.clone(),
+                ..base_req
+            };
+            let mut cand_knee_rec = neutral_exec.execute_trial(&harness, &cand_req).unwrap();
+            cand_knee_rec.server_netns = Some(clean_netns_delta(0, 25));
+            append_trial_jsonl(&knee_file, &cand_knee_rec).unwrap();
+        }
+    }
+
+    let mut knee_emit = EmitOptions::new(PipelineMode::Tune, "api-r12-knee");
+    knee_emit.confirm_dir = Some(knee_confirm_dir);
+    knee_emit.fit_path = Some(knee_fit_path);
+    let knee_res = run_emit(&harness, &knee_plan, &knee_emit).unwrap();
+    let knee_cls = &knee_res.report.per_class[&intel_class];
+    assert_eq!(
+        knee_cls.verdict,
+        ClassVerdict::KeepDefaults,
+        "candidate with UDP buffer errors at its knee MUST NOT be adopted: {knee_cls:?}"
+    );
+    assert!(
+        knee_cls.rejected.iter().any(|r| {
+            r.candidate_id == "cand-knee-udp-err"
+                && r.reasons.iter().any(|msg| msg.contains("Knee net health"))
+        }),
+        "rejection reasons must cite Knee net health failure: {:?}",
+        knee_cls.rejected
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Codex Security P2 (4758817263): Per-shard consensus defeats single-shard
+    //    mean-, scale-, variance-, and retransmit-poisoning even within the
+    //    capped `confirm_replicates = 4` budget!
+    // -------------------------------------------------------------------------
+    let committed_path = dir.join("committed.toml");
+    fs::write(&committed_path, SAMPLE_COMMITTED_PROFILE).unwrap();
+    let v_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r12-byz-verify".to_owned(),
+            shards: 3,
+            confirm_shards: Some(3),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(committed_path.clone()),
+            min_shards_per_class: 3,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+
+    let set_monotonic_latency = |lat: &mut LatencyPercentiles, p50: u64, p99: u64| {
+        let hi = p99.max(p50);
+        lat.p50_ns = p50;
+        lat.p90_ns = p50 + (hi - p50) / 2;
+        lat.p95_ns = p50 + ((hi - p50) * 3) / 4;
+        lat.p99_ns = hi;
+        lat.p999_ns = hi;
+        lat.max_ns = hi;
+    };
+
+    // 4a. Verify attack (mean poisoning): 2 honest shards regress (+28% peak p99,
+    //     +8% low-load latency, +22% idle CPU); compromised shard-0 submits ONLY
+    //     4 capped pairs with extreme forged improvements (peak p99 = 1000 ns vs 500 ms,
+    //     low-load -16%, idle CPU 0.001) so raw pooled means look BETTER.
+    let byz_v_dir = dir.join("byz-verify-confirm");
+    fs::create_dir_all(&byz_v_dir).unwrap();
+    for shard in [1usize, 2] {
+        let mut reg_exec = SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyRegress);
+        run_confirm(
+            &harness,
+            &v_plan,
+            None,
+            &ConfirmOptions {
+                shard,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                profile_path: Some(committed_path.clone()),
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(byz_v_dir.join(format!("confirm-{shard}-X64.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut reg_exec,
+        )
+        .unwrap();
+    }
+    let poison_s0 = byz_v_dir.join("confirm-0-X64.jsonl");
+    let mut pass_exec = SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyPass);
+    for scen in ["lan", "cross_region"] {
+        for pair_idx in 0..4usize {
+            let order = if pair_idx.is_multiple_of(2) {
+                AbOrder::Ab
+            } else {
+                AbOrder::Ba
+            };
+            for regime in [
+                Regime::Idle,
+                Regime::Moderate,
+                Regime::Peak,
+                Regime::Overload,
+            ] {
+                let base_req = TrialRequest {
+                    run_id: v_plan.run_id.clone(),
+                    shard_id: "shard-0-X64".to_owned(),
+                    candidate_id: BASELINE_CANDIDATE_ID.to_owned(),
+                    is_baseline: true,
+                    scenario_name: scen.to_owned(),
+                    regime,
+                    offered_rps: 5_000.0,
+                    duration: Duration::from_secs(1),
+                    warmup: Duration::from_millis(100),
+                    pair_index: Some(pair_idx),
+                    ab_order: Some(order),
+                    profile: Some(default_base.clone()),
+                    sysctls: BTreeMap::new(),
+                    qdisc: "fq".to_owned(),
+                    expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+                    sysctls_materialized: true,
+                    knobs: BTreeMap::new(),
+                };
+                let mut b_rec = pass_exec.execute_trial(&harness, &base_req).unwrap();
+                let cand_req = TrialRequest {
+                    candidate_id: COMMITTED_CANDIDATE_ID.to_owned(),
+                    is_baseline: false,
+                    ..base_req
+                };
+                let mut c_rec = pass_exec.execute_trial(&harness, &cand_req).unwrap();
+                match regime {
+                    Regime::Peak => {
+                        // Extreme forged -99.9999% drop to hijack pooled Student-t mean!
+                        let b_p99 = 500_000_000 + (pair_idx as u64) * 1000;
+                        let c_p99 = 1_000 + (pair_idx as u64) * 10;
+                        set_monotonic_latency(&mut b_rec.latency, b_p99 / 2, b_p99);
+                        set_monotonic_latency(&mut c_rec.latency, c_p99 / 2, c_p99);
+                    }
+                    Regime::Idle | Regime::Moderate => {
+                        // Forged negative latency shift + tiny CPU + inflated requests to cancel +8%/+22%!
+                        let c_p50 = (b_rec.latency.p50_ns as f64 * 0.84) as u64;
+                        let c_p99 = (b_rec.latency.p99_ns as f64 * 0.84) as u64;
+                        set_monotonic_latency(&mut c_rec.latency, c_p50, c_p99);
+                        b_rec.completed_requests = 1_000_000;
+                        c_rec.completed_requests = 1_000_000;
+                        b_rec.server_cpu_secs = Some(10.0);
+                        c_rec.server_cpu_secs = Some(0.01);
+                    }
+                    Regime::Overload => {
+                        c_rec.goodput_rps = b_rec.goodput_rps * 100.0;
+                        c_rec.error_rate = 0.0;
+                    }
+                    Regime::Knee => {}
+                }
+                append_trial_jsonl(&poison_s0, &b_rec).unwrap();
+                append_trial_jsonl(&poison_s0, &c_rec).unwrap();
+            }
+        }
+    }
+    let mut byz_v_emit = EmitOptions::new(PipelineMode::Verify, "api-r12-byz-v");
+    byz_v_emit.confirm_dir = Some(byz_v_dir);
+    byz_v_emit.profile_path = Some(committed_path.clone());
+    let byz_v_res = run_emit(&harness, &v_plan, &byz_v_emit).unwrap();
+    assert!(
+        !byz_v_res.report.overall_passed,
+        "Verify mode MUST FAIL when 2/3 honest shards regress despite 1 forged shard's extreme improvements"
+    );
+    let byz_v_cls = &byz_v_res.report.per_class[&intel_class];
+    assert_eq!(byz_v_cls.verdict, ClassVerdict::Regressed);
+    assert!(
+        byz_v_cls
+            .scenarios
+            .iter()
+            .all(|s| s.peak_p99_significantly_worse && !s.low_load_equivalent),
+        "shard consensus must detect peak regression and low-load TOST failure across all scenarios: {:?}",
+        byz_v_cls.scenarios
+    );
+
+    // 4b. Verify attack (variance poisoning + LAN retransmit masking):
+    //     2 honest shards regress mildly (+8% peak p99) and have LAN retransmits (+40);
+    //     forged shard-0 injects huge alternating variance (+100s / -100s) and huge baseline
+    //     TCP retransmits (100_000 vs 0) to blow up pooled variance and mask LAN retransmits.
+    let byz_var_dir = dir.join("byz-var-confirm");
+    fs::create_dir_all(&byz_var_dir).unwrap();
+    for shard in 0..3usize {
+        let s_file = byz_var_dir.join(format!("confirm-{shard}-X64.jsonl"));
+        for scen in ["lan", "cross_region"] {
+            for pair_idx in 0..4usize {
+                let order = if pair_idx.is_multiple_of(2) {
+                    AbOrder::Ab
+                } else {
+                    AbOrder::Ba
+                };
+                for regime in [
+                    Regime::Idle,
+                    Regime::Moderate,
+                    Regime::Peak,
+                    Regime::Overload,
+                ] {
+                    let base_req = TrialRequest {
+                        run_id: v_plan.run_id.clone(),
+                        shard_id: format!("shard-{shard}-X64"),
+                        candidate_id: BASELINE_CANDIDATE_ID.to_owned(),
+                        is_baseline: true,
+                        scenario_name: scen.to_owned(),
+                        regime,
+                        offered_rps: 5_000.0,
+                        duration: Duration::from_secs(1),
+                        warmup: Duration::from_millis(100),
+                        pair_index: Some(pair_idx),
+                        ab_order: Some(order),
+                        profile: Some(default_base.clone()),
+                        sysctls: BTreeMap::new(),
+                        qdisc: "fq".to_owned(),
+                        expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+                        sysctls_materialized: true,
+                        knobs: BTreeMap::new(),
+                    };
+                    let mut b_rec = neutral_exec.execute_trial(&harness, &base_req).unwrap();
+                    let cand_req = TrialRequest {
+                        candidate_id: COMMITTED_CANDIDATE_ID.to_owned(),
+                        is_baseline: false,
+                        ..base_req
+                    };
+                    let mut c_rec = neutral_exec.execute_trial(&harness, &cand_req).unwrap();
+                    if shard == 0 {
+                        if regime == Regime::Peak {
+                            // Huge alternating variance with positive mean shift (NOT lowest rel_s!).
+                            if pair_idx.is_multiple_of(2) {
+                                set_monotonic_latency(&mut b_rec.latency, 5_000_000, 10_000_000);
+                                set_monotonic_latency(
+                                    &mut c_rec.latency,
+                                    50_000_000_000,
+                                    100_000_000_000,
+                                );
+                            } else {
+                                set_monotonic_latency(
+                                    &mut b_rec.latency,
+                                    50_000_000_000,
+                                    100_000_000_000,
+                                );
+                                set_monotonic_latency(&mut c_rec.latency, 5_000_000, 10_000_000);
+                            }
+                        }
+                        if scen == "lan" {
+                            b_rec.server_netns = Some(clean_netns_delta(100_000, 0));
+                            c_rec.server_netns = Some(clean_netns_delta(0, 0));
+                        }
+                    } else {
+                        if regime == Regime::Peak {
+                            // Mild +8% regression on honest shards 1 and 2.
+                            let c_p50 = c_rec.latency.p50_ns;
+                            let c_p99 = (b_rec.latency.p99_ns as f64 * 1.08) as u64;
+                            set_monotonic_latency(&mut c_rec.latency, c_p50, c_p99);
+                        }
+                        if scen == "lan" {
+                            b_rec.server_netns = Some(clean_netns_delta(0, 0));
+                            c_rec.server_netns = Some(clean_netns_delta(40, 0));
+                        }
+                    }
+                    append_trial_jsonl(&s_file, &b_rec).unwrap();
+                    append_trial_jsonl(&s_file, &c_rec).unwrap();
+                }
+            }
+        }
+    }
+    let mut byz_var_emit = EmitOptions::new(PipelineMode::Verify, "api-r12-byz-var");
+    byz_var_emit.confirm_dir = Some(byz_var_dir);
+    byz_var_emit.profile_path = Some(committed_path);
+    let byz_var_res = run_emit(&harness, &v_plan, &byz_var_emit).unwrap();
+    assert!(
+        !byz_var_res.report.overall_passed,
+        "Verify mode MUST defeat variance poisoning and LAN retransmit masking"
+    );
+    let var_lan = byz_var_res.report.per_class[&intel_class]
+        .scenarios
+        .iter()
+        .find(|s| s.scenario == "lan")
+        .unwrap();
+    assert!(var_lan.peak_p99_significantly_worse);
+    assert!(
+        var_lan
+            .failure_reasons
+            .iter()
+            .any(|r| r.contains("shard consensus failed")),
+        "LAN per-shard network health consensus must reject forged base_retrans masking: {:?}",
+        var_lan.failure_reasons
+    );
+
+    // 4c. Tune attack (adoption spoofing): 2 honest shards show neutral 0%
+    //     (`TuneNoImprovement`); compromised shard-0 injects 4 capped pairs with
+    //     extreme forged peak p99 (-99.99%) and knee (+500%) improvements!
+    let mut byz_t_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r12-byz-tune".to_owned(),
+            shards: 1,
+            confirm_shards: Some(3),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            min_shards_per_class: 3,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let spoof_knobs =
+        BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]);
+    let byz_t_fit_path = dir.join("byz-t-fit.json");
+    authorize_synthetic_candidates(
+        &mut byz_t_plan,
+        &byz_t_fit_path,
+        &[(&intel, "cand-spoof", &spoof_knobs)],
+    );
+    let byz_t_fit = FitResult::from_file(&byz_t_fit_path).unwrap();
+    let byz_t_dir = dir.join("byz-tune-confirm");
+    fs::create_dir_all(&byz_t_dir).unwrap();
+    for shard in [1usize, 2] {
+        let mut ex = SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneNoImprovement);
+        run_confirm(
+            &harness,
+            &byz_t_plan,
+            Some(&byz_t_fit),
+            &ConfirmOptions {
+                shard,
+                runner_arch: "X64".to_owned(),
+                replicates: 4,
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(byz_t_dir.join(format!("confirm-{shard}-X64.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+    let spoof_s0 = byz_t_dir.join("confirm-0-X64.jsonl");
+    for scen in ["lan", "cross_region"] {
+        for pair_idx in 0..4usize {
+            let order = if pair_idx.is_multiple_of(2) {
+                AbOrder::Ab
+            } else {
+                AbOrder::Ba
+            };
+            for regime in [
+                Regime::Idle,
+                Regime::Moderate,
+                Regime::Peak,
+                Regime::Overload,
+                Regime::Knee,
+            ] {
+                let base_req = TrialRequest {
+                    run_id: byz_t_plan.run_id.clone(),
+                    shard_id: "shard-0-X64".to_owned(),
+                    candidate_id: BASELINE_CANDIDATE_ID.to_owned(),
+                    is_baseline: true,
+                    scenario_name: scen.to_owned(),
+                    regime,
+                    offered_rps: 5_000.0,
+                    duration: Duration::from_secs(1),
+                    warmup: Duration::from_millis(100),
+                    pair_index: Some(pair_idx),
+                    ab_order: Some(order),
+                    profile: Some(default_base.clone()),
+                    sysctls: BTreeMap::new(),
+                    qdisc: "fq".to_owned(),
+                    expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+                    sysctls_materialized: true,
+                    knobs: BTreeMap::new(),
+                };
+                let mut b_rec = neutral_exec.execute_trial(&harness, &base_req).unwrap();
+                let cand_req = TrialRequest {
+                    candidate_id: "cand-spoof".to_owned(),
+                    is_baseline: false,
+                    knobs: spoof_knobs.clone(),
+                    ..base_req
+                };
+                let mut c_rec = neutral_exec.execute_trial(&harness, &cand_req).unwrap();
+                if regime == Regime::Peak {
+                    let b_p99 = 500_000_000 + (pair_idx as u64) * 1000;
+                    let c_p99 = 1_000 + (pair_idx as u64) * 10;
+                    set_monotonic_latency(&mut b_rec.latency, b_p99 / 2, b_p99);
+                    set_monotonic_latency(&mut c_rec.latency, c_p99 / 2, c_p99);
+                } else if regime == Regime::Knee {
+                    b_rec.offered_rps = 10_000.0;
+                    c_rec.offered_rps = 60_000.0;
+                }
+                append_trial_jsonl(&spoof_s0, &b_rec).unwrap();
+                append_trial_jsonl(&spoof_s0, &c_rec).unwrap();
+            }
+        }
+    }
+    let mut byz_t_emit = EmitOptions::new(PipelineMode::Tune, "api-r12-byz-t");
+    byz_t_emit.confirm_dir = Some(byz_t_dir);
+    byz_t_emit.fit_path = Some(byz_t_fit_path);
+    let byz_t_res = run_emit(&harness, &byz_t_plan, &byz_t_emit).unwrap();
+    assert_eq!(
+        byz_t_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::KeepDefaults,
+        "1 forged shard MUST NOT force Tune adoption when 2/3 honest shards show no improvement"
+    );
+    assert_eq!(
+        byz_t_res
+            .emitted_profile
+            .as_ref()
+            .unwrap()
+            .resolve(&intel)
+            .unwrap()
+            .runtime["main"]
+            .event_interval,
+        None
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

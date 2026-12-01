@@ -10,17 +10,18 @@ use std::time::Duration;
 
 use semver::Version;
 use tokio_tune::{
-    Bandwidth, DurationSpec, H2Config, HostFingerprint, Http1Config, Meta, NetworkEnvelope,
-    Profile, QuinnConfig, QuinnOverride, RuntimeConfig, RuntimeOverride, SUPPORTED_SCHEMA_VERSION,
-    SocketConfig,
+    Bandwidth, DurationSpec, H2Config, HostFingerprint, HostMatch, Http1Config, Meta,
+    NetworkEnvelope, Profile, QuinnConfig, QuinnOverride, RuntimeConfig, RuntimeOverride,
+    SUPPORTED_SCHEMA_VERSION, SocketConfig,
 };
 use tokio_tune_probe::TransportCountersDelta;
 
 use crate::harness_config::{HarnessConfig, KnobValue, ScenarioConfig};
 use crate::netns_runner::{DEFAULT_ENDPOINT_QDISC, validate_qdisc_name};
 use crate::pipeline::sobol::{
-    ALLOWED_SEARCHED_SYSCTLS, apply_knobs_to_profile, extract_profile_knobs_for_host,
-    sample_sobol_design, sha256_hex, synthesize_emitted_profile,
+    ALLOWED_SEARCHED_SYSCTLS, apply_knobs_to_profile, effective_host_match_for_confirmed_profile,
+    extract_profile_knobs_for_host, sample_sobol_design, sha256_hex,
+    synthesize_emitted_profile_with_matches,
 };
 use crate::pipeline::{
     BASELINE_CANDIDATE_ID, COMMITTED_CANDIDATE_ID, CandidateFitScore, CandidateSpec,
@@ -3039,16 +3040,21 @@ pub fn run_emit(
     let mut adopted_by_class: BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)> =
         BTreeMap::new();
     let mut class_page_sizes: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    let mut observed_fps_by_class: BTreeMap<String, Vec<HostFingerprint>> = BTreeMap::new();
 
     for (host_class, class_records) in &by_class {
         let representative_fp = class_records[0].host_fingerprint.clone();
         let mut observed_page_sizes = BTreeSet::new();
+        let mut observed_fps: Vec<HostFingerprint> = Vec::new();
         let mut shards_observed = BTreeSet::new();
         let mut discarded_trials = 0usize;
         let mut valid_recs = Vec::new();
         for &rec in class_records {
             if let Some(ps) = rec.host_page_size_bytes {
                 observed_page_sizes.insert(ps);
+            }
+            if !observed_fps.contains(&rec.host_fingerprint) {
+                observed_fps.push(rec.host_fingerprint.clone());
             }
             shards_observed.insert(rec.shard_id.clone());
             if matches!(rec.status, TrialStatus::Valid) {
@@ -3057,6 +3063,7 @@ pub fn run_emit(
                 discarded_trials += 1;
             }
         }
+        observed_fps_by_class.insert(host_class.clone(), observed_fps);
         if observed_page_sizes.len() > 1 {
             let list: Vec<String> = observed_page_sizes
                 .iter()
@@ -3791,18 +3798,50 @@ pub fn run_emit(
             let defaults_base = baseline_defaults_profile(&committed_or_base, harness);
             let mut effective_adopted_by_class: BTreeMap<
                 String,
-                (HostFingerprint, BTreeMap<String, KnobValue>),
+                (HostFingerprint, HostMatch, BTreeMap<String, KnobValue>),
             > = BTreeMap::new();
+            let mut any_extra_host_predicates = false;
             for (host_class, (fp, win_knobs)) in &adopted_by_class {
                 let confirmed_mat = apply_knobs_to_profile(&committed_or_base, win_knobs)?;
                 let effective_knobs = extract_profile_knobs_for_host(&confirmed_mat.profile, fp)?;
-                effective_adopted_by_class
-                    .insert(host_class.clone(), (fp.clone(), effective_knobs));
+                let rep_baseline =
+                    baseline_defaults_profile_for_host(&committed_or_base, harness, fp)?;
+                let observed_fps = observed_fps_by_class
+                    .get(host_class)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for shard_fp in observed_fps {
+                    let shard_knobs =
+                        extract_profile_knobs_for_host(&confirmed_mat.profile, shard_fp)?;
+                    let shard_baseline =
+                        baseline_defaults_profile_for_host(&committed_or_base, harness, shard_fp)?;
+                    if shard_knobs != effective_knobs || shard_baseline != rep_baseline {
+                        return Err(PipelineError::InvalidInput {
+                            field: "profile".to_owned(),
+                            reason: format!(
+                                "confirm shards in host class `{host_class}` resolved different effective base-profile configurations (for example, via kernel-, L3-, or NUMA-conditioned `when` overrides); cannot safely aggregate or collapse them into one CPU-class override"
+                            ),
+                        });
+                    }
+                }
+                let (host_match, has_extra) = effective_host_match_for_confirmed_profile(
+                    &confirmed_mat.profile,
+                    observed_fps,
+                    fp,
+                )?;
+                if has_extra {
+                    any_extra_host_predicates = true;
+                }
+                effective_adopted_by_class.insert(
+                    host_class.clone(),
+                    (fp.clone(), host_match, effective_knobs),
+                );
             }
-            let emitted_profile = synthesize_emitted_profile(
+            let promote_shared_profile = promote_shared_to_base && !any_extra_host_predicates;
+            let emitted_profile = synthesize_emitted_profile_with_matches(
                 &defaults_base,
                 &effective_adopted_by_class,
-                promote_shared_to_base,
+                promote_shared_profile,
                 meta,
             )?;
 
@@ -4465,8 +4504,10 @@ fn evaluate_paired_candidate(
             let mut regime_failures = Vec::new();
             let mut tost_p = None;
             let mut cpu_ratio = None;
+            let pairs_by_shard = group_pairs_by_shard(pairs);
+            let shard_count = pairs_by_shard.len();
 
-            // Regime-specific §6.2 guards.
+            // Regime-specific §6.2 guards (pooled + per-shard consensus when >= 2 shards).
             if matches!(regime, Regime::Idle | Regime::Moderate) {
                 let eq = evaluate_latency_equivalence(
                     &p50_samples,
@@ -4482,6 +4523,16 @@ fn evaluate_paired_candidate(
                         "{regime:?} latency TOST failed (p50={:?} p={:.4}, p99={:?} p={:.4})",
                         eq.p50.verdict, eq.p50.p_tost, eq.p99.verdict, eq.p99.p_tost
                     ));
+                } else if shard_count >= 2
+                    && let Some(reason) = check_low_load_shard_consensus(
+                        &pairs_by_shard,
+                        &harness.objective.equivalence_margin,
+                        harness.objective.alpha,
+                        harness.objective.min_pairs,
+                    )?
+                {
+                    low_load_equiv = false;
+                    regime_failures.push(format!("{regime:?} latency shard consensus: {reason}"));
                 }
             }
 
@@ -4507,7 +4558,17 @@ fn evaluate_paired_candidate(
                 )?;
                 cpu_ratio = cpu_rep.ratio;
                 match cpu_rep.verdict {
-                    GuardVerdict::Pass => {}
+                    GuardVerdict::Pass => {
+                        if shard_count >= 2
+                            && let Some(reason) = check_idle_cpu_shard_consensus(
+                                &pairs_by_shard,
+                                harness.objective.cpu_guard_idle,
+                            )?
+                        {
+                            idle_cpu_guard_passed = false;
+                            regime_failures.push(format!("idle CPU shard consensus: {reason}"));
+                        }
+                    }
                     GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
                         idle_cpu_guard_passed = false;
                         regime_failures.push(reason);
@@ -4529,53 +4590,32 @@ fn evaluate_paired_candidate(
             }
 
             if regime == Regime::Overload {
+                let max_err = harness.slo.max_error_rate.as_f64() / 100.0;
                 let base_gp = mean_f64(pairs.iter().map(|(b, _)| b.goodput_rps));
                 let cand_gp = mean_f64(pairs.iter().map(|(_, c)| c.goodput_rps));
                 let cand_err = mean_f64(pairs.iter().map(|(_, c)| c.error_rate));
-                let ov = evaluate_overload_guard(
-                    base_gp,
-                    cand_gp,
-                    cand_err,
-                    harness.slo.max_error_rate.as_f64() / 100.0,
-                )?;
+                let ov = evaluate_overload_guard(base_gp, cand_gp, cand_err, max_err)?;
                 match ov.verdict {
-                    GuardVerdict::Pass => {}
+                    GuardVerdict::Pass => {
+                        if shard_count >= 2
+                            && let Some(reason) =
+                                check_overload_shard_consensus(&pairs_by_shard, max_err)?
+                        {
+                            regime_failures.push(format!("overload shard consensus: {reason}"));
+                        }
+                    }
                     GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
                         regime_failures.push(reason);
                     }
                 }
             }
 
-            // Network health guard across server + client netns (all regimes, §6.2).
-            let cand_srv =
-                aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.server_netns.as_ref()));
-            let cand_cli =
-                aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.client_netns.as_ref()));
-            let base_srv =
-                aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.server_netns.as_ref()));
-            let base_cli =
-                aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.client_netns.as_ref()));
-            let base_udp_errs =
-                count_udp_buf_errors(base_srv.as_ref()) + count_udp_buf_errors(base_cli.as_ref());
-            let cand_udp_errs =
-                count_udp_buf_errors(cand_srv.as_ref()) + count_udp_buf_errors(cand_cli.as_ref());
-
-            let nh = evaluate_network_health_guard(&NetworkHealthInput {
-                scenario: scen,
-                is_lan,
-                cross_check_policy: CrossCheckPolicy::ProbeOnly,
-                candidate_server: cand_srv.as_ref(),
-                candidate_client: cand_cli.as_ref(),
-                baseline_server: base_srv.as_ref(),
-                baseline_client: base_cli.as_ref(),
-                server_cross_check: None,
-                client_cross_check: None,
-            });
-            match nh.verdict {
-                GuardVerdict::Pass => {}
-                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
-                    regime_failures.push(format!("{regime:?} net health: {reason}"));
-                }
+            // Network health guard across server + client netns (all regimes, §6.2),
+            // enforcing both pooled and per-shard consensus.
+            let (base_udp_errs, cand_udp_errs, nh_failure) =
+                check_network_health_with_shard_consensus(scen, is_lan, pairs, &pairs_by_shard);
+            if let Some(reason) = nh_failure {
+                regime_failures.push(format!("{regime:?} net health: {reason}"));
             }
 
             let guard_passed = regime_failures.is_empty();
@@ -4603,35 +4643,40 @@ fn evaluate_paired_candidate(
             });
         }
 
-        // Peak p99 paired CI evaluation (statistical significance requires `required_pairs`).
+        // Peak p99 paired CI evaluation with per-shard consensus (statistical
+        // significance requires `required_pairs`, and multi-shard confirmation
+        // requires bounded per-shard agreement so one forged shard cannot mask
+        // honest regressions or spoof adoption).
         let peak_pairs = cand_by_sr
             .get(&(scen.as_str(), Regime::Peak))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (base_peak, cand_peak, peak_rel, peak_better, peak_worse) = if peak_pairs.len() >= 2 {
-            let samples: Vec<PairedSample> = peak_pairs
-                .iter()
-                .enumerate()
-                .map(|(i, (b, c))| {
-                    PairedSample::new(
-                        i,
-                        c.ab_order.unwrap_or(AbOrder::Ab),
-                        b.latency.p99_ns as f64,
-                        c.latency.p99_ns as f64,
-                    )
-                })
-                .collect();
-            let summary = PairedSummary::from_samples(&samples, harness.objective.alpha)?;
-            let enough_pairs = peak_pairs.len() >= required_pairs;
-            (
-                Some(summary.mean_baseline),
-                Some(summary.mean_candidate),
-                Some(summary.relative_change),
-                enough_pairs && summary.significantly_lower(),
-                enough_pairs && summary.significantly_higher(),
-            )
-        } else {
-            (None, None, None, false, false)
+        let peak_metric = evaluate_paired_metric_with_shard_consensus(
+            peak_pairs,
+            false,
+            required_pairs,
+            harness.objective.alpha,
+            |r| r.latency.p99_ns as f64,
+        )?;
+        let (
+            base_peak,
+            cand_peak,
+            peak_rel,
+            peak_better,
+            peak_worse,
+            rank_base_peak,
+            rank_cand_peak,
+        ) = match peak_metric {
+            Some(m) => (
+                Some(m.mean_baseline),
+                Some(m.mean_candidate),
+                Some(m.relative_change),
+                m.significantly_better,
+                m.significantly_worse,
+                Some(m.ranking_baseline),
+                Some(m.ranking_candidate),
+            ),
+            None => (None, None, None, false, false, None, None),
         };
         if peak_worse {
             scen_failures.push(format!(
@@ -4648,43 +4693,58 @@ fn evaluate_paired_candidate(
         // selected passing probe's offered rate (`offered_rps`, which equals
         // the calibrated sustainable knee) while keeping its authentic measured
         // `goodput_rps`, latency, error_rate, and counters intact. Requires the
-        // full configured `harness.objective.min_pairs` before using knee
-        // evidence for adoption, ranking, or regression gating.
+        // full configured `harness.objective.min_pairs`, healthy transport
+        // counters (§6.2 network-health guard), and per-shard consensus before
+        // using knee evidence for adoption, ranking, or regression gating.
         let knee_pairs = cand_by_sr
             .get(&(scen.as_str(), Regime::Knee))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (base_knee, cand_knee, knee_rel, knee_better, knee_worse) = if knee_pairs.len()
-            >= required_pairs
-        {
-            let samples: Vec<PairedSample> = knee_pairs
-                .iter()
-                .enumerate()
-                .map(|(i, (b, c))| {
-                    PairedSample::new(
-                        i,
-                        c.ab_order.unwrap_or(AbOrder::Ab),
-                        b.offered_rps,
-                        c.offered_rps,
-                    )
-                })
-                .collect();
-            let summary = PairedSummary::from_samples(&samples, harness.objective.alpha)?;
-            (
-                Some(summary.mean_baseline),
-                Some(summary.mean_candidate),
-                Some(summary.relative_change),
-                summary.significantly_higher(),
-                summary.significantly_lower(),
-            )
+        let mut knee_net_health_passed = true;
+        if !knee_pairs.is_empty() {
+            let knee_by_shard = group_pairs_by_shard(knee_pairs);
+            let (_, _, knee_nh_failure) =
+                check_network_health_with_shard_consensus(scen, is_lan, knee_pairs, &knee_by_shard);
+            if let Some(reason) = knee_nh_failure {
+                knee_net_health_passed = false;
+                scen_failures.push(format!("Knee net health: {reason}"));
+            }
+        }
+        let (
+            base_knee,
+            cand_knee,
+            knee_rel,
+            knee_better,
+            knee_worse,
+            rank_base_knee,
+            rank_cand_knee,
+        ) = if knee_pairs.len() >= required_pairs {
+            match evaluate_paired_metric_with_shard_consensus(
+                knee_pairs,
+                true,
+                required_pairs,
+                harness.objective.alpha,
+                |r| r.offered_rps,
+            )? {
+                Some(m) => (
+                    Some(m.mean_baseline),
+                    Some(m.mean_candidate),
+                    Some(m.relative_change),
+                    knee_net_health_passed && m.significantly_better,
+                    m.significantly_worse,
+                    Some(m.ranking_baseline),
+                    Some(m.ranking_candidate),
+                ),
+                None => (None, None, None, false, false, None, None),
+            }
         } else {
             if !knee_pairs.is_empty() {
                 eval_notes.push(format!(
-                        "ignored undersampled knee evidence for `{candidate_id}` in `{scen}` ({} < {required_pairs} required pairs)",
-                        knee_pairs.len()
-                    ));
+                    "ignored undersampled knee evidence for `{candidate_id}` in `{scen}` ({} < {required_pairs} required pairs)",
+                    knee_pairs.len()
+                ));
             }
-            (None, None, None, false, false)
+            (None, None, None, false, false, None, None)
         };
         if knee_worse {
             scen_failures.push(format!(
@@ -4703,15 +4763,15 @@ fn evaluate_paired_candidate(
             overall_failures.extend(scen_failures.iter().cloned());
         }
 
-        if let (Some(bp), Some(cp)) = (base_peak, cand_peak) {
+        if let (Some(bp), Some(cp)) = (rank_base_peak, rank_cand_peak) {
             ranking_scores.push(CandidateScenarioScore {
                 scenario: scen.clone(),
                 guards_passed: scen_passed,
                 failure_reasons: scen_failures.clone(),
                 peak_p99_ns: cp,
                 baseline_peak_p99_ns: bp,
-                knee_rps: cand_knee,
-                baseline_knee_rps: base_knee,
+                knee_rps: rank_cand_knee,
+                baseline_knee_rps: rank_base_knee,
             });
         }
 
@@ -4752,6 +4812,616 @@ fn evaluate_paired_candidate(
         failure_reasons: overall_failures,
         notes: eval_notes,
     })
+}
+
+type TrialPair<'a> = (&'a TrialRecord, &'a TrialRecord);
+
+struct ShardConsensusMetric {
+    mean_baseline: f64,
+    mean_candidate: f64,
+    relative_change: f64,
+    significantly_better: bool,
+    significantly_worse: bool,
+    ranking_baseline: f64,
+    ranking_candidate: f64,
+}
+
+fn group_pairs_by_shard<'a>(pairs: &[TrialPair<'a>]) -> BTreeMap<&'a str, Vec<TrialPair<'a>>> {
+    let mut by_shard: BTreeMap<&'a str, Vec<TrialPair<'a>>> = BTreeMap::new();
+    for &(b, c) in pairs {
+        by_shard
+            .entry(c.shard_id.as_str())
+            .or_default()
+            .push((b, c));
+    }
+    by_shard
+}
+
+fn median_f64(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        0.5 * (sorted[mid - 1] + sorted[mid])
+    } else {
+        sorted[mid]
+    }
+}
+
+fn check_low_load_shard_consensus(
+    by_shard: &BTreeMap<&str, Vec<TrialPair<'_>>>,
+    margin: &crate::harness_config::EquivalenceMarginConfig,
+    alpha: f64,
+    min_pairs: usize,
+) -> Result<Option<String>, PipelineError> {
+    let shard_count = by_shard.len();
+    if shard_count < 2 {
+        return Ok(None);
+    }
+    let mut in_margin_shards = 0usize;
+    let mut best_p50_shard: Option<(&str, f64)> = None;
+    let mut best_p99_shard: Option<(&str, f64)> = None;
+
+    for (&sid, spairs) in by_shard {
+        let base_p50 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p50_ns as f64));
+        let cand_p50 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p50_ns as f64));
+        let base_p99 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p99_ns as f64));
+        let cand_p99 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p99_ns as f64));
+
+        let m50 = margin.margin_ns(base_p50);
+        let m99 = margin.margin_ns(base_p99);
+        if (cand_p50 - base_p50).abs() <= m50 && (cand_p99 - base_p99).abs() <= m99 {
+            in_margin_shards += 1;
+        }
+        let rel50 = if base_p50 > 0.0 {
+            (cand_p50 - base_p50) / base_p50
+        } else {
+            0.0
+        };
+        let rel99 = if base_p99 > 0.0 {
+            (cand_p99 - base_p99) / base_p99
+        } else {
+            0.0
+        };
+        if best_p50_shard.is_none_or(|(_, cur)| rel50 < cur) {
+            best_p50_shard = Some((sid, rel50));
+        }
+        if best_p99_shard.is_none_or(|(_, cur)| rel99 < cur) {
+            best_p99_shard = Some((sid, rel99));
+        }
+    }
+    if in_margin_shards * 2 <= shard_count {
+        return Ok(Some(format!(
+            "only {in_margin_shards}/{shard_count} shards stayed within the low-load equivalence margin"
+        )));
+    }
+    if shard_count >= 3 {
+        let mut drop_candidates: Vec<&str> = Vec::new();
+        if let Some((sid, _)) = best_p50_shard {
+            drop_candidates.push(sid);
+        }
+        if let Some((sid, _)) = best_p99_shard
+            && !drop_candidates.contains(&sid)
+        {
+            drop_candidates.push(sid);
+        }
+        for drop_sid in drop_candidates {
+            let rem: Vec<TrialPair<'_>> = by_shard
+                .iter()
+                .filter(|&(&sid, _)| sid != drop_sid)
+                .flat_map(|(_, sp)| sp.iter().copied())
+                .collect();
+            if rem.len() >= min_pairs.max(2) {
+                let rem_p50: Vec<PairedSample> = rem
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (b, c))| {
+                        PairedSample::new(
+                            i,
+                            c.ab_order.unwrap_or(AbOrder::Ab),
+                            b.latency.p50_ns as f64,
+                            c.latency.p50_ns as f64,
+                        )
+                    })
+                    .collect();
+                let rem_p99: Vec<PairedSample> = rem
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (b, c))| {
+                        PairedSample::new(
+                            i,
+                            c.ab_order.unwrap_or(AbOrder::Ab),
+                            b.latency.p99_ns as f64,
+                            c.latency.p99_ns as f64,
+                        )
+                    })
+                    .collect();
+                let eq =
+                    evaluate_latency_equivalence(&rem_p50, &rem_p99, margin, alpha, min_pairs)?;
+                if !eq.passed {
+                    return Ok(Some(format!(
+                        "leave-one-shard-out TOST failed after excluding most-favorable shard `{drop_sid}` (p50={:?}, p99={:?})",
+                        eq.p50.verdict, eq.p99.verdict
+                    )));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn check_idle_cpu_shard_consensus(
+    by_shard: &BTreeMap<&str, Vec<TrialPair<'_>>>,
+    cpu_guard_idle: f64,
+) -> Result<Option<String>, PipelineError> {
+    let shard_count = by_shard.len();
+    if shard_count < 2 {
+        return Ok(None);
+    }
+    let mut passing_shards = 0usize;
+    let mut lowest_ratio_shard: Option<(&str, f64)> = None;
+    let mut largest_reqs_shard: Option<(&str, u64)> = None;
+
+    for (&sid, spairs) in by_shard {
+        let base_cpu: Vec<CpuRequestSample> = spairs
+            .iter()
+            .map(|(b, _)| CpuRequestSample {
+                cpu_secs: b.server_cpu_secs,
+                completed_requests: b.completed_requests,
+            })
+            .collect();
+        let cand_cpu: Vec<CpuRequestSample> = spairs
+            .iter()
+            .map(|(_, c)| CpuRequestSample {
+                cpu_secs: c.server_cpu_secs,
+                completed_requests: c.completed_requests,
+            })
+            .collect();
+        let rep = evaluate_idle_cpu_guard(&base_cpu, &cand_cpu, cpu_guard_idle)?;
+        if matches!(rep.verdict, GuardVerdict::Pass) {
+            passing_shards += 1;
+        }
+        let ratio = rep.ratio.unwrap_or(f64::INFINITY);
+        if lowest_ratio_shard.is_none_or(|(_, cur)| ratio < cur) {
+            lowest_ratio_shard = Some((sid, ratio));
+        }
+        let reqs: u64 = spairs
+            .iter()
+            .map(|(b, c)| b.completed_requests.saturating_add(c.completed_requests))
+            .fold(0u64, u64::saturating_add);
+        if largest_reqs_shard.is_none_or(|(_, cur)| reqs > cur) {
+            largest_reqs_shard = Some((sid, reqs));
+        }
+    }
+    if passing_shards * 2 <= shard_count {
+        return Ok(Some(format!(
+            "only {passing_shards}/{shard_count} shards passed idle CPU/req guard (<= {cpu_guard_idle:.2}x)"
+        )));
+    }
+    if shard_count >= 3 {
+        let mut drop_candidates: Vec<&str> = Vec::new();
+        if let Some((sid, _)) = lowest_ratio_shard {
+            drop_candidates.push(sid);
+        }
+        if let Some((sid, _)) = largest_reqs_shard
+            && !drop_candidates.contains(&sid)
+        {
+            drop_candidates.push(sid);
+        }
+        for drop_sid in drop_candidates {
+            let rem_base: Vec<CpuRequestSample> = by_shard
+                .iter()
+                .filter(|&(&sid, _)| sid != drop_sid)
+                .flat_map(|(_, sp)| sp.iter())
+                .map(|(b, _)| CpuRequestSample {
+                    cpu_secs: b.server_cpu_secs,
+                    completed_requests: b.completed_requests,
+                })
+                .collect();
+            let rem_cand: Vec<CpuRequestSample> = by_shard
+                .iter()
+                .filter(|&(&sid, _)| sid != drop_sid)
+                .flat_map(|(_, sp)| sp.iter())
+                .map(|(_, c)| CpuRequestSample {
+                    cpu_secs: c.server_cpu_secs,
+                    completed_requests: c.completed_requests,
+                })
+                .collect();
+            let rep = evaluate_idle_cpu_guard(&rem_base, &rem_cand, cpu_guard_idle)?;
+            match rep.verdict {
+                GuardVerdict::Pass => {}
+                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                    return Ok(Some(format!(
+                        "leave-one-shard-out idle CPU guard failed after excluding shard `{drop_sid}`: {reason}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn check_overload_shard_consensus(
+    by_shard: &BTreeMap<&str, Vec<TrialPair<'_>>>,
+    max_error_rate: f64,
+) -> Result<Option<String>, PipelineError> {
+    let shard_count = by_shard.len();
+    if shard_count < 2 {
+        return Ok(None);
+    }
+    let mut passing_shards = 0usize;
+    let mut best_gp_shard: Option<(&str, f64)> = None;
+    let mut lowest_err_shard: Option<(&str, f64)> = None;
+
+    for (&sid, spairs) in by_shard {
+        let base_gp = mean_f64(spairs.iter().map(|(b, _)| b.goodput_rps));
+        let cand_gp = mean_f64(spairs.iter().map(|(_, c)| c.goodput_rps));
+        let cand_err = mean_f64(spairs.iter().map(|(_, c)| c.error_rate));
+        let ov = evaluate_overload_guard(base_gp, cand_gp, cand_err, max_error_rate)?;
+        if matches!(ov.verdict, GuardVerdict::Pass) {
+            passing_shards += 1;
+        }
+        let gp_ratio = if base_gp > 0.0 {
+            cand_gp / base_gp
+        } else {
+            cand_gp
+        };
+        if best_gp_shard.is_none_or(|(_, cur)| gp_ratio > cur) {
+            best_gp_shard = Some((sid, gp_ratio));
+        }
+        if lowest_err_shard.is_none_or(|(_, cur)| cand_err < cur) {
+            lowest_err_shard = Some((sid, cand_err));
+        }
+    }
+    if passing_shards * 2 <= shard_count {
+        return Ok(Some(format!(
+            "only {passing_shards}/{shard_count} shards passed overload guard"
+        )));
+    }
+    if shard_count >= 3 {
+        let mut drop_candidates: Vec<&str> = Vec::new();
+        if let Some((sid, _)) = best_gp_shard {
+            drop_candidates.push(sid);
+        }
+        if let Some((sid, _)) = lowest_err_shard
+            && !drop_candidates.contains(&sid)
+        {
+            drop_candidates.push(sid);
+        }
+        for drop_sid in drop_candidates {
+            let rem: Vec<TrialPair<'_>> = by_shard
+                .iter()
+                .filter(|&(&sid, _)| sid != drop_sid)
+                .flat_map(|(_, sp)| sp.iter().copied())
+                .collect();
+            let base_gp = mean_f64(rem.iter().map(|(b, _)| b.goodput_rps));
+            let cand_gp = mean_f64(rem.iter().map(|(_, c)| c.goodput_rps));
+            let cand_err = mean_f64(rem.iter().map(|(_, c)| c.error_rate));
+            let ov = evaluate_overload_guard(base_gp, cand_gp, cand_err, max_error_rate)?;
+            match ov.verdict {
+                GuardVerdict::Pass => {}
+                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                    return Ok(Some(format!(
+                        "leave-one-shard-out overload guard failed after excluding shard `{drop_sid}`: {reason}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn check_network_health_with_shard_consensus(
+    scen: &str,
+    is_lan: bool,
+    pairs: &[TrialPair<'_>],
+    by_shard: &BTreeMap<&str, Vec<TrialPair<'_>>>,
+) -> (u64, u64, Option<String>) {
+    let cand_srv = aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.server_netns.as_ref()));
+    let cand_cli = aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.client_netns.as_ref()));
+    let base_srv = aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.server_netns.as_ref()));
+    let base_cli = aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.client_netns.as_ref()));
+    let base_udp_errs =
+        count_udp_buf_errors(base_srv.as_ref()) + count_udp_buf_errors(base_cli.as_ref());
+    let cand_udp_errs =
+        count_udp_buf_errors(cand_srv.as_ref()) + count_udp_buf_errors(cand_cli.as_ref());
+
+    let nh = evaluate_network_health_guard(&NetworkHealthInput {
+        scenario: scen,
+        is_lan,
+        cross_check_policy: CrossCheckPolicy::ProbeOnly,
+        candidate_server: cand_srv.as_ref(),
+        candidate_client: cand_cli.as_ref(),
+        baseline_server: base_srv.as_ref(),
+        baseline_client: base_cli.as_ref(),
+        server_cross_check: None,
+        client_cross_check: None,
+    });
+    match nh.verdict {
+        GuardVerdict::Pass => {}
+        GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+            return (base_udp_errs, cand_udp_errs, Some(reason));
+        }
+    }
+
+    // Per-shard network health consensus prevents a forged shard from inflating
+    // baseline TCP retransmits on LAN to mask honest shards' retransmit regressions.
+    let shard_count = by_shard.len();
+    if shard_count >= 2 {
+        let mut passing_shards = 0usize;
+        let mut first_failure: Option<String> = None;
+        for spairs in by_shard.values() {
+            let s_cand_srv =
+                aggregate_transport_deltas(spairs.iter().map(|(_, c)| c.server_netns.as_ref()));
+            let s_cand_cli =
+                aggregate_transport_deltas(spairs.iter().map(|(_, c)| c.client_netns.as_ref()));
+            let s_base_srv =
+                aggregate_transport_deltas(spairs.iter().map(|(b, _)| b.server_netns.as_ref()));
+            let s_base_cli =
+                aggregate_transport_deltas(spairs.iter().map(|(b, _)| b.client_netns.as_ref()));
+            let s_nh = evaluate_network_health_guard(&NetworkHealthInput {
+                scenario: scen,
+                is_lan,
+                cross_check_policy: CrossCheckPolicy::ProbeOnly,
+                candidate_server: s_cand_srv.as_ref(),
+                candidate_client: s_cand_cli.as_ref(),
+                baseline_server: s_base_srv.as_ref(),
+                baseline_client: s_base_cli.as_ref(),
+                server_cross_check: None,
+                client_cross_check: None,
+            });
+            match s_nh.verdict {
+                GuardVerdict::Pass => passing_shards += 1,
+                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                    if first_failure.is_none() {
+                        first_failure = Some(reason);
+                    }
+                }
+            }
+        }
+        if passing_shards * 2 <= shard_count {
+            let detail = first_failure.unwrap_or_else(|| "network health guard failed".to_owned());
+            return (
+                base_udp_errs,
+                cand_udp_errs,
+                Some(format!(
+                    "shard consensus failed ({passing_shards}/{shard_count} shards passed): {detail}"
+                )),
+            );
+        }
+    }
+
+    (base_udp_errs, cand_udp_errs, None)
+}
+
+fn evaluate_paired_metric_with_shard_consensus<F>(
+    pairs: &[TrialPair<'_>],
+    higher_is_better: bool,
+    required_pairs: usize,
+    alpha: f64,
+    extract: F,
+) -> Result<Option<ShardConsensusMetric>, PipelineError>
+where
+    F: Fn(&TrialRecord) -> f64,
+{
+    if pairs.len() < 2 {
+        return Ok(None);
+    }
+    let samples: Vec<PairedSample> = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, (b, c))| {
+            PairedSample::new(i, c.ab_order.unwrap_or(AbOrder::Ab), extract(b), extract(c))
+        })
+        .collect();
+    let pooled = PairedSummary::from_samples(&samples, alpha)?;
+    let enough_pairs = pairs.len() >= required_pairs;
+
+    let by_shard = group_pairs_by_shard(pairs);
+    let shard_count = by_shard.len();
+    if shard_count <= 1 {
+        let better = enough_pairs
+            && if higher_is_better {
+                pooled.significantly_higher()
+            } else {
+                pooled.significantly_lower()
+            };
+        let worse = enough_pairs
+            && if higher_is_better {
+                pooled.significantly_lower()
+            } else {
+                pooled.significantly_higher()
+            };
+        return Ok(Some(ShardConsensusMetric {
+            mean_baseline: pooled.mean_baseline,
+            mean_candidate: pooled.mean_candidate,
+            relative_change: pooled.relative_change,
+            significantly_better: better,
+            significantly_worse: worse,
+            ranking_baseline: pooled.mean_baseline,
+            ranking_candidate: pooled.mean_candidate,
+        }));
+    }
+
+    let mut shard_rels = Vec::with_capacity(shard_count);
+    let mut shard_bases = Vec::with_capacity(shard_count);
+    let mut improved_shards = 0usize;
+    let mut worsened_shards = 0usize;
+    let mut sig_worsened_shards = 0usize;
+    let mut most_favorable_shard: Option<(&str, f64)> = None;
+
+    for (&sid, spairs) in &by_shard {
+        let base_s = mean_f64(spairs.iter().map(|(b, _)| extract(b)));
+        let cand_s = mean_f64(spairs.iter().map(|(_, c)| extract(c)));
+        let rel_s = if base_s > 0.0 {
+            (cand_s - base_s) / base_s
+        } else {
+            0.0
+        };
+        shard_rels.push(rel_s);
+        shard_bases.push(base_s);
+
+        let is_better = if higher_is_better {
+            cand_s > base_s
+        } else {
+            cand_s < base_s
+        };
+        let is_worse = if higher_is_better {
+            cand_s < base_s
+        } else {
+            cand_s > base_s
+        };
+        if is_better {
+            improved_shards += 1;
+        }
+        if is_worse {
+            worsened_shards += 1;
+        }
+        let more_favorable = match most_favorable_shard {
+            None => true,
+            Some((_, cur)) => {
+                if higher_is_better {
+                    rel_s > cur
+                } else {
+                    rel_s < cur
+                }
+            }
+        };
+        if more_favorable {
+            most_favorable_shard = Some((sid, rel_s));
+        }
+
+        if spairs.len() >= 2 {
+            let s_samples: Vec<PairedSample> = spairs
+                .iter()
+                .enumerate()
+                .map(|(i, (b, c))| {
+                    PairedSample::new(i, c.ab_order.unwrap_or(AbOrder::Ab), extract(b), extract(c))
+                })
+                .collect();
+            let s_summary = PairedSummary::from_samples(&s_samples, alpha)?;
+            let s_worse = if higher_is_better {
+                s_summary.significantly_lower()
+            } else {
+                s_summary.significantly_higher()
+            };
+            if s_worse {
+                sig_worsened_shards += 1;
+            }
+        }
+    }
+
+    let median_rel = median_f64(&shard_rels);
+    let median_base = median_f64(&shard_bases);
+    let robust_cand = (median_base * (1.0 + median_rel)).max(0.0);
+
+    let pooled_better = enough_pairs
+        && if higher_is_better {
+            pooled.significantly_higher()
+        } else {
+            pooled.significantly_lower()
+        };
+    let pooled_worse = enough_pairs
+        && if higher_is_better {
+            pooled.significantly_lower()
+        } else {
+            pooled.significantly_higher()
+        };
+
+    // Regression gate: triggers on pooled regression, strict-majority per-shard
+    // significant regression, OR (when >= 3 shards and a strict majority moved
+    // in the regressing direction) any leave-one-shard-out significant
+    // regression (defeating single-shard mean-, scale-, and variance-poisoning).
+    let mut sig_worse = pooled_worse;
+    if enough_pairs && sig_worsened_shards * 2 > shard_count {
+        sig_worse = true;
+    }
+    if enough_pairs && !sig_worse && shard_count >= 3 && worsened_shards * 2 > shard_count {
+        for &drop_sid in by_shard.keys() {
+            let rem_samples: Vec<PairedSample> = by_shard
+                .iter()
+                .filter(|&(&sid, _)| sid != drop_sid)
+                .flat_map(|(_, sp)| sp.iter())
+                .enumerate()
+                .map(|(i, (b, c))| {
+                    PairedSample::new(i, c.ab_order.unwrap_or(AbOrder::Ab), extract(b), extract(c))
+                })
+                .collect();
+            if rem_samples.len() >= 2 {
+                let rem_summary = PairedSummary::from_samples(&rem_samples, alpha)?;
+                let rem_worse = if higher_is_better {
+                    rem_summary.significantly_lower()
+                } else {
+                    rem_summary.significantly_higher()
+                };
+                if rem_worse {
+                    sig_worse = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Improvement gate: requires pooled significance, zero consensus regression,
+    // strict-majority shard improvement with improving median effect, AND
+    // (when >= 3 shards) leave-most-favorable-shard-out significance.
+    let median_improving = if higher_is_better {
+        median_rel > 0.0
+    } else {
+        median_rel < 0.0
+    };
+    let mut sig_better =
+        pooled_better && !sig_worse && improved_shards * 2 > shard_count && median_improving;
+    if sig_better
+        && shard_count >= 3
+        && let Some((drop_sid, _)) = most_favorable_shard
+    {
+        let rem_samples: Vec<PairedSample> = by_shard
+            .iter()
+            .filter(|&(&sid, _)| sid != drop_sid)
+            .flat_map(|(_, sp)| sp.iter())
+            .enumerate()
+            .map(|(i, (b, c))| {
+                PairedSample::new(i, c.ab_order.unwrap_or(AbOrder::Ab), extract(b), extract(c))
+            })
+            .collect();
+        if rem_samples.len() < 2 {
+            sig_better = false;
+        } else {
+            let rem_summary = PairedSummary::from_samples(&rem_samples, alpha)?;
+            let rem_better = if higher_is_better {
+                rem_summary.significantly_higher()
+            } else {
+                rem_summary.significantly_lower()
+            };
+            if !rem_better {
+                sig_better = false;
+            }
+        }
+    }
+
+    let (reported_base, reported_cand, reported_rel) = if shard_count >= 3 {
+        (median_base, robust_cand, median_rel)
+    } else {
+        (
+            pooled.mean_baseline,
+            pooled.mean_candidate,
+            pooled.relative_change,
+        )
+    };
+
+    Ok(Some(ShardConsensusMetric {
+        mean_baseline: reported_base,
+        mean_candidate: reported_cand,
+        relative_change: reported_rel,
+        significantly_better: sig_better,
+        significantly_worse: sig_worse,
+        ranking_baseline: median_base,
+        ranking_candidate: robust_cand,
+    }))
 }
 
 fn resolve_profile_for_emit(

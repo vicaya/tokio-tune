@@ -694,7 +694,7 @@ pub struct ExploreArgs {
     #[arg(short, long)]
     pub profile: Option<PathBuf>,
 
-    /// Output JSONL path (`trials-<shard>-<arch>.jsonl`).
+    /// Output JSONL path (defaults to `trials-<shard>-<arch>.jsonl`).
     #[arg(short, long)]
     pub out: Option<PathBuf>,
 
@@ -775,7 +775,7 @@ pub struct ConfirmArgs {
     #[arg(long)]
     pub measure_knee: bool,
 
-    /// Output JSONL path (`confirm-<shard>-<arch>.jsonl`).
+    /// Output JSONL path (defaults to `confirm-<shard>-<arch>.jsonl`).
     #[arg(short, long)]
     pub out: Option<PathBuf>,
 
@@ -1950,12 +1950,15 @@ fn run_explore_cmd<W1: Write, W2: Write>(
         .as_deref()
         .map(normalize_runner_arch)
         .unwrap_or(gha_meta.runner_arch);
+    let out_path = args
+        .out
+        .unwrap_or_else(|| PathBuf::from(format!("trials-{}-{runner_arch}.jsonl", args.shard)));
     let _ = validate_shard_output_path(
         "explore",
         args.shard,
         &runner_arch,
         &plan.expected_explore_shards,
-        args.out.as_deref(),
+        Some(&out_path),
     )?;
 
     if args.netns.dry_run {
@@ -1967,7 +1970,7 @@ fn run_explore_cmd<W1: Write, W2: Write>(
             "runner_arch": runner_arch,
             "scenarios": harness.scenario_names(),
             "candidates": assignment.candidates.iter().map(|c| c.candidate_id.as_str()).collect::<Vec<_>>(),
-            "out": args.out.as_ref().map(|p| p.display().to_string()),
+            "out": out_path.display().to_string(),
         });
         writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
         return Ok(());
@@ -1982,7 +1985,7 @@ fn run_explore_cmd<W1: Write, W2: Write>(
         initial_rate_rps: args.netns.initial_rate,
         max_rate_rps: args.netns.max_rate,
         fixed_knee_rps: BTreeMap::new(),
-        out_path: args.out,
+        out_path: Some(out_path.clone()),
     };
     let outcome = with_live_netns_executor(
         &harness,
@@ -1997,6 +2000,7 @@ fn run_explore_cmd<W1: Write, W2: Write>(
         "run_id": plan.run_id,
         "shard_id": outcome.shard_id,
         "host_class": outcome.host_class,
+        "out": out_path.display().to_string(),
         "records_written": outcome.records.len(),
         "calibrated_knees": outcome.calibrated_knees,
     });
@@ -2090,12 +2094,15 @@ fn run_confirm_cmd<W1: Write, W2: Write>(
         .as_deref()
         .map(normalize_runner_arch)
         .unwrap_or(gha_meta.runner_arch);
+    let out_path = args
+        .out
+        .unwrap_or_else(|| PathBuf::from(format!("confirm-{}-{runner_arch}.jsonl", args.shard)));
     let _ = validate_shard_output_path(
         "confirm",
         args.shard,
         &runner_arch,
         &plan.expected_confirm_shards,
-        args.out.as_deref(),
+        Some(&out_path),
     )?;
 
     if args.netns.dry_run {
@@ -2109,7 +2116,7 @@ fn run_confirm_cmd<W1: Write, W2: Write>(
             "replicates": replicates,
             "measure_knee": args.measure_knee,
             "scenarios": harness.scenario_names(),
-            "out": args.out.as_ref().map(|p| p.display().to_string()),
+            "out": out_path.display().to_string(),
         });
         writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
         return Ok(());
@@ -2126,7 +2133,7 @@ fn run_confirm_cmd<W1: Write, W2: Write>(
         max_rate_rps: args.netns.max_rate,
         fixed_knee_rps: BTreeMap::new(),
         measure_knee: args.measure_knee,
-        out_path: args.out,
+        out_path: Some(out_path.clone()),
     };
     let outcome = with_live_netns_executor(
         &harness,
@@ -2142,6 +2149,7 @@ fn run_confirm_cmd<W1: Write, W2: Write>(
         "run_id": plan.run_id,
         "shard_id": outcome.shard_id,
         "host_class": outcome.host_class,
+        "out": out_path.display().to_string(),
         "evaluated_candidates": outcome.evaluated_candidates,
         "used_global_fallback": outcome.used_global_fallback,
         "records_written": outcome.records.len(),
