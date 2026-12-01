@@ -234,7 +234,7 @@ Every implementation PR should satisfy the following before merge:
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
 | **P3.1** | CI pipeline subcommands (`plan`, `explore`, `fit`, `confirm`, `emit`) | `antigravity/gha-pipeline-cmds` | P2.4 | 🔄 In Progress | [#16](https://github.com/vicaya/tokio-tune/pull/16) |
-| **P3.2** | Summary renderer (`summary`) and GitHub Actions tuning workflows | `antigravity/gha-summary-workflows` | P3.1 | 🔄 In Progress | — |
+| **P3.2** | Summary renderer (`summary`) and GitHub Actions tuning workflows | `antigravity/gha-summary-workflows` | P3.1 | 🔄 In Progress | [#17](https://github.com/vicaya/tokio-tune/pull/17) |
 
 #### P3.1 — CI pipeline subcommands (`cargo-tokio-tune`)
 - **Deliverables:**

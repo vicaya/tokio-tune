@@ -81,7 +81,12 @@ jobs:
           # Generic target-cpu (§9.4): never enable target-cpu=native so all
           # CPU classes execute identical codegen.
           unset RUSTFLAGS
-          cargo build --release --locked \
+          if [ -f Cargo.lock ]; then
+            set -- --locked
+          else
+            set --
+          fi
+          cargo build --release "$@" \
             -p tokio-tune-ref-server \
             -p cargo-tokio-tune \
             -p tokio-tune-loadgen
