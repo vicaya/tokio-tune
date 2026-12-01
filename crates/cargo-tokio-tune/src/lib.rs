@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 //! Companion sysctl emitter, coherence checker, harness config, statistical
-//! engine, provider abstraction, 3-netns local trial runner, and tuning CLI for
-//! [`tokio_tune`] (`docs/design.md` §6, §7, §8, §10.2, §11).
+//! engine, provider abstraction, 3-netns local trial runner, GHA fan-out
+//! pipeline (`plan`, `explore`, `fit`, `confirm`, `emit`), and tuning CLI for
+//! [`tokio_tune`] (`docs/design.md` §6, §7, §8, §9, §10.2, §11).
 
 pub mod cli;
 pub mod harness_config;
 pub mod netns_runner;
+pub mod pipeline;
 pub mod provider;
 pub mod stats;
 pub mod sysctl;

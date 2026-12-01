@@ -1,0 +1,1157 @@
+//! Deterministic Sobol quasi-random experimental design, flat `[space.*]`
+//! knob mapping, candidate `profile.toml` materialization, per-class
+//! `[[...when]]` synthesis, and pure-Rust SHA-256 hashing (`docs/design.md`
+//! §4.1, §9, §11).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+use tokio_tune::{
+    AckFrequencyConfig, AckFrequencySetting, AutoOr, ByteExpr, ByteSize, CongestionControl,
+    CountExpr, DurationSpec, H2Config, H2Override, HostFingerprint, HostMatch, Http1Config,
+    Http1Override, Meta, Profile, QuinnConfig, QuinnOverride, RuntimeConfig, RuntimeOverride,
+    SUPPORTED_SCHEMA_VERSION, SocketConfig, SocketOverride,
+};
+
+use crate::harness_config::{KnobDomain, KnobValue, RangeDomain, SearchSpaceConfig};
+use crate::netns_runner::split_qdisc_and_sysctls;
+use crate::pipeline::PipelineError;
+
+/// Maximum Sobol dimensions supported by the built-in Joe & Kuo (2008) table.
+/// Dimensions beyond this limit generate deterministic GF(2) primitive
+/// polynomials on demand.
+const JOE_KUO_ROWS: &[(u32, u32, &[u32])] = &[
+    // d = 2..=48 from Joe & Kuo (2008) `new-joe-kuo-6.21201`.
+    (1, 0, &[1]),
+    (2, 1, &[1, 3]),
+    (3, 1, &[1, 3, 1]),
+    (3, 2, &[1, 1, 1]),
+    (4, 1, &[1, 1, 3, 3]),
+    (4, 4, &[1, 3, 5, 13]),
+    (5, 2, &[1, 1, 5, 5, 17]),
+    (5, 4, &[1, 1, 5, 5, 5]),
+    (5, 7, &[1, 1, 7, 11, 19]),
+    (5, 11, &[1, 1, 5, 1, 1]),
+    (5, 13, &[1, 1, 1, 3, 11]),
+    (5, 14, &[1, 3, 5, 5, 31]),
+    (6, 1, &[1, 3, 3, 9, 7, 49]),
+    (6, 13, &[1, 1, 1, 15, 21, 21]),
+    (6, 16, &[1, 3, 1, 13, 27, 49]),
+    (6, 19, &[1, 1, 1, 15, 7, 5]),
+    (6, 22, &[1, 3, 1, 15, 13, 25]),
+    (6, 25, &[1, 1, 5, 5, 19, 61]),
+    (7, 1, &[1, 3, 7, 11, 23, 15, 103]),
+    (7, 4, &[1, 3, 7, 13, 13, 15, 69]),
+    (7, 7, &[1, 1, 3, 13, 7, 35, 63]),
+    (7, 8, &[1, 3, 5, 9, 1, 25, 53]),
+    (7, 14, &[1, 3, 1, 13, 9, 35, 107]),
+    (7, 19, &[1, 3, 1, 5, 27, 61, 31]),
+    (7, 21, &[1, 1, 5, 11, 19, 41, 61]),
+    (7, 28, &[1, 3, 5, 3, 3, 13, 69]),
+    (7, 31, &[1, 1, 7, 13, 1, 19, 1]),
+    (7, 32, &[1, 3, 7, 5, 13, 41, 59]),
+    (7, 37, &[1, 1, 3, 9, 25, 29, 41]),
+    (7, 41, &[1, 3, 5, 13, 23, 1, 55]),
+    (7, 42, &[1, 3, 7, 3, 13, 59, 17]),
+    (7, 50, &[1, 1, 5, 13, 17, 15, 127]),
+    (7, 55, &[1, 3, 1, 9, 27, 45, 59]),
+    (7, 56, &[1, 1, 7, 5, 19, 19, 95]),
+    (7, 59, &[1, 1, 5, 1, 15, 25, 103]),
+    (7, 62, &[1, 3, 5, 15, 23, 53, 83]),
+    (8, 14, &[1, 1, 1, 9, 23, 37, 97, 97]),
+    (8, 21, &[1, 3, 7, 9, 31, 29, 17, 135]),
+    (8, 22, &[1, 1, 7, 3, 29, 51, 47, 165]),
+    (8, 38, &[1, 3, 1, 9, 5, 21, 119, 255]),
+    (8, 47, &[1, 1, 3, 15, 15, 19, 55, 191]),
+    (8, 49, &[1, 3, 5, 15, 21, 17, 43, 145]),
+    (8, 50, &[1, 3, 5, 15, 15, 13, 113, 117]),
+    (8, 52, &[1, 1, 5, 9, 29, 39, 123, 213]),
+    (8, 56, &[1, 3, 3, 11, 27, 53, 99, 129]),
+    (8, 67, &[1, 3, 7, 9, 21, 59, 63, 11]),
+    (8, 70, &[1, 1, 3, 1, 17, 55, 107, 199]),
+];
+
+/// Deterministic 32-bit Sobol quasi-random sequence generator (Gray-code order
+/// with optional XOR digital shift seeded by `seed`).
+#[derive(Debug, Clone)]
+pub struct SobolGenerator {
+    directions: Vec<[u32; 32]>,
+    shifts: Vec<u32>,
+    state: Vec<u32>,
+    index: u32,
+}
+
+impl SobolGenerator {
+    /// Construct a new Sobol generator for `dims` dimensions (`dims >= 1`).
+    ///
+    /// `seed == 0` yields the canonical unshifted Sobol sequence; non-zero
+    /// `seed` applies a deterministic SplitMix64 XOR digital shift per
+    /// dimension while preserving net stratification properties.
+    pub fn new(dims: usize, seed: u64) -> Result<Self, PipelineError> {
+        if dims == 0 {
+            return Err(PipelineError::InvalidInput {
+                field: "space".to_owned(),
+                reason: "Sobol generator requires at least 1 search dimension".to_owned(),
+            });
+        }
+        let mut directions = Vec::with_capacity(dims);
+        // Dimension 0: van der Corput radical inverse in base 2.
+        let mut v0 = [0u32; 32];
+        for (bit, slot) in v0.iter_mut().enumerate() {
+            *slot = 1u32 << (31 - bit);
+        }
+        directions.push(v0);
+
+        let mut extra_poly_iter = ExtraPrimitivePolys::new();
+        for dim in 1..dims {
+            let mut v = [0u32; 32];
+            let (s, a, m_init): (usize, u32, Vec<u32>) = if dim - 1 < JOE_KUO_ROWS.len() {
+                let (s, a, m) = JOE_KUO_ROWS[dim - 1];
+                (s as usize, a, m.to_vec())
+            } else {
+                let (s, a) = extra_poly_iter.next_poly();
+                let m = vec![1u32; s];
+                (s, a, m)
+            };
+            for i in 0..s {
+                v[i] = m_init[i] << (31 - i);
+            }
+            for i in s..32 {
+                let mut val = v[i - s] ^ (v[i - s] >> s);
+                for k in 1..s {
+                    if ((a >> (s - 1 - k)) & 1) != 0 {
+                        val ^= v[i - k];
+                    }
+                }
+                v[i] = val;
+            }
+            directions.push(v);
+        }
+
+        let mut shifts = vec![0u32; dims];
+        if seed != 0 {
+            let mut rng = seed;
+            for shift in &mut shifts {
+                *shift = (splitmix64(&mut rng) >> 32) as u32;
+            }
+        }
+
+        Ok(Self {
+            directions,
+            shifts,
+            state: vec![0u32; dims],
+            index: 0,
+        })
+    }
+
+    /// Emit the next `dims`-dimensional point with coordinates in `[0.0, 1.0)`.
+    pub fn next_point(&mut self) -> Vec<f64> {
+        let mut point = Vec::with_capacity(self.directions.len());
+        if self.index == 0 {
+            for &shift in &self.shifts {
+                point.push(f64::from(shift) / 4_294_967_296.0);
+            }
+        } else {
+            let c = (self.index - 1).trailing_ones() as usize;
+            let bit = c.min(31);
+            for d in 0..self.directions.len() {
+                self.state[d] ^= self.directions[d][bit];
+                let shifted = self.state[d] ^ self.shifts[d];
+                point.push(f64::from(shifted) / 4_294_967_296.0);
+            }
+        }
+        self.index = self.index.saturating_add(1);
+        point
+    }
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Generates primitive polynomials over GF(2) of degree >= 9 when a search
+/// space has more than 48 simultaneous dimensions.
+struct ExtraPrimitivePolys {
+    degree: usize,
+    a: u32,
+}
+
+impl ExtraPrimitivePolys {
+    const fn new() -> Self {
+        Self { degree: 9, a: 1 }
+    }
+
+    fn next_poly(&mut self) -> (usize, u32) {
+        loop {
+            let max_a = 1u32 << (self.degree - 1);
+            while self.a < max_a {
+                let candidate_a = self.a;
+                self.a += 1;
+                if is_primitive_gf2(self.degree, candidate_a) {
+                    return (self.degree, candidate_a);
+                }
+            }
+            self.degree += 1;
+            self.a = 1;
+        }
+    }
+}
+
+fn is_primitive_gf2(degree: usize, a: u32) -> bool {
+    let poly = (1u32 << degree) | (a << 1) | 1;
+    let period = (1u32 << degree) - 1;
+    let mut x = 1u32;
+    for k in 1..=period {
+        x <<= 1;
+        if (x & (1u32 << degree)) != 0 {
+            x ^= poly;
+        }
+        if k < period && x == 1 {
+            return false;
+        }
+    }
+    x == 1
+}
+
+/// One flattened searchable knob dimension in canonical order.
+#[derive(Debug, Clone)]
+pub struct SearchDimension {
+    /// Canonical flat key (e.g. `"tokio.main.event_interval"` or `"sysctl.net.ipv4.tcp_notsent_lowat"`).
+    pub key: String,
+    /// Configured domain (categorical choices or numeric range).
+    pub domain: KnobDomain,
+}
+
+/// Flatten `[space.*]` into a deterministic ordered list of searchable
+/// dimensions across `tokio`, `quinn`, `h2`, `http1`, `socket`, and `sysctl`.
+#[must_use]
+pub fn flatten_search_space(space: &SearchSpaceConfig) -> Vec<SearchDimension> {
+    let mut dims = Vec::new();
+    let mut push_sectioned =
+        |prefix: &str, sections: &BTreeMap<String, BTreeMap<String, KnobDomain>>| {
+            for (section, knobs) in sections {
+                for (knob, domain) in knobs {
+                    dims.push(SearchDimension {
+                        key: format!("{prefix}.{section}.{knob}"),
+                        domain: domain.clone(),
+                    });
+                }
+            }
+        };
+    push_sectioned("tokio", &space.tokio);
+    push_sectioned("quinn", &space.quinn);
+    push_sectioned("h2", &space.h2);
+    push_sectioned("http1", &space.http1);
+    push_sectioned("socket", &space.socket);
+    for (key, domain) in &space.sysctl {
+        dims.push(SearchDimension {
+            key: format!("sysctl.{key}"),
+            domain: domain.clone(),
+        });
+    }
+    dims
+}
+
+/// Map a Sobol coordinate `u in [0.0, 1.0)` onto a concrete [`KnobValue`] for
+/// `dim`.
+#[must_use]
+pub fn map_unit_to_knob(dim: &SearchDimension, u: f64) -> KnobValue {
+    let u = u.clamp(0.0, 1.0 - f64::EPSILON);
+    match &dim.domain {
+        KnobDomain::Categorical(choices) => {
+            let idx = ((u * (choices.len() as f64)).floor() as usize).min(choices.len() - 1);
+            choices[idx].clone()
+        }
+        KnobDomain::Range(range) => map_unit_to_range(&dim.key, range, u),
+    }
+}
+
+fn map_unit_to_range(key: &str, range: &RangeDomain, u: f64) -> KnobValue {
+    let [lo, hi] = range.range;
+    let raw = if range.log {
+        (lo.ln() + u * (hi.ln() - lo.ln())).exp()
+    } else {
+        lo + u * (hi - lo)
+    };
+    let quantized = if let Some(step) = range.step {
+        let steps = ((raw - lo) / step).round();
+        (lo + steps * step).clamp(lo, hi)
+    } else {
+        raw.clamp(lo, hi)
+    };
+
+    if is_integer_knob(key, range) {
+        let lo_i = lo.ceil() as i64;
+        let hi_i = hi.floor() as i64;
+        let rounded = quantized.round() as i64;
+        KnobValue::Int(if lo_i <= hi_i {
+            rounded.clamp(lo_i, hi_i)
+        } else {
+            rounded
+        })
+    } else {
+        // Keep clean finite decimal precision without float representation noise.
+        KnobValue::Float((quantized * 1_000_000.0).round() / 1_000_000.0)
+    }
+}
+
+fn is_integer_knob(key: &str, range: &RangeDomain) -> bool {
+    let is_int_bounds = range.range[0].fract() == 0.0
+        && range.range[1].fract() == 0.0
+        && range.step.is_none_or(|s| s.fract() == 0.0);
+    if key.starts_with("sysctl.") {
+        return true;
+    }
+    let leaf = key.rsplit('.').next().unwrap_or(key);
+    let known_int_leaf = matches!(
+        leaf,
+        "worker_threads"
+            | "max_blocking_threads"
+            | "event_interval"
+            | "global_queue_interval"
+            | "max_io_events_per_tick"
+            | "endpoints"
+            | "max_concurrent_bidi_streams"
+            | "initial_mtu"
+            | "max_concurrent_streams"
+            | "max_frame_size"
+            | "max_buf_size"
+            | "recv_buffer"
+            | "send_buffer"
+            | "receive_window"
+            | "stream_receive_window"
+            | "send_window"
+            | "initial_stream_window"
+            | "initial_connection_window"
+    );
+    known_int_leaf || is_int_bounds
+}
+
+/// Generate up to `num_points` distinct deterministic Sobol candidate knob
+/// assignments across `[space.*]`.
+///
+/// Deduplicates colliding points when discrete categorical spaces have fewer
+/// unique combinations than `num_points`, capping draw attempts cleanly so
+/// finite discrete spaces terminate deterministically.
+pub fn sample_sobol_design(
+    space: &SearchSpaceConfig,
+    num_points: usize,
+    seed: u64,
+) -> Result<Vec<BTreeMap<String, KnobValue>>, PipelineError> {
+    if num_points == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: "points".to_owned(),
+            reason: "number of Sobol design points must be >= 1".to_owned(),
+        });
+    }
+    let dims = flatten_search_space(space);
+    if dims.is_empty() {
+        return Err(PipelineError::InvalidInput {
+            field: "space".to_owned(),
+            reason: "tune mode requires at least one searchable knob under `[space.*]`".to_owned(),
+        });
+    }
+
+    let mut sobol = SobolGenerator::new(dims.len(), seed)?;
+    let mut results = Vec::with_capacity(num_points);
+    let mut seen = BTreeSet::new();
+    // Skip index 0 (the all-zero origin) when unshifted only if desired?
+    // Keeping index 0 includes the exact lower corner while preserving full
+    // power-of-two dyadic stratification; draw up to max_draws to deduplicate
+    // finite categorical spaces cleanly.
+    let max_draws = (num_points.saturating_mul(8)).max(64);
+    for _ in 0..max_draws {
+        if results.len() >= num_points {
+            break;
+        }
+        let pt = sobol.next_point();
+        let mut assignment = BTreeMap::new();
+        for (dim, &u) in dims.iter().zip(pt.iter()) {
+            assignment.insert(dim.key.clone(), map_unit_to_knob(dim, u));
+        }
+        let fingerprint =
+            serde_json::to_string(&assignment).map_err(|e| PipelineError::InvalidInput {
+                field: "knobs".to_owned(),
+                reason: e.to_string(),
+            })?;
+        if seen.insert(fingerprint) {
+            results.push(assignment);
+        }
+    }
+    Ok(results)
+}
+
+/// Materialized candidate ready for trial execution (validated `profile.toml`,
+/// separated candidate sysctls, and optional explicit endpoint qdisc).
+#[derive(Debug, Clone)]
+pub struct MaterializedCandidate {
+    /// Validated Schema v2 profile with all non-sysctl candidate knobs applied.
+    pub profile: Profile,
+    /// Candidate sysctls excluding `net.core.default_qdisc`.
+    pub sysctls: BTreeMap<String, String>,
+    /// Optional explicit endpoint qdisc extracted from `sysctl.net.core.default_qdisc`.
+    pub qdisc: Option<String>,
+}
+
+/// Apply a flat map of candidate knobs (`tokio.<sec>.<knob>`, `quinn.<sec>.<knob>`,
+/// `h2.<sec>.<knob>`, `http1.<sec>.<knob>`, `socket.<sec>.<knob>`, `sysctl.<key>`)
+/// onto a clone of `base`, validating the resulting [`Profile`] and splitting
+/// `net.core.default_qdisc` out of sysctls.
+pub fn apply_knobs_to_profile(
+    base: &Profile,
+    knobs: &BTreeMap<String, KnobValue>,
+) -> Result<MaterializedCandidate, PipelineError> {
+    let mut profile = base.clone();
+    profile.schema_version = SUPPORTED_SCHEMA_VERSION;
+    let mut raw_sysctls = BTreeMap::new();
+
+    for (flat_key, value) in knobs {
+        if let Some(sys_key) = flat_key.strip_prefix("sysctl.") {
+            raw_sysctls.insert(sys_key.to_owned(), knob_to_sysctl_string(flat_key, value)?);
+            continue;
+        }
+        let parts: Vec<&str> = flat_key.splitn(3, '.').collect();
+        if parts.len() != 3 {
+            return Err(PipelineError::InvalidInput {
+                field: flat_key.clone(),
+                reason: "expected `<family>.<section>.<knob>` or `sysctl.<key>`".to_owned(),
+            });
+        }
+        let (family, section, knob) = (parts[0], parts[1], parts[2]);
+        match family {
+            "tokio" => {
+                let rt = profile.runtime.entry(section.to_owned()).or_default();
+                apply_tokio_knob(rt, flat_key, knob, value)?;
+            }
+            "quinn" => {
+                let q = profile.quinn.entry(section.to_owned()).or_default();
+                apply_quinn_knob(q, flat_key, knob, value)?;
+            }
+            "h2" => {
+                let h = profile.h2.entry(section.to_owned()).or_default();
+                apply_h2_knob(h, flat_key, knob, value)?;
+            }
+            "http1" => {
+                let h1 = profile.http1.entry(section.to_owned()).or_default();
+                apply_http1_knob(h1, flat_key, knob, value)?;
+            }
+            "socket" => {
+                let sock = profile.socket.entry(section.to_owned()).or_default();
+                apply_socket_knob(sock, flat_key, knob, value)?;
+            }
+            other => {
+                return Err(PipelineError::InvalidInput {
+                    field: flat_key.clone(),
+                    reason: format!("unknown knob family `{other}`"),
+                });
+            }
+        }
+    }
+
+    profile.validate()?;
+    let (qdisc, sysctls) = split_qdisc_and_sysctls(&raw_sysctls)?;
+    Ok(MaterializedCandidate {
+        profile,
+        sysctls,
+        qdisc,
+    })
+}
+
+fn knob_to_sysctl_string(field: &str, value: &KnobValue) -> Result<String, PipelineError> {
+    match value {
+        KnobValue::Bool(b) => Ok(if *b { "1" } else { "0" }.to_owned()),
+        KnobValue::Int(i) => Ok(i.to_string()),
+        KnobValue::Float(f) if f.is_finite() => Ok(f.to_string()),
+        KnobValue::String(s) => Ok(s.trim().to_owned()),
+        _ => Err(PipelineError::InvalidInput {
+            field: field.to_owned(),
+            reason: "sysctl value must be scalar (int, bool, or string)".to_owned(),
+        }),
+    }
+}
+
+fn knob_as_bool(field: &str, v: &KnobValue) -> Result<bool, PipelineError> {
+    match v {
+        KnobValue::Bool(b) => Ok(*b),
+        _ => Err(PipelineError::InvalidInput {
+            field: field.to_owned(),
+            reason: format!("expected boolean value, got {v:?}"),
+        }),
+    }
+}
+
+fn knob_as_u64(field: &str, v: &KnobValue) -> Result<u64, PipelineError> {
+    match v {
+        KnobValue::Int(i) if *i >= 0 => Ok(*i as u64),
+        _ => Err(PipelineError::InvalidInput {
+            field: field.to_owned(),
+            reason: format!("expected non-negative integer, got {v:?}"),
+        }),
+    }
+}
+
+fn knob_as_u32(field: &str, v: &KnobValue) -> Result<u32, PipelineError> {
+    let val = knob_as_u64(field, v)?;
+    u32::try_from(val).map_err(|_| PipelineError::InvalidInput {
+        field: field.to_owned(),
+        reason: format!("integer {val} overflows u32"),
+    })
+}
+
+fn knob_as_u16(field: &str, v: &KnobValue) -> Result<u16, PipelineError> {
+    let val = knob_as_u64(field, v)?;
+    u16::try_from(val).map_err(|_| PipelineError::InvalidInput {
+        field: field.to_owned(),
+        reason: format!("integer {val} overflows u16"),
+    })
+}
+
+fn knob_as_usize(field: &str, v: &KnobValue) -> Result<usize, PipelineError> {
+    let val = knob_as_u64(field, v)?;
+    usize::try_from(val).map_err(|_| PipelineError::InvalidInput {
+        field: field.to_owned(),
+        reason: format!("integer {val} overflows usize"),
+    })
+}
+
+fn knob_as_count_expr(field: &str, v: &KnobValue) -> Result<CountExpr, PipelineError> {
+    match v {
+        KnobValue::Int(i) if *i > 0 => CountExpr::from_str(&i.to_string()),
+        KnobValue::String(s) => CountExpr::from_str(s),
+        _ => {
+            return Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!("expected count expression string or positive int, got {v:?}"),
+            });
+        }
+    }
+    .map_err(|e| PipelineError::InvalidInput {
+        field: field.to_owned(),
+        reason: e.to_string(),
+    })
+}
+
+fn knob_as_byte_expr(field: &str, v: &KnobValue) -> Result<ByteExpr, PipelineError> {
+    match v {
+        KnobValue::Int(i) if *i >= 0 => ByteExpr::from_str(&i.to_string()),
+        KnobValue::String(s) => ByteExpr::from_str(s),
+        _ => {
+            return Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!("expected byte expression string or integer, got {v:?}"),
+            });
+        }
+    }
+    .map_err(|e| PipelineError::InvalidInput {
+        field: field.to_owned(),
+        reason: e.to_string(),
+    })
+}
+
+fn knob_as_byte_size(field: &str, v: &KnobValue) -> Result<ByteSize, PipelineError> {
+    match v {
+        KnobValue::Int(i) if *i >= 0 => Ok(ByteSize::from_bytes(*i as u64)),
+        KnobValue::String(s) => ByteSize::from_str(s).map_err(|e| PipelineError::InvalidInput {
+            field: field.to_owned(),
+            reason: e.to_string(),
+        }),
+        _ => Err(PipelineError::InvalidInput {
+            field: field.to_owned(),
+            reason: format!("expected byte size string or non-negative int, got {v:?}"),
+        }),
+    }
+}
+
+fn knob_as_duration(field: &str, v: &KnobValue) -> Result<DurationSpec, PipelineError> {
+    match v {
+        KnobValue::String(s) => {
+            DurationSpec::from_str(s).map_err(|e| PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: e.to_string(),
+            })
+        }
+        _ => Err(PipelineError::InvalidInput {
+            field: field.to_owned(),
+            reason: format!("expected duration string (e.g. \"25ms\"), got {v:?}"),
+        }),
+    }
+}
+
+fn knob_as_auto_u32(field: &str, v: &KnobValue) -> Result<AutoOr<u32>, PipelineError> {
+    match v {
+        KnobValue::String(s) if s.trim().eq_ignore_ascii_case("auto") => Ok(AutoOr::Auto),
+        KnobValue::Int(_) => Ok(AutoOr::Value(knob_as_u32(field, v)?)),
+        _ => Err(PipelineError::InvalidInput {
+            field: field.to_owned(),
+            reason: format!("expected `\"auto\"` or u32 integer, got {v:?}"),
+        }),
+    }
+}
+
+fn knob_as_congestion(field: &str, v: &KnobValue) -> Result<CongestionControl, PipelineError> {
+    match v {
+        KnobValue::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "cubic" => Ok(CongestionControl::Cubic),
+            "new_reno" | "newreno" => Ok(CongestionControl::NewReno),
+            "bbr" => Ok(CongestionControl::Bbr),
+            other => Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!("unknown QUIC congestion controller `{other}`"),
+            }),
+        },
+        _ => Err(PipelineError::InvalidInput {
+            field: field.to_owned(),
+            reason: format!("expected congestion control string, got {v:?}"),
+        }),
+    }
+}
+
+fn knob_as_ack_frequency(field: &str, v: &KnobValue) -> Result<AckFrequencySetting, PipelineError> {
+    match v {
+        KnobValue::String(s) if s.trim().eq_ignore_ascii_case("off") => {
+            Ok(AckFrequencySetting::Off)
+        }
+        KnobValue::Table(map) => {
+            let threshold_val =
+                map.get("ack_eliciting_threshold")
+                    .ok_or_else(|| PipelineError::InvalidInput {
+                        field: format!("{field}.ack_eliciting_threshold"),
+                        reason: "missing `ack_eliciting_threshold`".to_owned(),
+                    })?;
+            let delay_val =
+                map.get("max_ack_delay")
+                    .ok_or_else(|| PipelineError::InvalidInput {
+                        field: format!("{field}.max_ack_delay"),
+                        reason: "missing `max_ack_delay`".to_owned(),
+                    })?;
+            Ok(AckFrequencySetting::Enabled(AckFrequencyConfig {
+                ack_eliciting_threshold: knob_as_u32(
+                    &format!("{field}.ack_eliciting_threshold"),
+                    threshold_val,
+                )?,
+                max_ack_delay: knob_as_duration(&format!("{field}.max_ack_delay"), delay_val)?,
+            }))
+        }
+        _ => Err(PipelineError::InvalidInput {
+            field: field.to_owned(),
+            reason: format!(
+                "expected `\"off\"` or `{{ ack_eliciting_threshold, max_ack_delay }}`, got {v:?}"
+            ),
+        }),
+    }
+}
+
+fn apply_tokio_knob(
+    rt: &mut RuntimeConfig,
+    field: &str,
+    knob: &str,
+    value: &KnobValue,
+) -> Result<(), PipelineError> {
+    match knob {
+        "worker_threads" => rt.worker_threads = Some(knob_as_count_expr(field, value)?),
+        "max_blocking_threads" => rt.max_blocking_threads = Some(knob_as_usize(field, value)?),
+        "event_interval" => rt.event_interval = Some(knob_as_u32(field, value)?),
+        "global_queue_interval" => rt.global_queue_interval = Some(knob_as_auto_u32(field, value)?),
+        "max_io_events_per_tick" => rt.max_io_events_per_tick = Some(knob_as_usize(field, value)?),
+        "disable_lifo_slot" => rt.disable_lifo_slot = Some(knob_as_bool(field, value)?),
+        other => {
+            return Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!("unknown tokio runtime knob `{other}`"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn apply_quinn_knob(
+    q: &mut QuinnConfig,
+    field: &str,
+    knob: &str,
+    value: &KnobValue,
+) -> Result<(), PipelineError> {
+    match knob {
+        "congestion" => q.congestion = Some(knob_as_congestion(field, value)?),
+        "initial_rtt" => q.initial_rtt = Some(knob_as_duration(field, value)?),
+        "receive_window" => q.receive_window = Some(knob_as_byte_expr(field, value)?),
+        "stream_receive_window" => q.stream_receive_window = Some(knob_as_byte_expr(field, value)?),
+        "send_window" => q.send_window = Some(knob_as_byte_expr(field, value)?),
+        "max_concurrent_bidi_streams" => {
+            q.max_concurrent_bidi_streams = Some(knob_as_u32(field, value)?);
+        }
+        "initial_mtu" => q.initial_mtu = Some(knob_as_u16(field, value)?),
+        "mtu_discovery" => q.mtu_discovery = Some(knob_as_bool(field, value)?),
+        "keep_alive_interval" => q.keep_alive_interval = Some(knob_as_duration(field, value)?),
+        "max_idle_timeout" => q.max_idle_timeout = Some(knob_as_duration(field, value)?),
+        "ack_frequency" => q.ack_frequency = Some(knob_as_ack_frequency(field, value)?),
+        "endpoints" => q.endpoints = Some(knob_as_usize(field, value)?),
+        other => {
+            return Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!("unknown quinn knob `{other}`"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn apply_h2_knob(
+    h: &mut H2Config,
+    field: &str,
+    knob: &str,
+    value: &KnobValue,
+) -> Result<(), PipelineError> {
+    match knob {
+        "tcp_nodelay" => h.tcp_nodelay = Some(knob_as_bool(field, value)?),
+        "adaptive_window" => h.adaptive_window = Some(knob_as_bool(field, value)?),
+        "initial_stream_window" => h.initial_stream_window = Some(knob_as_byte_expr(field, value)?),
+        "initial_connection_window" => {
+            h.initial_connection_window = Some(knob_as_byte_expr(field, value)?);
+        }
+        "max_concurrent_streams" => h.max_concurrent_streams = Some(knob_as_u32(field, value)?),
+        "max_frame_size" => h.max_frame_size = Some(knob_as_byte_size(field, value)?),
+        "keepalive_interval" => h.keepalive_interval = Some(knob_as_duration(field, value)?),
+        other => {
+            return Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!("unknown h2 knob `{other}`"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn apply_http1_knob(
+    h1: &mut Http1Config,
+    field: &str,
+    knob: &str,
+    value: &KnobValue,
+) -> Result<(), PipelineError> {
+    match knob {
+        "tcp_nodelay" => h1.tcp_nodelay = Some(knob_as_bool(field, value)?),
+        "max_buf_size" => h1.max_buf_size = Some(knob_as_byte_size(field, value)?),
+        other => {
+            return Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!("unknown http1 knob `{other}`"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn apply_socket_knob(
+    sock: &mut SocketConfig,
+    field: &str,
+    knob: &str,
+    value: &KnobValue,
+) -> Result<(), PipelineError> {
+    match knob {
+        "recv_buffer" => sock.recv_buffer = Some(knob_as_byte_expr(field, value)?),
+        "send_buffer" => sock.send_buffer = Some(knob_as_byte_expr(field, value)?),
+        "reuse_port" => sock.reuse_port = Some(knob_as_bool(field, value)?),
+        "tcp_nodelay" => sock.tcp_nodelay = Some(knob_as_bool(field, value)?),
+        other => {
+            return Err(PipelineError::InvalidInput {
+                field: field.to_owned(),
+                reason: format!("unknown socket knob `{other}`"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Build an exact full-class [`HostMatch`] predicate (`{vendor, model, vCPU, arch}`)
+/// from a measured [`HostFingerprint`] so `[[...when]]` overrides never silently
+/// extrapolate across distinct CPU models or vCPU counts (§9.2).
+#[must_use]
+pub fn exact_host_match_for_fingerprint(fp: &HostFingerprint) -> HostMatch {
+    HostMatch {
+        cpu_vendor: fp.cpu_vendor.clone(),
+        cpu_model: fp
+            .cpu_model
+            .as_deref()
+            .map(|m| format!("^{}$", escape_regex_literal(m))),
+        arch: Some(fp.arch.clone()),
+        cpus: Some(fp.cpus),
+        l3_cache: None,
+        kernel: None,
+        numa_nodes: None,
+    }
+}
+
+fn escape_regex_literal(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Synthesize a validated Schema v2 [`Profile`] from a base profile, optional
+/// shared/global knobs, and per-host-class adopted knob maps.
+///
+/// Knobs identical across all adopted classes (or adopted when only one class
+/// adopted) are emitted into the base section; class-specific differences are
+/// emitted into exact full-class `[[<family>.<section>.when]]` blocks matching
+/// `{cpu_vendor, cpu_model, arch, cpus}`.
+pub fn synthesize_emitted_profile(
+    base: &Profile,
+    adopted_by_class: &BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)>,
+    meta: Meta,
+) -> Result<Profile, PipelineError> {
+    let mut profile = base.clone();
+    profile.schema_version = SUPPORTED_SCHEMA_VERSION;
+    profile.meta = Some(meta);
+
+    if adopted_by_class.is_empty() {
+        profile.validate()?;
+        return Ok(profile);
+    }
+
+    // Extract non-sysctl knobs per adopted class.
+    let mut class_profile_knobs: BTreeMap<&str, (&HostFingerprint, BTreeMap<String, KnobValue>)> =
+        BTreeMap::new();
+    let mut all_keys = BTreeSet::new();
+    for (class_id, (fp, knobs)) in adopted_by_class {
+        let filtered: BTreeMap<String, KnobValue> = knobs
+            .iter()
+            .filter(|(k, _)| !k.starts_with("sysctl."))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for k in filtered.keys() {
+            all_keys.insert(k.clone());
+        }
+        class_profile_knobs.insert(class_id.as_str(), (fp, filtered));
+    }
+
+    // Any knob with an identical value across ALL adopted classes goes into
+    // the base profile; divergent knobs go into exact per-class `[[...when]]`
+    // blocks so no class silently receives another class's tuning.
+    let mut shared_knobs = BTreeMap::new();
+    let mut divergent_keys = BTreeSet::new();
+    for key in &all_keys {
+        let mut unique_json = BTreeSet::new();
+        let mut sample_val: Option<&KnobValue> = None;
+        let mut present_in_all = true;
+        for (_, knobs) in class_profile_knobs.values() {
+            if let Some(v) = knobs.get(key) {
+                let encoded = serde_json::to_string(v).unwrap_or_default();
+                unique_json.insert(encoded);
+                sample_val = Some(v);
+            } else {
+                present_in_all = false;
+            }
+        }
+        if present_in_all
+            && unique_json.len() == 1
+            && let Some(val) = sample_val
+        {
+            shared_knobs.insert(key.clone(), val.clone());
+        } else {
+            divergent_keys.insert(key.clone());
+        }
+    }
+
+    // Apply shared knobs onto base profile.
+    if !shared_knobs.is_empty() {
+        let mat = apply_knobs_to_profile(&profile, &shared_knobs)?;
+        profile = mat.profile;
+    }
+
+    // Emit per-class `[[...when]]` overrides for divergent knobs.
+    if !divergent_keys.is_empty() {
+        for (fp, knobs) in class_profile_knobs.values() {
+            let class_diff: BTreeMap<String, KnobValue> = knobs
+                .iter()
+                .filter(|(k, _)| divergent_keys.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if class_diff.is_empty() {
+                continue;
+            }
+            let host_match = exact_host_match_for_fingerprint(fp);
+            append_when_overrides(&mut profile, &host_match, &class_diff)?;
+        }
+    }
+
+    profile.validate()?;
+    Ok(profile)
+}
+
+fn append_when_overrides(
+    profile: &mut Profile,
+    host_match: &HostMatch,
+    knobs: &BTreeMap<String, KnobValue>,
+) -> Result<(), PipelineError> {
+    // Group divergent knobs by (family, section) so each section gets at most
+    // one `[[<family>.<section>.when]]` entry per host class.
+    type SectionKnobs<'a> = BTreeMap<(&'a str, &'a str), Vec<(&'a str, &'a str, &'a KnobValue)>>;
+    let mut by_section: SectionKnobs<'_> = BTreeMap::new();
+    for (flat_key, val) in knobs {
+        let parts: Vec<&str> = flat_key.splitn(3, '.').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        by_section.entry((parts[0], parts[1])).or_default().push((
+            flat_key.as_str(),
+            parts[2],
+            val,
+        ));
+    }
+
+    for ((family, section), items) in by_section {
+        match family {
+            "tokio" => {
+                let mut tmp = RuntimeConfig::default();
+                for (flat, knob, val) in items {
+                    apply_tokio_knob(&mut tmp, flat, knob, val)?;
+                }
+                let rt = profile.runtime.entry(section.to_owned()).or_default();
+                rt.when.push(RuntimeOverride {
+                    host_match: host_match.clone(),
+                    flavor: tmp.flavor,
+                    worker_threads: tmp.worker_threads,
+                    max_blocking_threads: tmp.max_blocking_threads,
+                    event_interval: tmp.event_interval,
+                    global_queue_interval: tmp.global_queue_interval,
+                    max_io_events_per_tick: tmp.max_io_events_per_tick,
+                    disable_lifo_slot: tmp.disable_lifo_slot,
+                });
+            }
+            "quinn" => {
+                let mut tmp = QuinnConfig::default();
+                for (flat, knob, val) in items {
+                    apply_quinn_knob(&mut tmp, flat, knob, val)?;
+                }
+                let q = profile.quinn.entry(section.to_owned()).or_default();
+                q.when.push(QuinnOverride {
+                    host_match: host_match.clone(),
+                    socket: tmp.socket,
+                    endpoints: tmp.endpoints,
+                    congestion: tmp.congestion,
+                    initial_rtt: tmp.initial_rtt,
+                    receive_window: tmp.receive_window,
+                    stream_receive_window: tmp.stream_receive_window,
+                    send_window: tmp.send_window,
+                    max_concurrent_bidi_streams: tmp.max_concurrent_bidi_streams,
+                    initial_mtu: tmp.initial_mtu,
+                    mtu_discovery: tmp.mtu_discovery,
+                    keep_alive_interval: tmp.keep_alive_interval,
+                    max_idle_timeout: tmp.max_idle_timeout,
+                    ack_frequency: tmp.ack_frequency,
+                });
+            }
+            "h2" => {
+                let mut tmp = H2Config::default();
+                for (flat, knob, val) in items {
+                    apply_h2_knob(&mut tmp, flat, knob, val)?;
+                }
+                let h = profile.h2.entry(section.to_owned()).or_default();
+                h.when.push(H2Override {
+                    host_match: host_match.clone(),
+                    tcp_nodelay: tmp.tcp_nodelay,
+                    adaptive_window: tmp.adaptive_window,
+                    initial_stream_window: tmp.initial_stream_window,
+                    initial_connection_window: tmp.initial_connection_window,
+                    max_concurrent_streams: tmp.max_concurrent_streams,
+                    max_frame_size: tmp.max_frame_size,
+                    keepalive_interval: tmp.keepalive_interval,
+                });
+            }
+            "http1" => {
+                let mut tmp = Http1Config::default();
+                for (flat, knob, val) in items {
+                    apply_http1_knob(&mut tmp, flat, knob, val)?;
+                }
+                let h1 = profile.http1.entry(section.to_owned()).or_default();
+                h1.when.push(Http1Override {
+                    host_match: host_match.clone(),
+                    tcp_nodelay: tmp.tcp_nodelay,
+                    max_buf_size: tmp.max_buf_size,
+                });
+            }
+            "socket" => {
+                let mut tmp = SocketConfig::default();
+                for (flat, knob, val) in items {
+                    apply_socket_knob(&mut tmp, flat, knob, val)?;
+                }
+                let sock = profile.socket.entry(section.to_owned()).or_default();
+                sock.when.push(SocketOverride {
+                    host_match: host_match.clone(),
+                    recv_buffer: tmp.recv_buffer,
+                    send_buffer: tmp.send_buffer,
+                    reuse_port: tmp.reuse_port,
+                    tcp_nodelay: tmp.tcp_nodelay,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Pure-Rust FIPS 180-4 SHA-256 (zero dependencies, `#![forbid(unsafe_code)]`)
+// ============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Compute the lowercase hex FIPS 180-4 SHA-256 digest of `data`.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let base = i * 4;
+            *word = u32::from_be_bytes([
+                chunk[base],
+                chunk[base + 1],
+                chunk[base + 2],
+                chunk[base + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
+}

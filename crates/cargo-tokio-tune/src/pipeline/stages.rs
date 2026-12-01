@@ -1,0 +1,3196 @@
+//! Implementations of the five GitHub Actions fan-out pipeline stages:
+//! [`build_plan`], [`run_explore`], [`run_fit`], [`run_confirm`], and
+//! [`run_emit`] (`docs/design.md` §6, §7, §9).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use semver::Version;
+use tokio_tune::{
+    Bandwidth, DurationSpec, HostFingerprint, Meta, NetworkEnvelope, Profile,
+    SUPPORTED_SCHEMA_VERSION,
+};
+use tokio_tune_probe::TransportCountersDelta;
+
+use crate::harness_config::{HarnessConfig, KnobValue, ScenarioConfig};
+use crate::netns_runner::DEFAULT_ENDPOINT_QDISC;
+use crate::pipeline::sobol::{
+    apply_knobs_to_profile, sample_sobol_design, sha256_hex, synthesize_emitted_profile,
+};
+use crate::pipeline::{
+    BASELINE_CANDIDATE_ID, COMMITTED_CANDIDATE_ID, CandidateFitScore, CandidateSpec,
+    ClassEmitReport, ClassFitSummary, ClassVerdict, CoverageGap, DEFAULT_GHA_RUNNERS,
+    DEFAULT_MIN_SHARDS_PER_CLASS, DEFAULT_TOP_K, EmitReport, ExpectedShard, FitResult, GhaMatrix,
+    MissingShard, PIPELINE_SCHEMA_VERSION, PipelineError, PipelineMode, PlanManifest,
+    RegimeEmitSummary, RejectedCandidateSummary, ScenarioEmitSummary, ShardAssignment,
+    TrialExecutor, TrialRequest, canonical_shard_id, infer_runner_arch, normalize_runner_arch,
+    validate_safe_identifier, write_regular_file_nofollow,
+};
+use crate::stats::{
+    AbOrder, CandidateEvaluation, CandidateScenarioScore, CpuRequestSample, CrossCheckPolicy,
+    GuardVerdict, KneeCalibrationConfig, KneeProbeResult, NetworkHealthInput, PairedSample,
+    PairedSummary, Regime, RegimeSchedule, TrialRecord, TrialStatus, append_trial_jsonl_to_writer,
+    calibrate_knee, evaluate_idle_cpu_guard, evaluate_latency_equivalence,
+    evaluate_network_health_guard, evaluate_overload_guard, open_trial_jsonl_append_nofollow,
+    rank_candidates, read_trials_jsonl,
+};
+use crate::sysctl::{
+    DEFAULT_EXPECTED_CONNECTIONS, DerivedOverrides, HostKernelCaps, K8sVersion, SearchedSysctls,
+    SysctlEmitOptions, SysctlPlan, VerifiedQdisc, emit_bundle, plan_sysctls,
+};
+
+// ============================================================================
+// Stage 1: `plan`
+// ============================================================================
+
+/// Options for [`build_plan`].
+#[derive(Debug, Clone)]
+pub struct PlanOptions {
+    /// Pipeline operating mode (`tune` or `verify`).
+    pub mode: PipelineMode,
+    /// Unique run identifier stamped on `plan.json` and all trial records.
+    pub run_id: String,
+    /// Number of fan-out shards (`explore` shards in `tune` mode, `confirm`
+    /// shards in `verify` mode).
+    pub shards: usize,
+    /// Optional explicit confirm shard count in `tune` mode (defaults to `shards`).
+    pub confirm_shards: Option<usize>,
+    /// Ephemeral GitHub-hosted runner labels (defaults to `ubuntu-24.04`,
+    /// `ubuntu-24.04-arm`).
+    pub runners: Vec<String>,
+    /// Number of Sobol design points to generate in `tune` mode (default
+    /// `max(shards * 4, 16)`).
+    pub points: Option<usize>,
+    /// Deterministic Sobol XOR digital-shift seed (default `0`).
+    pub seed: u64,
+    /// Base profile (`tune` mode, optional) or committed `profile.toml`
+    /// (`verify` mode, required).
+    pub profile_path: Option<PathBuf>,
+    /// Minimum distinct shards per host class before reporting a coverage gap.
+    pub min_shards_per_class: usize,
+    /// Top-K candidates per host class promoted by `fit` to `confirm`.
+    pub top_k: usize,
+}
+
+impl Default for PlanOptions {
+    fn default() -> Self {
+        Self {
+            mode: PipelineMode::Verify,
+            run_id: "local-run".to_owned(),
+            shards: 6,
+            confirm_shards: None,
+            runners: DEFAULT_GHA_RUNNERS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            points: None,
+            seed: 0,
+            profile_path: None,
+            min_shards_per_class: DEFAULT_MIN_SHARDS_PER_CLASS,
+            top_k: DEFAULT_TOP_K,
+        }
+    }
+}
+
+/// Build a deterministic [`PlanManifest`] for either `tune` mode (Sobol
+/// quasi-random design partitioned across shards so every shard carries work
+/// for all host classes) or `verify` mode (confirm-only plan targeting the
+/// committed `profile.toml` vs baseline defaults).
+pub fn build_plan(
+    harness: &HarnessConfig,
+    opts: &PlanOptions,
+) -> Result<PlanManifest, PipelineError> {
+    harness.validate()?;
+    validate_safe_identifier("run_id", &opts.run_id)?;
+    if opts.shards == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: "shards".to_owned(),
+            reason: "shards must be >= 1".to_owned(),
+        });
+    }
+    if opts.min_shards_per_class == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: "min_shards_per_class".to_owned(),
+            reason: "min_shards_per_class must be >= 1".to_owned(),
+        });
+    }
+    if opts.top_k == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: "top_k".to_owned(),
+            reason: "top_k must be >= 1".to_owned(),
+        });
+    }
+    let runners: Vec<String> = if opts.runners.is_empty() {
+        DEFAULT_GHA_RUNNERS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    } else {
+        opts.runners.clone()
+    };
+    let mut seen_runners = BTreeSet::new();
+    for runner in &runners {
+        validate_safe_identifier("runners", runner)?;
+        if !seen_runners.insert(runner.as_str()) {
+            return Err(PipelineError::InvalidInput {
+                field: "runners".to_owned(),
+                reason: format!("duplicate runner label `{runner}`"),
+            });
+        }
+    }
+
+    let scenarios = harness.scenario_names();
+    let (loaded_profile, committed_profile_sha256) = if let Some(ref p) = opts.profile_path {
+        let bytes = fs::read(p).map_err(|source| PipelineError::Io {
+            path: p.clone(),
+            source,
+        })?;
+        let text = String::from_utf8(bytes.clone()).map_err(|e| PipelineError::InvalidInput {
+            field: "profile".to_owned(),
+            reason: format!("profile {} is not valid UTF-8: {e}", p.display()),
+        })?;
+        let parsed = Profile::from_toml_str(&text)?;
+        (Some(parsed), Some(sha256_hex(&bytes)))
+    } else {
+        (None, None)
+    };
+
+    match opts.mode {
+        PipelineMode::Verify => {
+            if committed_profile_sha256.is_none() {
+                return Err(PipelineError::InvalidInput {
+                    field: "profile".to_owned(),
+                    reason: "`plan --mode verify` requires `--profile <committed profile.toml>`"
+                        .to_owned(),
+                });
+            }
+            let confirm_shard_count = opts.confirm_shards.unwrap_or(opts.shards);
+            if confirm_shard_count == 0 {
+                return Err(PipelineError::InvalidInput {
+                    field: "confirm_shards".to_owned(),
+                    reason: "confirm_shards must be >= 1".to_owned(),
+                });
+            }
+            let expected_confirm_shards =
+                build_expected_shards(confirm_shard_count, &runners, "confirm");
+            let matrix = GhaMatrix {
+                shard: (0..confirm_shard_count).collect(),
+                runner: runners.clone(),
+            };
+            let manifest = PlanManifest {
+                schema_version: PIPELINE_SCHEMA_VERSION,
+                run_id: opts.run_id.clone(),
+                mode: PipelineMode::Verify,
+                seed: 0,
+                scenarios,
+                runners,
+                matrix,
+                explore_shard_count: 0,
+                confirm_shard_count,
+                explore_shards: Vec::new(),
+                expected_explore_shards: Vec::new(),
+                expected_confirm_shards,
+                committed_profile_path: opts.profile_path.clone(),
+                committed_profile_sha256,
+                min_shards_per_class: opts.min_shards_per_class,
+                top_k: opts.top_k,
+            };
+            manifest.validate()?;
+            Ok(manifest)
+        }
+        PipelineMode::Tune => {
+            let num_points = opts.points.unwrap_or_else(|| (opts.shards * 4).max(16));
+            let design_points = sample_sobol_design(&harness.space, num_points, opts.seed)?;
+
+            // Validate every generated Sobol candidate against the base profile
+            // upfront so bad `[space.*]` values fail fast during `plan`.
+            let base_profile =
+                loaded_profile.unwrap_or_else(|| default_base_profile_for_harness(harness));
+            let mut candidates = Vec::with_capacity(design_points.len());
+            for (idx, knobs) in design_points.into_iter().enumerate() {
+                let _ = apply_knobs_to_profile(&base_profile, &knobs)?;
+                candidates.push(CandidateSpec {
+                    candidate_id: format!("cand-{idx:03}"),
+                    knobs,
+                });
+            }
+
+            let mut explore_shards: Vec<ShardAssignment> = (0..opts.shards)
+                .map(|shard| ShardAssignment {
+                    shard,
+                    candidates: Vec::new(),
+                })
+                .collect();
+            for (idx, cand) in candidates.into_iter().enumerate() {
+                explore_shards[idx % opts.shards].candidates.push(cand);
+            }
+
+            let confirm_shard_count = opts.confirm_shards.unwrap_or(opts.shards);
+            if confirm_shard_count == 0 {
+                return Err(PipelineError::InvalidInput {
+                    field: "confirm_shards".to_owned(),
+                    reason: "confirm_shards must be >= 1".to_owned(),
+                });
+            }
+            let expected_explore_shards = build_expected_shards(opts.shards, &runners, "trials");
+            let expected_confirm_shards =
+                build_expected_shards(confirm_shard_count, &runners, "confirm");
+            let matrix = GhaMatrix {
+                shard: (0..opts.shards).collect(),
+                runner: runners.clone(),
+            };
+            let manifest = PlanManifest {
+                schema_version: PIPELINE_SCHEMA_VERSION,
+                run_id: opts.run_id.clone(),
+                mode: PipelineMode::Tune,
+                seed: opts.seed,
+                scenarios,
+                runners,
+                matrix,
+                explore_shard_count: opts.shards,
+                confirm_shard_count,
+                explore_shards,
+                expected_explore_shards,
+                expected_confirm_shards,
+                committed_profile_path: opts.profile_path.clone(),
+                committed_profile_sha256,
+                min_shards_per_class: opts.min_shards_per_class,
+                top_k: opts.top_k,
+            };
+            manifest.validate()?;
+            Ok(manifest)
+        }
+    }
+}
+
+fn build_expected_shards(
+    shards: usize,
+    runners: &[String],
+    file_prefix: &str,
+) -> Vec<ExpectedShard> {
+    let mut out = Vec::with_capacity(shards * runners.len());
+    for shard in 0..shards {
+        for runner in runners {
+            let arch = infer_runner_arch(runner);
+            let shard_id = canonical_shard_id(shard, &arch);
+            let expected_file = format!("{file_prefix}-{shard}-{arch}.jsonl");
+            out.push(ExpectedShard {
+                shard,
+                runner: runner.clone(),
+                arch,
+                shard_id,
+                expected_file,
+            });
+        }
+    }
+    out
+}
+
+/// Construct a valid minimal Schema v2 base [`Profile`] with a `[network]`
+/// envelope derived from the widest configured WAN scenario (so `bdp`
+/// expressions in `[space.*]` always resolve cleanly even when no base
+/// `profile.toml` was supplied).
+#[must_use]
+pub fn default_base_profile_for_harness(harness: &HarnessConfig) -> Profile {
+    let mut max_rtt = Duration::from_millis(80);
+    let mut target_bw_bps: u64 = 1_000_000_000; // 1 Gbit/s default
+    for scen in &harness.scenarios {
+        let rtt = scen.nominal_rtt();
+        if rtt > Duration::ZERO && rtt >= max_rtt {
+            max_rtt = rtt;
+            if let Some(rate) = scen.netem.rate
+                && rate.bits_per_sec() > 0
+            {
+                target_bw_bps = rate.bits_per_sec();
+            }
+        }
+    }
+    Profile {
+        schema_version: SUPPORTED_SCHEMA_VERSION,
+        meta: None,
+        network: Some(NetworkEnvelope {
+            target_rtt: DurationSpec::new(max_rtt),
+            target_bandwidth: Bandwidth::from_bits_per_sec(target_bw_bps),
+        }),
+        runtime: BTreeMap::new(),
+        socket: BTreeMap::new(),
+        quinn: BTreeMap::new(),
+        h2: BTreeMap::new(),
+        http1: BTreeMap::new(),
+    }
+}
+
+// ============================================================================
+// Stage 2: `explore` (`tune` mode only)
+// ============================================================================
+
+/// Options for [`run_explore`].
+#[derive(Debug, Clone)]
+pub struct ExploreOptions {
+    /// 0-indexed shard assigned to this runner job.
+    pub shard: usize,
+    /// Runner architecture token (e.g. `"X64"` or `"ARM64"`).
+    pub runner_arch: String,
+    /// Optional explicit base `profile.toml` overriding `plan.committed_profile_path`.
+    pub base_profile: Option<PathBuf>,
+    /// Measurement duration per trial.
+    pub duration: Duration,
+    /// Warmup duration per trial.
+    pub warmup: Duration,
+    /// Initial probe rate for baseline knee calibration (req/s).
+    pub initial_rate_rps: f64,
+    /// Upper rate bound for baseline knee calibration (req/s).
+    pub max_rate_rps: f64,
+    /// Optional pre-calibrated baseline knee per scenario (skips live calibration
+    /// when supplied for every scenario).
+    pub fixed_knee_rps: BTreeMap<String, f64>,
+    /// Optional output JSONL path (`trials-<shard>-<arch>.jsonl`), pinned via
+    /// [`open_trial_jsonl_append_nofollow`] before executing any trials.
+    pub out_path: Option<PathBuf>,
+}
+
+impl Default for ExploreOptions {
+    fn default() -> Self {
+        Self {
+            shard: 0,
+            runner_arch: normalize_runner_arch(std::env::consts::ARCH),
+            base_profile: None,
+            duration: Duration::from_secs(10),
+            warmup: Duration::from_secs(2),
+            initial_rate_rps: 1_000.0,
+            max_rate_rps: 50_000.0,
+            fixed_knee_rps: BTreeMap::new(),
+            out_path: None,
+        }
+    }
+}
+
+/// Output of [`run_explore`].
+#[derive(Debug, Clone)]
+pub struct ExploreOutcome {
+    /// Canonical fingerprinted host class `{vendor, model, vCPU, arch}`.
+    pub host_class: String,
+    /// Full fingerprinted host metadata.
+    pub host_fingerprint: HostFingerprint,
+    /// Canonical shard identifier (`"shard-<shard>-<ARCH>"`).
+    pub shard_id: String,
+    /// Calibrated baseline knee rate (req/s) per scenario.
+    pub calibrated_knees: BTreeMap<String, f64>,
+    /// All recorded trials (baseline + candidates across scenarios × regimes).
+    pub records: Vec<TrialRecord>,
+}
+
+fn validate_stage_timing(
+    duration: Duration,
+    initial_rate_rps: f64,
+    max_rate_rps: f64,
+) -> Result<(), PipelineError> {
+    if duration.is_zero() {
+        return Err(PipelineError::InvalidInput {
+            field: "duration".to_owned(),
+            reason: "measurement duration must be > 0".to_owned(),
+        });
+    }
+    if !initial_rate_rps.is_finite() || initial_rate_rps <= 0.0 {
+        return Err(PipelineError::InvalidInput {
+            field: "initial_rate_rps".to_owned(),
+            reason: "initial_rate_rps must be finite and > 0".to_owned(),
+        });
+    }
+    if !max_rate_rps.is_finite() || max_rate_rps < initial_rate_rps {
+        return Err(PipelineError::InvalidInput {
+            field: "max_rate_rps".to_owned(),
+            reason: "max_rate_rps must be finite and >= initial_rate_rps".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Execute the `explore` stage (`tune` mode only): fingerprint host, calibrate
+/// baseline knee per scenario, execute baseline + assigned shard candidates
+/// across all fixed regimes (`idle`, `moderate`, `peak`, `overload`), and stream
+/// records to `trials-<shard>-<arch>.jsonl`.
+pub fn run_explore<E: TrialExecutor>(
+    harness: &HarnessConfig,
+    plan: &PlanManifest,
+    opts: &ExploreOptions,
+    executor: &mut E,
+) -> Result<ExploreOutcome, PipelineError> {
+    harness.validate()?;
+    plan.validate()?;
+    validate_stage_timing(opts.duration, opts.initial_rate_rps, opts.max_rate_rps)?;
+    if plan.mode != PipelineMode::Tune {
+        return Err(PipelineError::ModeViolation {
+            reason: "`explore` is only allowed in `tune` mode (verify mode skips explore and fit)"
+                .to_owned(),
+        });
+    }
+    let assignment =
+        plan.explore_shards
+            .get(opts.shard)
+            .ok_or_else(|| PipelineError::InvalidInput {
+                field: "shard".to_owned(),
+                reason: format!(
+                    "shard {} out of range (plan has {} explore shards)",
+                    opts.shard,
+                    plan.explore_shards.len()
+                ),
+            })?;
+
+    let host_fp = executor.fingerprint()?;
+    let host_class = host_fp.class_id();
+    let shard_id = canonical_shard_id(opts.shard, &opts.runner_arch);
+
+    let base_profile = load_base_profile_optional(
+        opts.base_profile
+            .as_deref()
+            .or(plan.committed_profile_path.as_deref()),
+        harness,
+    )?;
+
+    let mut pinned_out = match opts.out_path.as_ref() {
+        Some(p) => Some((p.clone(), open_trial_jsonl_append_nofollow(p)?)),
+        None => None,
+    };
+
+    let mut calibrated_knees = BTreeMap::new();
+    let mut records = Vec::new();
+    const FIXED_REGIMES: [Regime; 4] = [
+        Regime::Idle,
+        Regime::Moderate,
+        Regime::Peak,
+        Regime::Overload,
+    ];
+
+    for scen in &harness.scenarios {
+        let knee_rps = calibrate_or_use_fixed_knee(
+            harness,
+            plan,
+            scen,
+            &shard_id,
+            opts.duration,
+            opts.warmup,
+            opts.initial_rate_rps,
+            opts.max_rate_rps,
+            opts.fixed_knee_rps.get(&scen.name).copied(),
+            executor,
+        )?;
+        calibrated_knees.insert(scen.name.clone(), knee_rps);
+        let schedule = RegimeSchedule::from_baseline_knee(knee_rps)?;
+
+        // Baseline pass across all 4 fixed regimes.
+        for regime in FIXED_REGIMES {
+            let offered_rps = schedule.rate_for(regime).expect("fixed regime");
+            let req = TrialRequest {
+                run_id: plan.run_id.clone(),
+                shard_id: shard_id.clone(),
+                candidate_id: BASELINE_CANDIDATE_ID.to_owned(),
+                is_baseline: true,
+                scenario_name: scen.name.clone(),
+                regime,
+                offered_rps,
+                duration: opts.duration,
+                warmup: opts.warmup,
+                pair_index: None,
+                ab_order: None,
+                profile: None,
+                sysctls: BTreeMap::new(),
+                qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
+                knobs: BTreeMap::new(),
+            };
+            let rec = executor.execute_trial(harness, &req)?;
+            emit_record(&mut pinned_out, &mut records, rec)?;
+        }
+
+        // Assigned shard candidate passes across all 4 fixed regimes.
+        for cand in &assignment.candidates {
+            let mat = apply_knobs_to_profile(&base_profile, &cand.knobs)?;
+            let qdisc = mat
+                .qdisc
+                .unwrap_or_else(|| DEFAULT_ENDPOINT_QDISC.to_owned());
+            for regime in FIXED_REGIMES {
+                let offered_rps = schedule.rate_for(regime).expect("fixed regime");
+                let req = TrialRequest {
+                    run_id: plan.run_id.clone(),
+                    shard_id: shard_id.clone(),
+                    candidate_id: cand.candidate_id.clone(),
+                    is_baseline: false,
+                    scenario_name: scen.name.clone(),
+                    regime,
+                    offered_rps,
+                    duration: opts.duration,
+                    warmup: opts.warmup,
+                    pair_index: None,
+                    ab_order: None,
+                    profile: Some(mat.profile.clone()),
+                    sysctls: mat.sysctls.clone(),
+                    qdisc: qdisc.clone(),
+                    knobs: cand.knobs.clone(),
+                };
+                let rec = executor.execute_trial(harness, &req)?;
+                emit_record(&mut pinned_out, &mut records, rec)?;
+            }
+        }
+    }
+
+    Ok(ExploreOutcome {
+        host_class,
+        host_fingerprint: host_fp,
+        shard_id,
+        calibrated_knees,
+        records,
+    })
+}
+
+fn emit_record(
+    pinned_out: &mut Option<(PathBuf, fs::File)>,
+    records: &mut Vec<TrialRecord>,
+    rec: TrialRecord,
+) -> Result<(), PipelineError> {
+    if let Some((path, file)) = pinned_out.as_mut() {
+        append_trial_jsonl_to_writer(file, path, &rec)?;
+    }
+    records.push(rec);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calibrate_or_use_fixed_knee<E: TrialExecutor>(
+    harness: &HarnessConfig,
+    plan: &PlanManifest,
+    scen: &ScenarioConfig,
+    shard_id: &str,
+    duration: Duration,
+    warmup: Duration,
+    initial_rate_rps: f64,
+    max_rate_rps: f64,
+    fixed: Option<f64>,
+    executor: &mut E,
+) -> Result<f64, PipelineError> {
+    if let Some(rate) = fixed {
+        if !rate.is_finite() || rate <= 0.0 {
+            return Err(PipelineError::InvalidInput {
+                field: "fixed_knee_rps".to_owned(),
+                reason: format!("fixed knee rate must be finite and > 0, got {rate}"),
+            });
+        }
+        return Ok(rate);
+    }
+    let effective_p99_ns =
+        u64::try_from(harness.slo.effective_p99_for(scen).as_nanos()).unwrap_or(u64::MAX);
+    let cfg = KneeCalibrationConfig::new(
+        initial_rate_rps,
+        max_rate_rps,
+        effective_p99_ns,
+        harness.slo.max_error_rate.as_f64() / 100.0,
+    );
+    let cal = calibrate_knee(&cfg, |offered_rps| {
+        let req = TrialRequest {
+            run_id: plan.run_id.clone(),
+            shard_id: shard_id.to_owned(),
+            candidate_id: BASELINE_CANDIDATE_ID.to_owned(),
+            is_baseline: true,
+            scenario_name: scen.name.clone(),
+            regime: Regime::Knee,
+            offered_rps,
+            duration,
+            warmup,
+            pair_index: None,
+            ab_order: None,
+            profile: None,
+            sysctls: BTreeMap::new(),
+            qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
+            knobs: BTreeMap::new(),
+        };
+        let rec = executor.execute_trial(harness, &req).map_err(|e| {
+            crate::stats::StatsError::CalibrationFailed {
+                reason: e.to_string(),
+            }
+        })?;
+        Ok(KneeProbeResult {
+            offered_rps,
+            p99_ns: rec.latency.p99_ns,
+            error_rate: rec.error_rate,
+            valid: matches!(rec.status, TrialStatus::Valid),
+        })
+    })?;
+    Ok(cal.knee_rps)
+}
+
+fn load_base_profile_optional(
+    path: Option<&Path>,
+    harness: &HarnessConfig,
+) -> Result<Profile, PipelineError> {
+    if let Some(p) = path {
+        Ok(Profile::from_file(p)?)
+    } else {
+        Ok(default_base_profile_for_harness(harness))
+    }
+}
+
+fn load_and_verify_committed_profile(
+    explicit_path: Option<&Path>,
+    plan: &PlanManifest,
+) -> Result<Profile, PipelineError> {
+    let path = explicit_path
+        .or(plan.committed_profile_path.as_deref())
+        .ok_or_else(|| PipelineError::InvalidInput {
+            field: "profile".to_owned(),
+            reason: "verify mode requires committed profile.toml path".to_owned(),
+        })?;
+    let bytes = fs::read(path).map_err(|source| PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if let Some(ref expected_sha) = plan.committed_profile_sha256 {
+        let actual_sha = sha256_hex(&bytes);
+        if &actual_sha != expected_sha {
+            return Err(PipelineError::Integrity {
+                reason: format!(
+                    "committed profile {} SHA-256 mismatch (expected {expected_sha}, got {actual_sha})",
+                    path.display()
+                ),
+            });
+        }
+    }
+    let text = String::from_utf8(bytes).map_err(|e| PipelineError::InvalidInput {
+        field: "profile".to_owned(),
+        reason: format!(
+            "committed profile {} is not valid UTF-8: {e}",
+            path.display()
+        ),
+    })?;
+    Ok(Profile::from_toml_str(&text)?)
+}
+
+// ============================================================================
+// Stage 3: `fit` (`tune` mode only)
+// ============================================================================
+
+/// Options for [`run_fit`].
+#[derive(Debug, Clone, Default)]
+pub struct FitOptions {
+    /// Optional directory containing `trials-*.jsonl` artifacts after
+    /// `actions/download-artifact` (`merge-multiple: true`).
+    pub trials_dir: Option<PathBuf>,
+    /// Optional explicit list of `trials-*.jsonl` files to ingest.
+    pub trials_files: Vec<PathBuf>,
+    /// Override number of top-K candidates retained per host class (defaults to `plan.top_k`).
+    pub top_k: Option<usize>,
+    /// Fail with [`PipelineError::MissingShards`] when any planned explore shard
+    /// is missing (by default, missing shards are reported explicitly in
+    /// [`FitResult::missing_shards`]).
+    pub strict_shards: bool,
+    /// Optional output path for `fit.json`.
+    pub out_path: Option<PathBuf>,
+}
+
+/// Execute the `fit` stage (`tune` mode only): ingest `trials-*.jsonl`,
+/// cross-check every planned shard against `plan.json` (never silently dropping
+/// missing shards), bucket by full host class `{vendor, model, vCPU, arch}`,
+/// rank candidates with §6.2 guards + minimax regret, and emit top-K candidates
+/// per class + global.
+pub fn run_fit(
+    harness: &HarnessConfig,
+    plan: &PlanManifest,
+    opts: &FitOptions,
+) -> Result<FitResult, PipelineError> {
+    harness.validate()?;
+    plan.validate()?;
+    if plan.mode != PipelineMode::Tune {
+        return Err(PipelineError::ModeViolation {
+            reason: "`fit` is only allowed in `tune` mode (verify mode skips explore and fit)"
+                .to_owned(),
+        });
+    }
+
+    let files = collect_jsonl_inputs(opts.trials_dir.as_deref(), &opts.trials_files, "trials-")?;
+    let (records, observed_shard_ids) = ingest_and_verify_records(&files, &plan.run_id)?;
+
+    let missing_shards =
+        cross_check_expected_shards(&plan.expected_explore_shards, &observed_shard_ids);
+    if opts.strict_shards && !missing_shards.is_empty() {
+        return Err(PipelineError::MissingShards {
+            missing: missing_shards,
+        });
+    }
+
+    // Build planned candidate knob catalog from `plan.explore_shards`.
+    let mut planned_knobs: BTreeMap<String, BTreeMap<String, KnobValue>> = BTreeMap::new();
+    for shard in &plan.explore_shards {
+        for cand in &shard.candidates {
+            planned_knobs.insert(cand.candidate_id.clone(), cand.knobs.clone());
+        }
+    }
+
+    // Bucket records strictly by full `{vendor, model, vCPU, arch}` host class.
+    let mut by_class: BTreeMap<String, Vec<&TrialRecord>> = BTreeMap::new();
+    let mut total_valid_trials = 0usize;
+    let mut total_discarded_trials = 0usize;
+    for rec in &records {
+        match rec.status {
+            TrialStatus::Valid => total_valid_trials += 1,
+            TrialStatus::Discarded { .. } => total_discarded_trials += 1,
+        }
+        by_class
+            .entry(rec.host_class.clone())
+            .or_default()
+            .push(rec);
+    }
+
+    let top_k = opts.top_k.unwrap_or(plan.top_k).max(1);
+    let scenario_lan_map: BTreeMap<&str, bool> = harness
+        .scenarios
+        .iter()
+        .map(|s| (s.name.as_str(), s.is_lan()))
+        .collect();
+
+    let mut per_class = BTreeMap::new();
+    let mut coverage_gaps = Vec::new();
+    // Collect cross-class scenario scores for global minimax ranking.
+    let mut global_cand_scores: BTreeMap<String, Vec<CandidateScenarioScore>> = BTreeMap::new();
+    let mut global_required_keys: Vec<String> = Vec::new();
+
+    for (host_class, class_records) in &by_class {
+        let mut shards_observed = BTreeSet::new();
+        let mut valid_trials = 0usize;
+        let mut discarded_trials = 0usize;
+        let representative_fp = class_records[0].host_fingerprint.clone();
+
+        // Separate baseline vs candidates among Valid records.
+        let mut baseline_by_sr: BTreeMap<(&str, Regime), Vec<&TrialRecord>> = BTreeMap::new();
+        let mut cand_by_id: BTreeMap<String, Vec<&TrialRecord>> = BTreeMap::new();
+
+        for &rec in class_records {
+            shards_observed.insert(rec.shard_id.clone());
+            if !matches!(rec.status, TrialStatus::Valid) {
+                discarded_trials += 1;
+                continue;
+            }
+            valid_trials += 1;
+            if rec.is_baseline || rec.candidate_id == BASELINE_CANDIDATE_ID {
+                baseline_by_sr
+                    .entry((rec.scenario.as_str(), rec.regime))
+                    .or_default()
+                    .push(rec);
+            } else {
+                cand_by_id
+                    .entry(rec.candidate_id.clone())
+                    .or_default()
+                    .push(rec);
+            }
+        }
+
+        if shards_observed.len() < plan.min_shards_per_class {
+            coverage_gaps.push(CoverageGap {
+                host_class: host_class.clone(),
+                observed: shards_observed.len(),
+                required: plan.min_shards_per_class,
+                message: format!(
+                    "{host_class}: only {} explore shard(s) (< {} required)",
+                    shards_observed.len(),
+                    plan.min_shards_per_class
+                ),
+            });
+        }
+
+        let mut cand_knobs_map: BTreeMap<String, BTreeMap<String, KnobValue>> = BTreeMap::new();
+        let mut cand_valid_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut evaluations = Vec::new();
+
+        for (cand_id, cand_recs) in &cand_by_id {
+            let knobs = planned_knobs
+                .get(cand_id)
+                .cloned()
+                .unwrap_or_else(|| cand_recs[0].knobs.clone());
+            cand_knobs_map.insert(cand_id.clone(), knobs);
+            cand_valid_counts.insert(cand_id.clone(), cand_recs.len());
+
+            let mut by_sr: BTreeMap<(&str, Regime), Vec<&TrialRecord>> = BTreeMap::new();
+            for &rec in cand_recs {
+                by_sr
+                    .entry((rec.scenario.as_str(), rec.regime))
+                    .or_default()
+                    .push(rec);
+            }
+
+            let mut scen_scores = Vec::new();
+            for scen in &plan.scenarios {
+                let is_lan = scenario_lan_map
+                    .get(scen.as_str())
+                    .copied()
+                    .unwrap_or(false);
+                if let Some(score) = evaluate_explore_candidate_scenario(
+                    harness,
+                    scen,
+                    is_lan,
+                    &baseline_by_sr,
+                    &by_sr,
+                )? {
+                    global_cand_scores.entry(cand_id.clone()).or_default().push(
+                        CandidateScenarioScore {
+                            scenario: format!("{host_class}::{scen}"),
+                            ..score.clone()
+                        },
+                    );
+                    scen_scores.push(score);
+                }
+            }
+            evaluations.push(CandidateEvaluation {
+                candidate_id: cand_id.clone(),
+                scenarios: scen_scores,
+            });
+        }
+
+        for scen in &plan.scenarios {
+            global_required_keys.push(format!("{host_class}::{scen}"));
+        }
+
+        let ranking = rank_candidates(
+            &plan.scenarios,
+            &evaluations,
+            0.0,
+            harness.objective.aggregate,
+        )?;
+
+        let class_top_k: Vec<CandidateFitScore> = ranking
+            .ranked
+            .into_iter()
+            .take(top_k)
+            .map(|r| {
+                let knobs = cand_knobs_map
+                    .get(&r.candidate_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let count = cand_valid_counts.get(&r.candidate_id).copied().unwrap_or(0);
+                CandidateFitScore {
+                    candidate: CandidateSpec {
+                        candidate_id: r.candidate_id,
+                        knobs,
+                    },
+                    max_regret: r.max_regret,
+                    mean_loss: r.mean_loss,
+                    scenario_loss: r.scenario_loss,
+                    valid_trials: count,
+                }
+            })
+            .collect();
+
+        let rejected: Vec<RejectedCandidateSummary> = ranking
+            .ineligible
+            .into_iter()
+            .map(|inel| {
+                let knobs = cand_knobs_map
+                    .get(&inel.candidate_id)
+                    .cloned()
+                    .unwrap_or_default();
+                RejectedCandidateSummary {
+                    candidate_id: inel.candidate_id,
+                    knobs,
+                    reasons: inel.reasons,
+                }
+            })
+            .collect();
+
+        per_class.insert(
+            host_class.clone(),
+            ClassFitSummary {
+                host_class: host_class.clone(),
+                host_fingerprint: representative_fp,
+                shards_observed: shards_observed.into_iter().collect(),
+                valid_trials,
+                discarded_trials,
+                top_k: class_top_k,
+                rejected,
+            },
+        );
+    }
+
+    // Global top-K across all observed classes: first rank candidates observed
+    // across every class × scenario; if shards partitioned candidates disjointly
+    // across classes, supplement cleanly with deduplicated per-class winners
+    // sorted by mean_loss.
+    let mut global_top_k: Vec<CandidateSpec> = Vec::new();
+    let mut seen_global = BTreeSet::new();
+    if !global_required_keys.is_empty() && !global_cand_scores.is_empty() {
+        let global_evals: Vec<CandidateEvaluation> = global_cand_scores
+            .into_iter()
+            .map(|(candidate_id, scenarios)| CandidateEvaluation {
+                candidate_id,
+                scenarios,
+            })
+            .collect();
+        let global_rank = rank_candidates(
+            &global_required_keys,
+            &global_evals,
+            0.0,
+            harness.objective.aggregate,
+        )?;
+        for ranked in global_rank.ranked.into_iter().take(top_k) {
+            if seen_global.insert(ranked.candidate_id.clone()) {
+                let knobs = planned_knobs
+                    .get(&ranked.candidate_id)
+                    .cloned()
+                    .unwrap_or_default();
+                global_top_k.push(CandidateSpec {
+                    candidate_id: ranked.candidate_id,
+                    knobs,
+                });
+            }
+        }
+    }
+    if global_top_k.len() < top_k {
+        let mut fallback_pool: Vec<&CandidateFitScore> = per_class
+            .values()
+            .flat_map(|cls| cls.top_k.iter())
+            .collect();
+        fallback_pool.sort_by(|a, b| {
+            a.mean_loss
+                .total_cmp(&b.mean_loss)
+                .then_with(|| a.max_regret.total_cmp(&b.max_regret))
+                .then_with(|| a.candidate.candidate_id.cmp(&b.candidate.candidate_id))
+        });
+        for item in fallback_pool {
+            if global_top_k.len() >= top_k {
+                break;
+            }
+            if seen_global.insert(item.candidate.candidate_id.clone()) {
+                global_top_k.push(item.candidate.clone());
+            }
+        }
+    }
+
+    let result = FitResult {
+        schema_version: PIPELINE_SCHEMA_VERSION,
+        run_id: plan.run_id.clone(),
+        mode: PipelineMode::Tune,
+        ingested_files: files.iter().map(|p| p.display().to_string()).collect(),
+        missing_shards,
+        coverage_gaps,
+        total_valid_trials,
+        total_discarded_trials,
+        per_class,
+        global_top_k,
+    };
+    if let Some(ref out) = opts.out_path {
+        result.write_to_file(out)?;
+    }
+    Ok(result)
+}
+
+fn evaluate_explore_candidate_scenario(
+    harness: &HarnessConfig,
+    scenario: &str,
+    is_lan: bool,
+    baseline_by_sr: &BTreeMap<(&str, Regime), Vec<&TrialRecord>>,
+    cand_by_sr: &BTreeMap<(&str, Regime), Vec<&TrialRecord>>,
+) -> Result<Option<CandidateScenarioScore>, PipelineError> {
+    let Some(cand_peak) = cand_by_sr.get(&(scenario, Regime::Peak)) else {
+        return Ok(None);
+    };
+    let Some(base_peak) = baseline_by_sr.get(&(scenario, Regime::Peak)) else {
+        return Ok(None);
+    };
+    let peak_p99_ns = mean_f64(cand_peak.iter().map(|r| r.latency.p99_ns as f64));
+    let baseline_peak_p99_ns = mean_f64(base_peak.iter().map(|r| r.latency.p99_ns as f64));
+
+    let mut failures = Vec::new();
+
+    // 1. Low-load (`idle` + `moderate`) regression screen against equivalence margin.
+    for regime in [Regime::Idle, Regime::Moderate] {
+        if let (Some(base_r), Some(cand_r)) = (
+            baseline_by_sr.get(&(scenario, regime)),
+            cand_by_sr.get(&(scenario, regime)),
+        ) {
+            let base_p50 = mean_f64(base_r.iter().map(|r| r.latency.p50_ns as f64));
+            let cand_p50 = mean_f64(cand_r.iter().map(|r| r.latency.p50_ns as f64));
+            let margin_p50 = harness.objective.equivalence_margin.margin_ns(base_p50);
+            if cand_p50 - base_p50 > margin_p50 {
+                failures.push(format!(
+                    "{regime:?} p50 regressed (+{:.1}us > margin {:.1}us)",
+                    (cand_p50 - base_p50) / 1000.0,
+                    margin_p50 / 1000.0
+                ));
+            }
+            let base_p99 = mean_f64(base_r.iter().map(|r| r.latency.p99_ns as f64));
+            let cand_p99 = mean_f64(cand_r.iter().map(|r| r.latency.p99_ns as f64));
+            let margin_p99 = harness.objective.equivalence_margin.margin_ns(base_p99);
+            if cand_p99 - base_p99 > margin_p99 {
+                failures.push(format!(
+                    "{regime:?} p99 regressed (+{:.1}us > margin {:.1}us)",
+                    (cand_p99 - base_p99) / 1000.0,
+                    margin_p99 / 1000.0
+                ));
+            }
+        }
+    }
+
+    // 2. Idle CPU/request guard (§6.2).
+    if let (Some(base_idle), Some(cand_idle)) = (
+        baseline_by_sr.get(&(scenario, Regime::Idle)),
+        cand_by_sr.get(&(scenario, Regime::Idle)),
+    ) {
+        let base_samples: Vec<CpuRequestSample> = base_idle
+            .iter()
+            .map(|r| CpuRequestSample {
+                cpu_secs: r.server_cpu_secs,
+                completed_requests: r.completed_requests,
+            })
+            .collect();
+        let cand_samples: Vec<CpuRequestSample> = cand_idle
+            .iter()
+            .map(|r| CpuRequestSample {
+                cpu_secs: r.server_cpu_secs,
+                completed_requests: r.completed_requests,
+            })
+            .collect();
+        let cpu_rep = evaluate_idle_cpu_guard(
+            &base_samples,
+            &cand_samples,
+            harness.objective.cpu_guard_idle,
+        )?;
+        match cpu_rep.verdict {
+            GuardVerdict::Pass => {}
+            GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                failures.push(reason);
+            }
+        }
+    }
+
+    // 3. Network health guard across all observed regimes in this scenario (§6.2).
+    for regime in [
+        Regime::Idle,
+        Regime::Moderate,
+        Regime::Peak,
+        Regime::Overload,
+    ] {
+        if let Some(cand_r) = cand_by_sr.get(&(scenario, regime)) {
+            let base_r = baseline_by_sr.get(&(scenario, regime));
+            let cand_srv =
+                aggregate_transport_deltas(cand_r.iter().map(|r| r.server_netns.as_ref()));
+            let cand_cli =
+                aggregate_transport_deltas(cand_r.iter().map(|r| r.client_netns.as_ref()));
+            let base_srv = base_r.and_then(|b| {
+                aggregate_transport_deltas(b.iter().map(|r| r.server_netns.as_ref()))
+            });
+            let base_cli = base_r.and_then(|b| {
+                aggregate_transport_deltas(b.iter().map(|r| r.client_netns.as_ref()))
+            });
+            let nh = evaluate_network_health_guard(&NetworkHealthInput {
+                scenario,
+                is_lan,
+                cross_check_policy: CrossCheckPolicy::ProbeOnly,
+                candidate_server: cand_srv.as_ref(),
+                candidate_client: cand_cli.as_ref(),
+                baseline_server: base_srv.as_ref(),
+                baseline_client: base_cli.as_ref(),
+                server_cross_check: None,
+                client_cross_check: None,
+            });
+            match nh.verdict {
+                GuardVerdict::Pass => {}
+                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                    failures.push(format!("{regime:?} net health: {reason}"));
+                }
+            }
+        }
+    }
+
+    // 4. Overload no-collapse guard (§6.2).
+    if let (Some(base_ov), Some(cand_ov)) = (
+        baseline_by_sr.get(&(scenario, Regime::Overload)),
+        cand_by_sr.get(&(scenario, Regime::Overload)),
+    ) {
+        let base_gp = mean_f64(base_ov.iter().map(|r| r.goodput_rps));
+        let cand_gp = mean_f64(cand_ov.iter().map(|r| r.goodput_rps));
+        let cand_err = mean_f64(cand_ov.iter().map(|r| r.error_rate));
+        let ov = evaluate_overload_guard(
+            base_gp,
+            cand_gp,
+            cand_err,
+            harness.slo.max_error_rate.as_f64() / 100.0,
+        )?;
+        match ov.verdict {
+            GuardVerdict::Pass => {}
+            GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                failures.push(reason);
+            }
+        }
+    }
+
+    Ok(Some(CandidateScenarioScore {
+        scenario: scenario.to_owned(),
+        guards_passed: failures.is_empty(),
+        failure_reasons: failures,
+        peak_p99_ns,
+        baseline_peak_p99_ns,
+        knee_rps: None,
+        baseline_knee_rps: None,
+    }))
+}
+
+// ============================================================================
+// Stage 4: `confirm` (`tune` and `verify` modes)
+// ============================================================================
+
+/// Options for [`run_confirm`].
+#[derive(Debug, Clone)]
+pub struct ConfirmOptions {
+    /// 0-indexed confirm shard assigned to this runner job.
+    pub shard: usize,
+    /// Runner architecture token (e.g. `"X64"` or `"ARM64"`).
+    pub runner_arch: String,
+    /// Number of paired A/B/B/A replicates per candidate executed by this shard.
+    pub replicates: usize,
+    /// Optional explicit base (`tune`) or committed (`verify`) `profile.toml`.
+    pub profile_path: Option<PathBuf>,
+    /// Measurement duration per trial.
+    pub duration: Duration,
+    /// Warmup duration per trial.
+    pub warmup: Duration,
+    /// Initial probe rate for baseline knee calibration (req/s).
+    pub initial_rate_rps: f64,
+    /// Upper rate bound for baseline knee calibration (req/s).
+    pub max_rate_rps: f64,
+    /// Optional pre-calibrated baseline knee per scenario.
+    pub fixed_knee_rps: BTreeMap<String, f64>,
+    /// Also run paired candidate-vs-baseline knee calibration (`Regime::Knee`)
+    /// per replicate when `true`.
+    pub measure_knee: bool,
+    /// Optional output JSONL path (`confirm-<shard>-<arch>.jsonl`), pinned via
+    /// [`open_trial_jsonl_append_nofollow`] before executing any trials.
+    pub out_path: Option<PathBuf>,
+}
+
+impl Default for ConfirmOptions {
+    fn default() -> Self {
+        Self {
+            shard: 0,
+            runner_arch: normalize_runner_arch(std::env::consts::ARCH),
+            replicates: 4,
+            profile_path: None,
+            duration: Duration::from_secs(10),
+            warmup: Duration::from_secs(2),
+            initial_rate_rps: 1_000.0,
+            max_rate_rps: 50_000.0,
+            fixed_knee_rps: BTreeMap::new(),
+            measure_knee: false,
+            out_path: None,
+        }
+    }
+}
+
+/// Output of [`run_confirm`].
+#[derive(Debug, Clone)]
+pub struct ConfirmOutcome {
+    /// Canonical fingerprinted host class `{vendor, model, vCPU, arch}`.
+    pub host_class: String,
+    /// Full host fingerprint.
+    pub host_fingerprint: HostFingerprint,
+    /// Canonical shard identifier (`"shard-<shard>-<ARCH>"`).
+    pub shard_id: String,
+    /// Candidate IDs evaluated in this shard (`["committed"]` in `verify` mode).
+    pub evaluated_candidates: Vec<String>,
+    /// `true` if `tune` mode fell back to `fit.global_top_k` because this host
+    /// class was not observed during `explore`.
+    pub used_global_fallback: bool,
+    /// Calibrated baseline knee per scenario.
+    pub calibrated_knees: BTreeMap<String, f64>,
+    /// All paired confirmation trial records.
+    pub records: Vec<TrialRecord>,
+}
+
+struct PreparedConfirmCandidate {
+    candidate_id: String,
+    profile: Profile,
+    sysctls: BTreeMap<String, String>,
+    qdisc: String,
+    knobs: BTreeMap<String, KnobValue>,
+}
+
+/// Execute the `confirm` stage: paired A/B/A/B trials across all configured
+/// scenarios × regimes.
+///
+/// - In `tune` mode: confirms the matching host class's top-K candidates from
+///   `fit.json` (falling back to `fit.global_top_k`) against baseline defaults.
+/// - In `verify` mode: confirms **only** the committed `profile.toml`
+///   (`candidate_id = "committed"`) against baseline defaults (rejecting any
+///   `fit.json` input and verifying the committed file's SHA-256 against
+///   `plan.json`).
+pub fn run_confirm<E: TrialExecutor>(
+    harness: &HarnessConfig,
+    plan: &PlanManifest,
+    fit: Option<&FitResult>,
+    opts: &ConfirmOptions,
+    executor: &mut E,
+) -> Result<ConfirmOutcome, PipelineError> {
+    harness.validate()?;
+    plan.validate()?;
+    validate_stage_timing(opts.duration, opts.initial_rate_rps, opts.max_rate_rps)?;
+    if opts.shard >= plan.confirm_shard_count {
+        return Err(PipelineError::InvalidInput {
+            field: "shard".to_owned(),
+            reason: format!(
+                "confirm shard {} out of range (plan has {} confirm shards)",
+                opts.shard, plan.confirm_shard_count
+            ),
+        });
+    }
+    if opts.replicates == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: "replicates".to_owned(),
+            reason: "replicates must be >= 1".to_owned(),
+        });
+    }
+
+    let host_fp = executor.fingerprint()?;
+    let host_class = host_fp.class_id();
+    let shard_id = canonical_shard_id(opts.shard, &opts.runner_arch);
+
+    let (prepared, used_global_fallback) = match plan.mode {
+        PipelineMode::Verify => {
+            if fit.is_some() {
+                return Err(PipelineError::ModeViolation {
+                    reason: "`confirm` in verify mode must not accept fit.json; it evaluates only the committed profile.toml".to_owned(),
+                });
+            }
+            let committed = load_and_verify_committed_profile(opts.profile_path.as_deref(), plan)?;
+            (
+                vec![PreparedConfirmCandidate {
+                    candidate_id: COMMITTED_CANDIDATE_ID.to_owned(),
+                    profile: committed,
+                    sysctls: BTreeMap::new(),
+                    qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
+                    knobs: BTreeMap::new(),
+                }],
+                false,
+            )
+        }
+        PipelineMode::Tune => {
+            let fit_res = fit.ok_or_else(|| PipelineError::InvalidInput {
+                field: "fit".to_owned(),
+                reason: "`confirm` in tune mode requires `--fit <fit.json>`".to_owned(),
+            })?;
+            if fit_res.run_id != plan.run_id {
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "fit.json run_id `{}` does not match plan.json run_id `{}`",
+                        fit_res.run_id, plan.run_id
+                    ),
+                });
+            }
+            let base_profile = load_base_profile_optional(
+                opts.profile_path
+                    .as_deref()
+                    .or(plan.committed_profile_path.as_deref()),
+                harness,
+            )?;
+            let (specs, fallback): (Vec<CandidateSpec>, bool) =
+                match fit_res.per_class.get(&host_class) {
+                    Some(cls) if !cls.top_k.is_empty() => (
+                        cls.top_k.iter().map(|s| s.candidate.clone()).collect(),
+                        false,
+                    ),
+                    _ => (fit_res.global_top_k.clone(), true),
+                };
+            if specs.is_empty() {
+                return Err(PipelineError::InvalidInput {
+                    field: "fit".to_owned(),
+                    reason: format!(
+                        "no eligible confirm candidates available in fit.json for host class `{host_class}` or global_top_k"
+                    ),
+                });
+            }
+            let mut list = Vec::with_capacity(specs.len());
+            for spec in specs {
+                let mat = apply_knobs_to_profile(&base_profile, &spec.knobs)?;
+                list.push(PreparedConfirmCandidate {
+                    candidate_id: spec.candidate_id,
+                    profile: mat.profile,
+                    sysctls: mat.sysctls,
+                    qdisc: mat
+                        .qdisc
+                        .unwrap_or_else(|| DEFAULT_ENDPOINT_QDISC.to_owned()),
+                    knobs: spec.knobs,
+                });
+            }
+            (list, fallback)
+        }
+    };
+
+    let mut pinned_out = match opts.out_path.as_ref() {
+        Some(p) => Some((p.clone(), open_trial_jsonl_append_nofollow(p)?)),
+        None => None,
+    };
+
+    let mut calibrated_knees = BTreeMap::new();
+    let mut records = Vec::new();
+    let pairs_per_shard = prepared.len() * opts.replicates;
+    const FIXED_REGIMES: [Regime; 4] = [
+        Regime::Idle,
+        Regime::Moderate,
+        Regime::Peak,
+        Regime::Overload,
+    ];
+
+    for scen in &harness.scenarios {
+        let knee_rps = calibrate_or_use_fixed_knee(
+            harness,
+            plan,
+            scen,
+            &shard_id,
+            opts.duration,
+            opts.warmup,
+            opts.initial_rate_rps,
+            opts.max_rate_rps,
+            opts.fixed_knee_rps.get(&scen.name).copied(),
+            executor,
+        )?;
+        calibrated_knees.insert(scen.name.clone(), knee_rps);
+        let schedule = RegimeSchedule::from_baseline_knee(knee_rps)?;
+
+        for (cand_idx, cand) in prepared.iter().enumerate() {
+            for rep in 0..opts.replicates {
+                // Globally unique pair index across shards and candidates so
+                // every candidate replicate pairs with its exact adjacent
+                // baseline block without collisions when shards merge.
+                let pair_index = opts.shard * pairs_per_shard + cand_idx * opts.replicates + rep;
+                let ab_order = if rep % 2 == 0 {
+                    AbOrder::Ab
+                } else {
+                    AbOrder::Ba
+                };
+
+                for regime in FIXED_REGIMES {
+                    let offered_rps = schedule.rate_for(regime).expect("fixed regime");
+                    let base_req = TrialRequest {
+                        run_id: plan.run_id.clone(),
+                        shard_id: shard_id.clone(),
+                        candidate_id: BASELINE_CANDIDATE_ID.to_owned(),
+                        is_baseline: true,
+                        scenario_name: scen.name.clone(),
+                        regime,
+                        offered_rps,
+                        duration: opts.duration,
+                        warmup: opts.warmup,
+                        pair_index: Some(pair_index),
+                        ab_order: Some(ab_order),
+                        profile: None,
+                        sysctls: BTreeMap::new(),
+                        qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
+                        knobs: BTreeMap::new(),
+                    };
+                    let cand_req = TrialRequest {
+                        run_id: plan.run_id.clone(),
+                        shard_id: shard_id.clone(),
+                        candidate_id: cand.candidate_id.clone(),
+                        is_baseline: false,
+                        scenario_name: scen.name.clone(),
+                        regime,
+                        offered_rps,
+                        duration: opts.duration,
+                        warmup: opts.warmup,
+                        pair_index: Some(pair_index),
+                        ab_order: Some(ab_order),
+                        profile: Some(cand.profile.clone()),
+                        sysctls: cand.sysctls.clone(),
+                        qdisc: cand.qdisc.clone(),
+                        knobs: cand.knobs.clone(),
+                    };
+                    match ab_order {
+                        AbOrder::Ab => {
+                            let r_base = executor.execute_trial(harness, &base_req)?;
+                            emit_record(&mut pinned_out, &mut records, r_base)?;
+                            let r_cand = executor.execute_trial(harness, &cand_req)?;
+                            emit_record(&mut pinned_out, &mut records, r_cand)?;
+                        }
+                        AbOrder::Ba => {
+                            let r_cand = executor.execute_trial(harness, &cand_req)?;
+                            emit_record(&mut pinned_out, &mut records, r_cand)?;
+                            let r_base = executor.execute_trial(harness, &base_req)?;
+                            emit_record(&mut pinned_out, &mut records, r_base)?;
+                        }
+                    }
+                }
+
+                if opts.measure_knee {
+                    let effective_p99_ns =
+                        u64::try_from(harness.slo.effective_p99_for(scen).as_nanos())
+                            .unwrap_or(u64::MAX);
+                    let knee_cfg = KneeCalibrationConfig::new(
+                        opts.initial_rate_rps,
+                        opts.max_rate_rps,
+                        effective_p99_ns,
+                        harness.slo.max_error_rate.as_f64() / 100.0,
+                    );
+                    let run_paired_knee =
+                        |executor: &mut E, is_base: bool| -> Result<TrialRecord, PipelineError> {
+                            let mut last_valid: Option<TrialRecord> = None;
+                            let cal = calibrate_knee(&knee_cfg, |offered_rps| {
+                                let req = TrialRequest {
+                                    run_id: plan.run_id.clone(),
+                                    shard_id: shard_id.clone(),
+                                    candidate_id: if is_base {
+                                        BASELINE_CANDIDATE_ID.to_owned()
+                                    } else {
+                                        cand.candidate_id.clone()
+                                    },
+                                    is_baseline: is_base,
+                                    scenario_name: scen.name.clone(),
+                                    regime: Regime::Knee,
+                                    offered_rps,
+                                    duration: opts.duration,
+                                    warmup: opts.warmup,
+                                    pair_index: Some(pair_index),
+                                    ab_order: Some(ab_order),
+                                    profile: if is_base {
+                                        None
+                                    } else {
+                                        Some(cand.profile.clone())
+                                    },
+                                    sysctls: if is_base {
+                                        BTreeMap::new()
+                                    } else {
+                                        cand.sysctls.clone()
+                                    },
+                                    qdisc: if is_base {
+                                        DEFAULT_ENDPOINT_QDISC.to_owned()
+                                    } else {
+                                        cand.qdisc.clone()
+                                    },
+                                    knobs: if is_base {
+                                        BTreeMap::new()
+                                    } else {
+                                        cand.knobs.clone()
+                                    },
+                                };
+                                let rec = executor.execute_trial(harness, &req).map_err(|e| {
+                                    crate::stats::StatsError::CalibrationFailed {
+                                        reason: e.to_string(),
+                                    }
+                                })?;
+                                let probe = KneeProbeResult {
+                                    offered_rps,
+                                    p99_ns: rec.latency.p99_ns,
+                                    error_rate: rec.error_rate,
+                                    valid: matches!(rec.status, TrialStatus::Valid),
+                                };
+                                if probe.valid {
+                                    last_valid = Some(rec);
+                                }
+                                Ok(probe)
+                            })?;
+                            let mut rec =
+                                last_valid.ok_or_else(|| PipelineError::InvalidInput {
+                                    field: "knee".to_owned(),
+                                    reason: "knee calibration produced no valid trial record"
+                                        .to_owned(),
+                                })?;
+                            rec.offered_rps = cal.knee_rps;
+                            rec.goodput_rps = cal.knee_rps;
+                            rec.pair_index = Some(pair_index);
+                            rec.ab_order = Some(ab_order);
+                            Ok(rec)
+                        };
+
+                    match ab_order {
+                        AbOrder::Ab => {
+                            let r_base = run_paired_knee(executor, true)?;
+                            emit_record(&mut pinned_out, &mut records, r_base)?;
+                            let r_cand = run_paired_knee(executor, false)?;
+                            emit_record(&mut pinned_out, &mut records, r_cand)?;
+                        }
+                        AbOrder::Ba => {
+                            let r_cand = run_paired_knee(executor, false)?;
+                            emit_record(&mut pinned_out, &mut records, r_cand)?;
+                            let r_base = run_paired_knee(executor, true)?;
+                            emit_record(&mut pinned_out, &mut records, r_base)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ConfirmOutcome {
+        host_class,
+        host_fingerprint: host_fp,
+        shard_id,
+        evaluated_candidates: prepared.into_iter().map(|c| c.candidate_id).collect(),
+        used_global_fallback,
+        calibrated_knees,
+        records,
+    })
+}
+
+// ============================================================================
+// Stage 5: `emit` (`tune` and `verify` modes)
+// ============================================================================
+
+/// Options for [`run_emit`].
+#[derive(Debug, Clone)]
+pub struct EmitOptions {
+    /// Pipeline operating mode (`tune` or `verify`); must match `plan.mode`.
+    pub mode: PipelineMode,
+    /// Service name (used for `tuning/<svc>/`, `99-<svc>.conf`, and Kubernetes metadata).
+    pub service: String,
+    /// Optional directory containing `confirm-*.jsonl` files after `merge-multiple`.
+    pub confirm_dir: Option<PathBuf>,
+    /// Optional explicit list of `confirm-*.jsonl` files.
+    pub confirm_files: Vec<PathBuf>,
+    /// Optional `fit.json` (used in `tune` mode for candidate knob provenance and
+    /// explore-stage rejections; disallowed in `verify` mode).
+    pub fit_path: Option<PathBuf>,
+    /// Base (`tune`) or committed (`verify`) `profile.toml`.
+    pub profile_path: Option<PathBuf>,
+    /// Output bundle directory (`tuning/<svc>/` in `tune` mode; report-only in
+    /// `verify` mode — `verify` NEVER writes `profile.toml` or `sysctl/`).
+    pub out_dir: Option<PathBuf>,
+    /// Target Kubernetes version for 3-bucket sysctl split.
+    pub k8s_version: K8sVersion,
+    /// Optional explicit target Linux kernel version for off-host sysctl planning.
+    pub target_kernel: Option<Version>,
+    /// Expected concurrent connections for `udp_mem` and h2 memory calculations.
+    pub expected_connections: u64,
+    /// Optional host kernel capabilities for §7.2 checks.
+    pub host_caps: HostKernelCaps,
+    /// Optional git revision recorded in `[meta]` and report headers.
+    pub git_rev: Option<String>,
+    /// Optional CI workflow run URL recorded in `[meta]` and report headers.
+    pub workflow_run: Option<String>,
+    /// Hard-fail if any expected confirm shard in `plan.json` is missing.
+    pub strict_shards: bool,
+}
+
+impl EmitOptions {
+    /// Build default [`EmitOptions`] for `mode` and `service`.
+    #[must_use]
+    pub fn new(mode: PipelineMode, service: impl Into<String>) -> Self {
+        Self {
+            mode,
+            service: service.into(),
+            confirm_dir: None,
+            confirm_files: Vec::new(),
+            fit_path: None,
+            profile_path: None,
+            out_dir: None,
+            k8s_version: K8sVersion::DEFAULT,
+            target_kernel: None,
+            expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+            host_caps: HostKernelCaps::default(),
+            git_rev: None,
+            workflow_run: None,
+            strict_shards: false,
+        }
+    }
+}
+
+/// Complete output of [`run_emit`].
+#[derive(Debug, Clone)]
+pub struct EmitOutcome {
+    /// Structured verification/emission report (`emit-report.json`).
+    pub report: EmitReport,
+    /// Rendered Markdown report (`report.md`).
+    pub report_markdown: String,
+    /// Emitted Schema v2 [`Profile`] (`Some` ONLY in `tune` mode; ALWAYS `None` in `verify` mode).
+    pub emitted_profile: Option<Profile>,
+}
+
+struct PairedCandidateEvaluation {
+    candidate_id: String,
+    knobs: BTreeMap<String, KnobValue>,
+    min_valid_pairs: usize,
+    all_guards_passed: bool,
+    any_significant_regression: bool,
+    any_significant_improvement: bool,
+    scenarios: Vec<ScenarioEmitSummary>,
+    ranking_scores: Vec<CandidateScenarioScore>,
+    failure_reasons: Vec<String>,
+}
+
+/// Execute the `emit` stage:
+/// - Applies all §6.2 guards (idle/moderate TOST on p50 + p99, idle CPU/req,
+///   server & client netns network health, overload no-collapse) and §7.2
+///   sysctl coherence checks.
+/// - In `tune` mode: synthesizes `profile.toml` (with per-class `[[...when]]`
+///   overrides), companion `sysctl/99-<svc>.conf`, 3-bucket Kubernetes YAML,
+///   `host-notes.md`, `report.md`, and `emit-report.json`.
+/// - In `verify` mode: evaluates **only** the committed `profile.toml` against
+///   baseline defaults without selecting or emitting any replacement profile,
+///   setting `report.overall_passed = false` on any class regression, coverage
+///   failure, or §7.2 coherence error.
+pub fn run_emit(
+    harness: &HarnessConfig,
+    plan: &PlanManifest,
+    opts: &EmitOptions,
+) -> Result<EmitOutcome, PipelineError> {
+    harness.validate()?;
+    plan.validate()?;
+    validate_safe_identifier("service", &opts.service)?;
+    if opts.mode != plan.mode {
+        return Err(PipelineError::ModeViolation {
+            reason: format!(
+                "`emit --mode {}` does not match plan.json mode `{}`",
+                opts.mode, plan.mode
+            ),
+        });
+    }
+    if opts.mode == PipelineMode::Verify && opts.fit_path.is_some() {
+        return Err(PipelineError::ModeViolation {
+            reason: "`emit --mode verify` must not accept `--fit`; verify evaluates only the committed profile.toml".to_owned(),
+        });
+    }
+
+    let fit_opt = match opts.fit_path.as_deref() {
+        Some(p) => {
+            let f = FitResult::from_file(p)?;
+            if f.run_id != plan.run_id {
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "fit.json run_id `{}` does not match plan.json run_id `{}`",
+                        f.run_id, plan.run_id
+                    ),
+                });
+            }
+            Some(f)
+        }
+        None => None,
+    };
+
+    let files = collect_jsonl_inputs(opts.confirm_dir.as_deref(), &opts.confirm_files, "confirm-")?;
+    let (records, observed_shard_ids) = ingest_and_verify_records(&files, &plan.run_id)?;
+
+    let missing_shards =
+        cross_check_expected_shards(&plan.expected_confirm_shards, &observed_shard_ids);
+    if opts.strict_shards && !missing_shards.is_empty() {
+        return Err(PipelineError::MissingShards {
+            missing: missing_shards,
+        });
+    }
+
+    // Build knob catalog from `plan.json` + `fit.json` for `tune` mode.
+    let mut knob_catalog: BTreeMap<String, BTreeMap<String, KnobValue>> = BTreeMap::new();
+    for shard in &plan.explore_shards {
+        for cand in &shard.candidates {
+            knob_catalog.insert(cand.candidate_id.clone(), cand.knobs.clone());
+        }
+    }
+    if let Some(ref fit) = fit_opt {
+        for cls in fit.per_class.values() {
+            for item in &cls.top_k {
+                knob_catalog.insert(
+                    item.candidate.candidate_id.clone(),
+                    item.candidate.knobs.clone(),
+                );
+            }
+        }
+        for item in &fit.global_top_k {
+            knob_catalog.insert(item.candidate_id.clone(), item.knobs.clone());
+        }
+    }
+
+    let committed_or_base = match opts.mode {
+        PipelineMode::Verify => {
+            load_and_verify_committed_profile(opts.profile_path.as_deref(), plan)?
+        }
+        PipelineMode::Tune => load_base_profile_optional(
+            opts.profile_path
+                .as_deref()
+                .or(plan.committed_profile_path.as_deref()),
+            harness,
+        )?,
+    };
+
+    let scenario_lan_map: BTreeMap<&str, bool> = harness
+        .scenarios
+        .iter()
+        .map(|s| (s.name.as_str(), s.is_lan()))
+        .collect();
+
+    let mut by_class: BTreeMap<String, Vec<&TrialRecord>> = BTreeMap::new();
+    for rec in &records {
+        by_class
+            .entry(rec.host_class.clone())
+            .or_default()
+            .push(rec);
+    }
+
+    let mut notes = Vec::new();
+    if !missing_shards.is_empty() {
+        notes.push(format!(
+            "missing {} planned confirm shard(s): {}",
+            missing_shards.len(),
+            missing_shards
+                .iter()
+                .map(|m| m.expected_file.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    let mut per_class_reports: BTreeMap<String, ClassEmitReport> = BTreeMap::new();
+    let mut coverage_gaps = Vec::new();
+    let mut adopted_by_class: BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)> =
+        BTreeMap::new();
+
+    for (host_class, class_records) in &by_class {
+        let representative_fp = class_records[0].host_fingerprint.clone();
+        let mut shards_observed = BTreeSet::new();
+        let mut discarded_trials = 0usize;
+        let mut valid_recs = Vec::new();
+        for &rec in class_records {
+            shards_observed.insert(rec.shard_id.clone());
+            if matches!(rec.status, TrialStatus::Valid) {
+                valid_recs.push(rec);
+            } else {
+                discarded_trials += 1;
+            }
+        }
+
+        if shards_observed.len() < plan.min_shards_per_class {
+            coverage_gaps.push(CoverageGap {
+                host_class: host_class.clone(),
+                observed: shards_observed.len(),
+                required: plan.min_shards_per_class,
+                message: format!(
+                    "{host_class}: only {} confirm run(s) (< {} required)",
+                    shards_observed.len(),
+                    plan.min_shards_per_class
+                ),
+            });
+        }
+
+        // Index baseline records strictly by `(scenario, regime, shard_id, pair_index)`,
+        // rejecting duplicate `(shard_id, pair_index)` within the same shard.
+        let mut baseline_index: BTreeMap<(&str, Regime, &str, usize), &TrialRecord> =
+            BTreeMap::new();
+        let mut cand_records_by_id: BTreeMap<String, Vec<&TrialRecord>> = BTreeMap::new();
+
+        for &rec in &valid_recs {
+            let Some(pair_idx) = rec.pair_index else {
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "confirm record in shard `{}` for candidate `{}` is missing pair_index",
+                        rec.shard_id, rec.candidate_id
+                    ),
+                });
+            };
+            if rec.is_baseline || rec.candidate_id == BASELINE_CANDIDATE_ID {
+                let key = (
+                    rec.scenario.as_str(),
+                    rec.regime,
+                    rec.shard_id.as_str(),
+                    pair_idx,
+                );
+                if baseline_index.insert(key, rec).is_some() {
+                    return Err(PipelineError::Integrity {
+                        reason: format!(
+                            "duplicate baseline pair ({}, {:?}, {}, pair_index={pair_idx})",
+                            rec.scenario, rec.regime, rec.shard_id
+                        ),
+                    });
+                }
+            } else {
+                cand_records_by_id
+                    .entry(rec.candidate_id.clone())
+                    .or_default()
+                    .push(rec);
+            }
+        }
+
+        match opts.mode {
+            PipelineMode::Verify => {
+                // STRICT §9.6 / P3.1 invariant: verify mode evaluates ONLY the
+                // committed `profile.toml` (`candidate_id = "committed"`).
+                // Stray alternative candidates are NEVER considered or adopted.
+                let stray: Vec<String> = cand_records_by_id
+                    .keys()
+                    .filter(|id| id.as_str() != COMMITTED_CANDIDATE_ID)
+                    .cloned()
+                    .collect();
+                if !stray.is_empty() {
+                    notes.push(format!(
+                        "verify mode ignored non-committed candidate(s) in `{host_class}`: {}",
+                        stray.join(", ")
+                    ));
+                }
+
+                let committed_recs = cand_records_by_id
+                    .get(COMMITTED_CANDIDATE_ID)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let eval = evaluate_paired_candidate(
+                    harness,
+                    &plan.scenarios,
+                    &scenario_lan_map,
+                    COMMITTED_CANDIDATE_ID,
+                    BTreeMap::new(),
+                    &baseline_index,
+                    committed_recs,
+                )?;
+
+                // Run §7.2 sysctl coherence check on the committed profile for this class.
+                let (coh_errors, coh_warnings, _) = check_profile_coherence(
+                    &committed_or_base,
+                    &representative_fp,
+                    opts,
+                    SearchedSysctls::default(),
+                )?;
+
+                let verdict = if !coh_errors.is_empty() {
+                    ClassVerdict::CoherenceFailed
+                } else if eval.min_valid_pairs < harness.objective.min_pairs {
+                    ClassVerdict::InsufficientCoverage
+                } else if !eval.all_guards_passed || eval.any_significant_regression {
+                    ClassVerdict::Regressed
+                } else {
+                    ClassVerdict::Verified
+                };
+
+                let mut rejected = Vec::new();
+                if !eval.failure_reasons.is_empty() || !coh_errors.is_empty() {
+                    let mut reasons = eval.failure_reasons;
+                    reasons.extend(coh_errors.iter().cloned());
+                    rejected.push(RejectedCandidateSummary {
+                        candidate_id: COMMITTED_CANDIDATE_ID.to_owned(),
+                        knobs: BTreeMap::new(),
+                        reasons,
+                    });
+                }
+
+                per_class_reports.insert(
+                    host_class.clone(),
+                    ClassEmitReport {
+                        host_class: host_class.clone(),
+                        host_fingerprint: representative_fp,
+                        shards_observed: shards_observed.into_iter().collect(),
+                        valid_pairs: eval.min_valid_pairs,
+                        discarded_trials,
+                        verdict,
+                        selected_candidate_id: COMMITTED_CANDIDATE_ID.to_owned(),
+                        selected_knobs: BTreeMap::new(),
+                        scenarios: eval.scenarios,
+                        rejected,
+                        coherence_warnings: coh_warnings,
+                        coherence_errors: coh_errors,
+                    },
+                );
+            }
+            PipelineMode::Tune => {
+                let mut evaluated: BTreeMap<String, PairedCandidateEvaluation> = BTreeMap::new();
+                let mut rank_inputs = Vec::new();
+                let mut all_have_knee = !cand_records_by_id.is_empty();
+
+                for (cand_id, cand_recs) in &cand_records_by_id {
+                    let knobs = knob_catalog
+                        .get(cand_id)
+                        .cloned()
+                        .unwrap_or_else(|| cand_recs[0].knobs.clone());
+                    let eval = evaluate_paired_candidate(
+                        harness,
+                        &plan.scenarios,
+                        &scenario_lan_map,
+                        cand_id,
+                        knobs,
+                        &baseline_index,
+                        cand_recs,
+                    )?;
+                    let has_knee_all = eval
+                        .ranking_scores
+                        .iter()
+                        .all(|s| s.knee_rps.is_some() && s.baseline_knee_rps.is_some());
+                    if !has_knee_all {
+                        all_have_knee = false;
+                    }
+                    rank_inputs.push(CandidateEvaluation {
+                        candidate_id: cand_id.clone(),
+                        scenarios: eval.ranking_scores.clone(),
+                    });
+                    evaluated.insert(cand_id.clone(), eval);
+                }
+
+                let knee_weight = if all_have_knee { 0.5 } else { 0.0 };
+                let ranking = rank_candidates(
+                    &plan.scenarios,
+                    &rank_inputs,
+                    knee_weight,
+                    harness.objective.aggregate,
+                )?;
+
+                let mut rejected: Vec<RejectedCandidateSummary> = Vec::new();
+                // Include explore-stage rejections from `fit.json` if present.
+                if let Some(ref fit) = fit_opt
+                    && let Some(cls_fit) = fit.per_class.get(host_class)
+                {
+                    rejected.extend(cls_fit.rejected.clone());
+                }
+                for inel in &ranking.ineligible {
+                    let knobs = evaluated
+                        .get(&inel.candidate_id)
+                        .map(|e| e.knobs.clone())
+                        .unwrap_or_default();
+                    rejected.push(RejectedCandidateSummary {
+                        candidate_id: inel.candidate_id.clone(),
+                        knobs,
+                        reasons: inel.reasons.clone(),
+                    });
+                }
+
+                // Choose the top ranked eligible candidate ONLY if it beats
+                // baseline (`mean_loss < 1.0`), improves significantly in at
+                // least one required scenario, and has zero significant regressions.
+                let mut chosen: Option<&PairedCandidateEvaluation> = None;
+                for ranked_cand in &ranking.ranked {
+                    let eval = &evaluated[&ranked_cand.candidate_id];
+                    if eval.min_valid_pairs < harness.objective.min_pairs {
+                        rejected.push(RejectedCandidateSummary {
+                            candidate_id: eval.candidate_id.clone(),
+                            knobs: eval.knobs.clone(),
+                            reasons: vec![format!(
+                                "insufficient valid paired replicates ({} < {})",
+                                eval.min_valid_pairs, harness.objective.min_pairs
+                            )],
+                        });
+                        continue;
+                    }
+                    if eval.any_significant_regression {
+                        rejected.push(RejectedCandidateSummary {
+                            candidate_id: eval.candidate_id.clone(),
+                            knobs: eval.knobs.clone(),
+                            reasons: vec!["statistically significant peak/knee regression in at least one scenario".to_owned()],
+                        });
+                        continue;
+                    }
+                    if ranked_cand.mean_loss < 1.0 && eval.any_significant_improvement {
+                        chosen = Some(eval);
+                        break;
+                    }
+                    rejected.push(RejectedCandidateSummary {
+                        candidate_id: eval.candidate_id.clone(),
+                        knobs: eval.knobs.clone(),
+                        reasons: vec![format!(
+                            "no statistically significant improvement over baseline (mean_loss={:.4})",
+                            ranked_cand.mean_loss
+                        )],
+                    });
+                }
+
+                let (verdict, selected_id, selected_knobs, scenarios_summary, valid_pairs) =
+                    if let Some(win) = chosen {
+                        adopted_by_class.insert(
+                            host_class.clone(),
+                            (representative_fp.clone(), win.knobs.clone()),
+                        );
+                        (
+                            ClassVerdict::Adopt,
+                            win.candidate_id.clone(),
+                            win.knobs.clone(),
+                            win.scenarios.clone(),
+                            win.min_valid_pairs,
+                        )
+                    } else {
+                        let max_pairs = evaluated
+                            .values()
+                            .map(|e| e.min_valid_pairs)
+                            .max()
+                            .unwrap_or(0);
+                        let fallback_scens = evaluated
+                            .values()
+                            .next()
+                            .map(|e| e.scenarios.clone())
+                            .unwrap_or_default();
+                        let v = if max_pairs < harness.objective.min_pairs && !evaluated.is_empty()
+                        {
+                            ClassVerdict::InsufficientCoverage
+                        } else {
+                            ClassVerdict::KeepDefaults
+                        };
+                        (
+                            v,
+                            BASELINE_CANDIDATE_ID.to_owned(),
+                            BTreeMap::new(),
+                            fallback_scens,
+                            max_pairs,
+                        )
+                    };
+
+                per_class_reports.insert(
+                    host_class.clone(),
+                    ClassEmitReport {
+                        host_class: host_class.clone(),
+                        host_fingerprint: representative_fp,
+                        shards_observed: shards_observed.into_iter().collect(),
+                        valid_pairs,
+                        discarded_trials,
+                        verdict,
+                        selected_candidate_id: selected_id,
+                        selected_knobs,
+                        scenarios: scenarios_summary,
+                        rejected,
+                        coherence_warnings: Vec::new(),
+                        coherence_errors: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    if per_class_reports.is_empty() {
+        notes.push("no confirm trial records were ingested for any host class".to_owned());
+    }
+
+    // Mode-specific finalization & file emission.
+    match opts.mode {
+        PipelineMode::Verify => {
+            let overall_passed = !per_class_reports.is_empty()
+                && per_class_reports
+                    .values()
+                    .all(|cls| cls.verdict.passes_verify());
+            let mut report = EmitReport {
+                schema_version: PIPELINE_SCHEMA_VERSION,
+                service: opts.service.clone(),
+                run_id: plan.run_id.clone(),
+                mode: PipelineMode::Verify,
+                git_rev: opts.git_rev.clone(),
+                workflow_run: opts.workflow_run.clone(),
+                overall_passed,
+                ingested_files: files.iter().map(|p| p.display().to_string()).collect(),
+                missing_shards,
+                coverage_gaps,
+                per_class: per_class_reports,
+                written_files: Vec::new(),
+                notes,
+            };
+            let report_md = render_emit_report_md(&report);
+            // In verify mode, NEVER write `profile.toml` or `sysctl/`. Only write
+            // `report.md` and `emit-report.json` when `--out-dir` is explicitly given.
+            if let Some(ref out_dir) = opts.out_dir {
+                let report_md_path = out_dir.join("report.md");
+                let report_json_path = out_dir.join("emit-report.json");
+                write_regular_file_nofollow(&report_md_path, report_md.as_bytes())?;
+                report.written_files.push(report_md_path);
+                report.written_files.push(report_json_path.clone());
+                report.write_to_file(&report_json_path)?;
+            }
+            Ok(EmitOutcome {
+                report,
+                report_markdown: report_md,
+                emitted_profile: None,
+            })
+        }
+        PipelineMode::Tune => {
+            let meta = Meta {
+                generated_by: Some(format!("cargo-tokio-tune {}", env!("CARGO_PKG_VERSION"))),
+                git_rev: opts.git_rev.clone(),
+                versions: BTreeMap::new(),
+                classes: per_class_reports.keys().cloned().collect(),
+                scenarios: plan.scenarios.clone(),
+                workflow_run: opts.workflow_run.clone(),
+                validated_on: Vec::new(),
+            };
+            let emitted_profile =
+                synthesize_emitted_profile(&committed_or_base, &adopted_by_class, meta)?;
+
+            if per_class_reports.is_empty() {
+                return Err(PipelineError::InvalidInput {
+                    field: "confirm".to_owned(),
+                    reason: "cannot emit tuning bundle: zero confirm trial records were ingested"
+                        .to_owned(),
+                });
+            }
+
+            // Build searched sysctls from adopted knobs + verify §7.2 coherence
+            // across every observed host class BEFORE emitting any files,
+            // taking the element-wise maximum of derived buffer floors so the
+            // emitted `99-<svc>.conf` satisfies all class `[[...when]]` overrides.
+            let searched = extract_searched_sysctls(&adopted_by_class, &per_class_reports);
+            let mut all_coherence_errors = Vec::new();
+            let mut merged_derived = DerivedOverrides::default();
+            for cls_report in per_class_reports.values_mut() {
+                let (errs, warns, cls_plan) = check_profile_coherence(
+                    &emitted_profile,
+                    &cls_report.host_fingerprint,
+                    opts,
+                    searched.clone(),
+                )?;
+                merge_derived_max(&mut merged_derived, &cls_plan);
+                cls_report.coherence_warnings = warns;
+                if !errs.is_empty() {
+                    for e in &errs {
+                        all_coherence_errors.push(format!("{}: {e}", cls_report.host_class));
+                    }
+                    cls_report.coherence_errors = errs;
+                    cls_report.verdict = ClassVerdict::CoherenceFailed;
+                }
+            }
+            if !all_coherence_errors.is_empty() {
+                return Err(PipelineError::InvalidInput {
+                    field: "coherence".to_owned(),
+                    reason: format!(
+                        "refusing to emit incoherent tuning bundle (§7.2): {}",
+                        all_coherence_errors.join("; ")
+                    ),
+                });
+            }
+
+            // Render the companion sysctl bundle using the merged worst-case
+            // derived buffer ceilings across all observed host classes.
+            let rep_fp = per_class_reports
+                .values()
+                .next()
+                .map(|c| c.host_fingerprint.clone())
+                .unwrap_or_else(HostFingerprint::detect);
+            let resolved_for_bundle = resolve_profile_for_emit(&emitted_profile, &rep_fp, opts)?;
+            let mut sysctl_opts = build_sysctl_emit_options(
+                opts,
+                searched,
+                per_class_reports.keys().cloned().collect(),
+            );
+            sysctl_opts.derived_overrides = merged_derived;
+            let bundle = emit_bundle(&resolved_for_bundle, &sysctl_opts)?;
+
+            let mut report = EmitReport {
+                schema_version: PIPELINE_SCHEMA_VERSION,
+                service: opts.service.clone(),
+                run_id: plan.run_id.clone(),
+                mode: PipelineMode::Tune,
+                git_rev: opts.git_rev.clone(),
+                workflow_run: opts.workflow_run.clone(),
+                overall_passed: true,
+                ingested_files: files.iter().map(|p| p.display().to_string()).collect(),
+                missing_shards,
+                coverage_gaps,
+                per_class: per_class_reports,
+                written_files: Vec::new(),
+                notes,
+            };
+            let report_md = render_emit_report_md(&report);
+
+            if let Some(ref out_dir) = opts.out_dir {
+                // Write `profile.toml`
+                let profile_toml = toml::to_string_pretty(&emitted_profile).map_err(|e| {
+                    PipelineError::InvalidInput {
+                        field: "profile".to_owned(),
+                        reason: format!("failed to serialize emitted profile.toml: {e}"),
+                    }
+                })?;
+                let profile_path = out_dir.join("profile.toml");
+                write_regular_file_nofollow(&profile_path, profile_toml.as_bytes())?;
+                report.written_files.push(profile_path);
+
+                // Write companion sysctl/99-<svc>.conf, 3-bucket k8s YAML, host-notes.md
+                // using symlink-safe `write_regular_file_nofollow`.
+                let mut sysctl_files: Vec<(PathBuf, &[u8])> = vec![
+                    (
+                        out_dir.join(format!("sysctl/99-{}.conf", opts.service)),
+                        bundle.sysctl_conf.as_bytes(),
+                    ),
+                    (
+                        out_dir.join("k8s-sysctls.yaml"),
+                        bundle.k8s_sysctls_yaml.as_bytes(),
+                    ),
+                    (
+                        out_dir.join("host-notes.md"),
+                        bundle.host_notes_md.as_bytes(),
+                    ),
+                ];
+                if let Some(ref unsafe_yaml) = bundle.k8s_unsafe_sysctls_yaml {
+                    sysctl_files.push((
+                        out_dir.join("k8s-unsafe-sysctls.yaml"),
+                        unsafe_yaml.as_bytes(),
+                    ));
+                }
+                if let Some(ref node_yaml) = bundle.k8s_node_sysctls_yaml {
+                    sysctl_files
+                        .push((out_dir.join("k8s-node-sysctls.yaml"), node_yaml.as_bytes()));
+                }
+                for (path, content) in sysctl_files {
+                    write_regular_file_nofollow(&path, content)?;
+                    report.written_files.push(path);
+                }
+
+                // Write `report.md` and `emit-report.json`.
+                let report_md_path = out_dir.join("report.md");
+                write_regular_file_nofollow(&report_md_path, report_md.as_bytes())?;
+                report.written_files.push(report_md_path);
+
+                let report_json_path = out_dir.join("emit-report.json");
+                report.written_files.push(report_json_path.clone());
+                report.write_to_file(&report_json_path)?;
+            }
+
+            Ok(EmitOutcome {
+                report,
+                report_markdown: report_md,
+                emitted_profile: Some(emitted_profile),
+            })
+        }
+    }
+}
+
+fn evaluate_paired_candidate(
+    harness: &HarnessConfig,
+    required_scenarios: &[String],
+    scenario_lan_map: &BTreeMap<&str, bool>,
+    candidate_id: &str,
+    knobs: BTreeMap<String, KnobValue>,
+    baseline_index: &BTreeMap<(&str, Regime, &str, usize), &TrialRecord>,
+    cand_records: &[&TrialRecord],
+) -> Result<PairedCandidateEvaluation, PipelineError> {
+    // Group candidate records by `(scenario, regime, shard_id, pair_index)`,
+    // rejecting duplicate `(shard_id, pair_index)` within the same shard.
+    let mut cand_by_sr: BTreeMap<(&str, Regime), Vec<(&TrialRecord, &TrialRecord)>> =
+        BTreeMap::new();
+    let mut seen_cand_pairs = BTreeSet::new();
+
+    for &crec in cand_records {
+        let Some(pair_idx) = crec.pair_index else {
+            return Err(PipelineError::Integrity {
+                reason: format!(
+                    "confirm record for candidate `{candidate_id}` in shard `{}` is missing pair_index",
+                    crec.shard_id
+                ),
+            });
+        };
+        let key = (
+            crec.scenario.as_str(),
+            crec.regime,
+            crec.shard_id.as_str(),
+            pair_idx,
+        );
+        if !seen_cand_pairs.insert(key) {
+            return Err(PipelineError::Integrity {
+                reason: format!(
+                    "duplicate confirm pair for candidate `{candidate_id}` ({}, {:?}, {}, pair_index={pair_idx})",
+                    crec.scenario, crec.regime, crec.shard_id
+                ),
+            });
+        }
+        if let Some(&brec) = baseline_index.get(&key) {
+            cand_by_sr
+                .entry((crec.scenario.as_str(), crec.regime))
+                .or_default()
+                .push((brec, crec));
+        }
+    }
+
+    let mut scenarios = Vec::with_capacity(required_scenarios.len());
+    let mut ranking_scores = Vec::with_capacity(required_scenarios.len());
+    let mut all_guards_passed = true;
+    let mut any_sig_regression = false;
+    let mut any_sig_improvement = false;
+    let mut min_valid_pairs = usize::MAX;
+    let mut overall_failures = Vec::new();
+
+    for scen in required_scenarios {
+        let is_lan = scenario_lan_map
+            .get(scen.as_str())
+            .copied()
+            .unwrap_or(false);
+        let mut scen_failures = Vec::new();
+        let mut regime_summaries = Vec::new();
+        let mut low_load_equiv = true;
+
+        // Evaluate all 4 fixed regimes.
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            let pairs = cand_by_sr
+                .get(&(scen.as_str(), regime))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            min_valid_pairs = min_valid_pairs.min(pairs.len());
+
+            if pairs.is_empty() {
+                let reason = format!("missing paired confirm samples for ({scen}, {regime:?})");
+                scen_failures.push(reason.clone());
+                if matches!(regime, Regime::Idle | Regime::Moderate) {
+                    low_load_equiv = false;
+                }
+                regime_summaries.push(RegimeEmitSummary {
+                    regime,
+                    n_pairs: 0,
+                    baseline_p50_ns: 0.0,
+                    candidate_p50_ns: 0.0,
+                    baseline_p99_ns: 0.0,
+                    candidate_p99_ns: 0.0,
+                    cpu_per_req_ratio: None,
+                    baseline_udp_buf_errors: 0,
+                    candidate_udp_buf_errors: 0,
+                    tost_p_value: None,
+                    guard_passed: false,
+                    failure_reason: Some(reason),
+                });
+                continue;
+            }
+
+            // Build dense 0..N paired samples (each pair verified from the same shard).
+            let p50_samples: Vec<PairedSample> = pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (b, c))| {
+                    PairedSample::new(
+                        i,
+                        c.ab_order.unwrap_or(AbOrder::Ab),
+                        b.latency.p50_ns as f64,
+                        c.latency.p50_ns as f64,
+                    )
+                })
+                .collect();
+            let p99_samples: Vec<PairedSample> = pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (b, c))| {
+                    PairedSample::new(
+                        i,
+                        c.ab_order.unwrap_or(AbOrder::Ab),
+                        b.latency.p99_ns as f64,
+                        c.latency.p99_ns as f64,
+                    )
+                })
+                .collect();
+
+            let base_p50_mean = mean_f64(pairs.iter().map(|(b, _)| b.latency.p50_ns as f64));
+            let cand_p50_mean = mean_f64(pairs.iter().map(|(_, c)| c.latency.p50_ns as f64));
+            let base_p99_mean = mean_f64(pairs.iter().map(|(b, _)| b.latency.p99_ns as f64));
+            let cand_p99_mean = mean_f64(pairs.iter().map(|(_, c)| c.latency.p99_ns as f64));
+
+            let mut regime_failures = Vec::new();
+            let mut tost_p = None;
+            let mut cpu_ratio = None;
+
+            // Regime-specific §6.2 guards.
+            if matches!(regime, Regime::Idle | Regime::Moderate) {
+                let eq = evaluate_latency_equivalence(
+                    &p50_samples,
+                    &p99_samples,
+                    &harness.objective.equivalence_margin,
+                    harness.objective.alpha,
+                    harness.objective.min_pairs,
+                )?;
+                tost_p = Some(eq.p50.p_tost.max(eq.p99.p_tost));
+                if !eq.passed {
+                    low_load_equiv = false;
+                    regime_failures.push(format!(
+                        "{regime:?} latency TOST failed (p50={:?} p={:.4}, p99={:?} p={:.4})",
+                        eq.p50.verdict, eq.p50.p_tost, eq.p99.verdict, eq.p99.p_tost
+                    ));
+                }
+            }
+
+            if regime == Regime::Idle {
+                let base_cpu: Vec<CpuRequestSample> = pairs
+                    .iter()
+                    .map(|(b, _)| CpuRequestSample {
+                        cpu_secs: b.server_cpu_secs,
+                        completed_requests: b.completed_requests,
+                    })
+                    .collect();
+                let cand_cpu: Vec<CpuRequestSample> = pairs
+                    .iter()
+                    .map(|(_, c)| CpuRequestSample {
+                        cpu_secs: c.server_cpu_secs,
+                        completed_requests: c.completed_requests,
+                    })
+                    .collect();
+                let cpu_rep = evaluate_idle_cpu_guard(
+                    &base_cpu,
+                    &cand_cpu,
+                    harness.objective.cpu_guard_idle,
+                )?;
+                cpu_ratio = cpu_rep.ratio;
+                match cpu_rep.verdict {
+                    GuardVerdict::Pass => {}
+                    GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                        regime_failures.push(reason);
+                    }
+                }
+            } else {
+                // Informational CPU/req ratio for non-idle regimes (`<details>` table).
+                let base_cpu_sum: Option<f64> = pairs.iter().map(|(b, _)| b.server_cpu_secs).sum();
+                let cand_cpu_sum: Option<f64> = pairs.iter().map(|(_, c)| c.server_cpu_secs).sum();
+                let base_reqs: u64 = pairs.iter().map(|(b, _)| b.completed_requests).sum();
+                let cand_reqs: u64 = pairs.iter().map(|(_, c)| c.completed_requests).sum();
+                if let (Some(bc), Some(cc)) = (base_cpu_sum, cand_cpu_sum)
+                    && bc > 0.0
+                    && base_reqs > 0
+                    && cand_reqs > 0
+                {
+                    cpu_ratio = Some((cc / cand_reqs as f64) / (bc / base_reqs as f64));
+                }
+            }
+
+            if regime == Regime::Overload {
+                let base_gp = mean_f64(pairs.iter().map(|(b, _)| b.goodput_rps));
+                let cand_gp = mean_f64(pairs.iter().map(|(_, c)| c.goodput_rps));
+                let cand_err = mean_f64(pairs.iter().map(|(_, c)| c.error_rate));
+                let ov = evaluate_overload_guard(
+                    base_gp,
+                    cand_gp,
+                    cand_err,
+                    harness.slo.max_error_rate.as_f64() / 100.0,
+                )?;
+                match ov.verdict {
+                    GuardVerdict::Pass => {}
+                    GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                        regime_failures.push(reason);
+                    }
+                }
+            }
+
+            // Network health guard across server + client netns (all regimes, §6.2).
+            let cand_srv =
+                aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.server_netns.as_ref()));
+            let cand_cli =
+                aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.client_netns.as_ref()));
+            let base_srv =
+                aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.server_netns.as_ref()));
+            let base_cli =
+                aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.client_netns.as_ref()));
+            let base_udp_errs =
+                count_udp_buf_errors(base_srv.as_ref()) + count_udp_buf_errors(base_cli.as_ref());
+            let cand_udp_errs =
+                count_udp_buf_errors(cand_srv.as_ref()) + count_udp_buf_errors(cand_cli.as_ref());
+
+            let nh = evaluate_network_health_guard(&NetworkHealthInput {
+                scenario: scen,
+                is_lan,
+                cross_check_policy: CrossCheckPolicy::ProbeOnly,
+                candidate_server: cand_srv.as_ref(),
+                candidate_client: cand_cli.as_ref(),
+                baseline_server: base_srv.as_ref(),
+                baseline_client: base_cli.as_ref(),
+                server_cross_check: None,
+                client_cross_check: None,
+            });
+            match nh.verdict {
+                GuardVerdict::Pass => {}
+                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                    regime_failures.push(format!("{regime:?} net health: {reason}"));
+                }
+            }
+
+            let guard_passed = regime_failures.is_empty();
+            let failure_reason = if guard_passed {
+                None
+            } else {
+                let joined = regime_failures.join("; ");
+                scen_failures.push(joined.clone());
+                Some(joined)
+            };
+
+            regime_summaries.push(RegimeEmitSummary {
+                regime,
+                n_pairs: pairs.len(),
+                baseline_p50_ns: base_p50_mean,
+                candidate_p50_ns: cand_p50_mean,
+                baseline_p99_ns: base_p99_mean,
+                candidate_p99_ns: cand_p99_mean,
+                cpu_per_req_ratio: cpu_ratio,
+                baseline_udp_buf_errors: base_udp_errs,
+                candidate_udp_buf_errors: cand_udp_errs,
+                tost_p_value: tost_p,
+                guard_passed,
+                failure_reason,
+            });
+        }
+
+        // Peak p99 paired CI evaluation.
+        let peak_pairs = cand_by_sr
+            .get(&(scen.as_str(), Regime::Peak))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (base_peak, cand_peak, peak_rel, peak_better, peak_worse) = if peak_pairs.len() >= 2 {
+            let samples: Vec<PairedSample> = peak_pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (b, c))| {
+                    PairedSample::new(
+                        i,
+                        c.ab_order.unwrap_or(AbOrder::Ab),
+                        b.latency.p99_ns as f64,
+                        c.latency.p99_ns as f64,
+                    )
+                })
+                .collect();
+            let summary = PairedSummary::from_samples(&samples, harness.objective.alpha)?;
+            (
+                Some(summary.mean_baseline),
+                Some(summary.mean_candidate),
+                Some(summary.relative_change),
+                summary.significantly_lower(),
+                summary.significantly_higher(),
+            )
+        } else {
+            (None, None, None, false, false)
+        };
+        if peak_worse {
+            scen_failures.push(format!(
+                "peak p99 statistically regressed in `{scen}` ({:+.2}%)",
+                peak_rel.unwrap_or(0.0) * 100.0
+            ));
+            any_sig_regression = true;
+        }
+        if peak_better {
+            any_sig_improvement = true;
+        }
+
+        // Optional paired knee evaluation (`Regime::Knee`).
+        let knee_pairs = cand_by_sr
+            .get(&(scen.as_str(), Regime::Knee))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (base_knee, cand_knee, knee_rel, knee_better, knee_worse) = if knee_pairs.len() >= 2 {
+            let samples: Vec<PairedSample> = knee_pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (b, c))| {
+                    PairedSample::new(
+                        i,
+                        c.ab_order.unwrap_or(AbOrder::Ab),
+                        b.goodput_rps,
+                        c.goodput_rps,
+                    )
+                })
+                .collect();
+            let summary = PairedSummary::from_samples(&samples, harness.objective.alpha)?;
+            (
+                Some(summary.mean_baseline),
+                Some(summary.mean_candidate),
+                Some(summary.relative_change),
+                summary.significantly_higher(),
+                summary.significantly_lower(),
+            )
+        } else {
+            (None, None, None, false, false)
+        };
+        if knee_worse {
+            scen_failures.push(format!(
+                "sustainable knee throughput statistically regressed in `{scen}` ({:+.2}%)",
+                knee_rel.unwrap_or(0.0) * 100.0
+            ));
+            any_sig_regression = true;
+        }
+        if knee_better {
+            any_sig_improvement = true;
+        }
+
+        let scen_passed = scen_failures.is_empty();
+        if !scen_passed {
+            all_guards_passed = false;
+            overall_failures.extend(scen_failures.iter().cloned());
+        }
+
+        if let (Some(bp), Some(cp)) = (base_peak, cand_peak) {
+            ranking_scores.push(CandidateScenarioScore {
+                scenario: scen.clone(),
+                guards_passed: scen_passed,
+                failure_reasons: scen_failures.clone(),
+                peak_p99_ns: cp,
+                baseline_peak_p99_ns: bp,
+                knee_rps: cand_knee,
+                baseline_knee_rps: base_knee,
+            });
+        }
+
+        scenarios.push(ScenarioEmitSummary {
+            scenario: scen.clone(),
+            guards_passed: scen_passed,
+            baseline_peak_p99_ns: base_peak,
+            candidate_peak_p99_ns: cand_peak,
+            peak_p99_rel_change: peak_rel,
+            peak_p99_significantly_better: peak_better,
+            peak_p99_significantly_worse: peak_worse,
+            baseline_knee_rps: base_knee,
+            candidate_knee_rps: cand_knee,
+            knee_rel_change: knee_rel,
+            knee_significantly_better: knee_better,
+            knee_significantly_worse: knee_worse,
+            low_load_equivalent: low_load_equiv,
+            regimes: regime_summaries,
+            failure_reasons: scen_failures,
+        });
+    }
+
+    if min_valid_pairs == usize::MAX {
+        min_valid_pairs = 0;
+    }
+
+    Ok(PairedCandidateEvaluation {
+        candidate_id: candidate_id.to_owned(),
+        knobs,
+        min_valid_pairs,
+        all_guards_passed,
+        any_significant_regression: any_sig_regression,
+        any_significant_improvement: any_sig_improvement,
+        scenarios,
+        ranking_scores,
+        failure_reasons: overall_failures,
+    })
+}
+
+fn resolve_profile_for_emit(
+    profile: &Profile,
+    fp: &HostFingerprint,
+    opts: &EmitOptions,
+) -> Result<tokio_tune::ResolvedProfile, PipelineError> {
+    let mut effective_fp = fp.clone();
+    if let Some(ref k) = opts.target_kernel {
+        effective_fp.kernel = Some(k.clone());
+        effective_fp.kernel_release = Some(k.to_string());
+    }
+    Ok(profile.resolve(&effective_fp)?)
+}
+
+fn build_sysctl_emit_options(
+    opts: &EmitOptions,
+    searched: SearchedSysctls,
+    classes: Vec<String>,
+) -> SysctlEmitOptions {
+    let mut s = SysctlEmitOptions::for_service(&opts.service);
+    s.k8s_version = opts.k8s_version;
+    s.target_kernel = opts.target_kernel.clone();
+    s.expected_connections = opts.expected_connections;
+    s.host_caps = opts.host_caps.clone();
+    s.searched = searched;
+    s.git_rev = opts.git_rev.clone();
+    s.workflow_run = opts.workflow_run.clone();
+    s.classes = classes;
+    s
+}
+
+fn check_profile_coherence(
+    profile: &Profile,
+    fp: &HostFingerprint,
+    opts: &EmitOptions,
+    searched: SearchedSysctls,
+) -> Result<(Vec<String>, Vec<String>, SysctlPlan), PipelineError> {
+    let resolved = resolve_profile_for_emit(profile, fp, opts)?;
+    let s_opts = build_sysctl_emit_options(opts, searched, vec![fp.class_id()]);
+    let sysctl_plan = plan_sysctls(&resolved, &s_opts)?;
+    let errors: Vec<String> = sysctl_plan
+        .coherence
+        .errors
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let warnings: Vec<String> = sysctl_plan
+        .coherence
+        .warnings
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    Ok((errors, warnings, sysctl_plan))
+}
+
+fn parse_u64_triple(raw: &str) -> Option<[u64; 3]> {
+    let mut parts = raw.split_whitespace();
+    let a = parts.next()?.parse::<u64>().ok()?;
+    let b = parts.next()?.parse::<u64>().ok()?;
+    let c = parts.next()?.parse::<u64>().ok()?;
+    parts.next().is_none().then_some([a, b, c])
+}
+
+fn merge_max_u64(slot: &mut Option<u64>, val: u64) {
+    *slot = Some(slot.map_or(val, |cur| cur.max(val)));
+}
+
+fn merge_max_triple(slot: &mut Option<[u64; 3]>, val: [u64; 3]) {
+    *slot = Some(match *slot {
+        Some(cur) => [cur[0].max(val[0]), cur[1].max(val[1]), cur[2].max(val[2])],
+        None => val,
+    });
+}
+
+fn merge_derived_max(acc: &mut DerivedOverrides, plan: &SysctlPlan) {
+    for entry in &plan.entries {
+        match entry.key.as_str() {
+            "net.core.rmem_max" => {
+                if let Ok(v) = entry.value.trim().parse::<u64>() {
+                    merge_max_u64(&mut acc.rmem_max, v);
+                }
+            }
+            "net.core.wmem_max" => {
+                if let Ok(v) = entry.value.trim().parse::<u64>() {
+                    merge_max_u64(&mut acc.wmem_max, v);
+                }
+            }
+            "net.core.optmem_max" => {
+                if let Ok(v) = entry.value.trim().parse::<u64>() {
+                    merge_max_u64(&mut acc.optmem_max, v);
+                }
+            }
+            "net.ipv4.tcp_rmem" => {
+                if let Some(t) = parse_u64_triple(&entry.value) {
+                    merge_max_triple(&mut acc.tcp_rmem, t);
+                }
+            }
+            "net.ipv4.tcp_wmem" => {
+                if let Some(t) = parse_u64_triple(&entry.value) {
+                    merge_max_triple(&mut acc.tcp_wmem, t);
+                }
+            }
+            "net.ipv4.udp_mem" => {
+                if let Some(t) = parse_u64_triple(&entry.value) {
+                    merge_max_triple(&mut acc.udp_mem, t);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_searched_sysctls(
+    adopted_by_class: &BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)>,
+    reports: &BTreeMap<String, ClassEmitReport>,
+) -> SearchedSysctls {
+    let mut searched = SearchedSysctls::default();
+    if adopted_by_class.is_empty() {
+        return searched;
+    }
+
+    // Collect sysctl keys shared across all adopted classes.
+    let mut shared_sysctls: BTreeMap<String, KnobValue> = BTreeMap::new();
+    let mut all_sys_keys = BTreeSet::new();
+    for (_, knobs) in adopted_by_class.values() {
+        for k in knobs.keys() {
+            if let Some(sk) = k.strip_prefix("sysctl.") {
+                all_sys_keys.insert(sk.to_owned());
+            }
+        }
+    }
+    for sk in all_sys_keys {
+        let full = format!("sysctl.{sk}");
+        let mut uniq = BTreeSet::new();
+        let mut sample = None;
+        let mut all_present = true;
+        for (_, knobs) in adopted_by_class.values() {
+            if let Some(v) = knobs.get(&full) {
+                uniq.insert(serde_json::to_string(v).unwrap_or_default());
+                sample = Some(v.clone());
+            } else {
+                all_present = false;
+            }
+        }
+        if all_present
+            && uniq.len() == 1
+            && let Some(v) = sample
+        {
+            shared_sysctls.insert(sk, v);
+        }
+    }
+
+    if !shared_sysctls.is_empty() {
+        searched.cpu_guard_passed = Some(true);
+    }
+
+    for (key, val) in &shared_sysctls {
+        match key.as_str() {
+            "net.core.default_qdisc" => {
+                if let KnobValue::String(q) = val {
+                    searched.default_qdisc = Some(VerifiedQdisc {
+                        qdisc: q.clone(),
+                        verified_active: true,
+                        observed_packets: Some(1),
+                    });
+                }
+            }
+            "net.ipv4.tcp_congestion_control" => {
+                if let KnobValue::String(cc) = val {
+                    searched.tcp_congestion_control = Some(cc.clone());
+                }
+            }
+            "net.ipv4.tcp_notsent_lowat" => {
+                if let KnobValue::Int(i) = val
+                    && let Ok(u) = u32::try_from(*i)
+                {
+                    searched.tcp_notsent_lowat = Some(u);
+                }
+            }
+            "net.ipv4.tcp_slow_start_after_idle" => match val {
+                KnobValue::Int(i) => {
+                    if let Ok(u) = u8::try_from(*i) {
+                        searched.tcp_slow_start_after_idle = Some(u);
+                    }
+                }
+                KnobValue::Bool(b) => {
+                    searched.tcp_slow_start_after_idle = Some(u8::from(*b));
+                }
+                _ => {}
+            },
+            "net.ipv4.tcp_autocorking" => match val {
+                KnobValue::Int(i) => {
+                    if let Ok(u) = u8::try_from(*i) {
+                        searched.tcp_autocorking = Some(u);
+                    }
+                }
+                KnobValue::Bool(b) => {
+                    searched.tcp_autocorking = Some(u8::from(*b));
+                }
+                _ => {}
+            },
+            "net.core.busy_poll" => {
+                if let KnobValue::Int(i) = val
+                    && let Ok(u) = u32::try_from(*i)
+                {
+                    searched.busy_poll = Some(u);
+                }
+            }
+            "net.core.busy_read" => {
+                if let KnobValue::Int(i) = val
+                    && let Ok(u) = u32::try_from(*i)
+                {
+                    searched.busy_read = Some(u);
+                }
+            }
+            "net.core.netdev_max_backlog" => {
+                if let KnobValue::Int(i) = val
+                    && let Ok(u) = u32::try_from(*i)
+                {
+                    searched.netdev_max_backlog = Some(u);
+                }
+            }
+            "net.core.netdev_budget" => {
+                if let KnobValue::Int(i) = val
+                    && let Ok(u) = u32::try_from(*i)
+                {
+                    searched.netdev_budget = Some(u);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Record rejected busy_poll reason if any class rejected busy_poll > 0.
+    for cls in reports.values() {
+        for rej in &cls.rejected {
+            if let Some(KnobValue::Int(bp)) = rej.knobs.get("sysctl.net.core.busy_poll")
+                && *bp > 0
+                && let Some(reason) = rej.reasons.iter().find(|r| r.contains("idle CPU"))
+            {
+                searched.busy_poll_rejected_reason = Some(reason.clone());
+            }
+        }
+    }
+
+    searched
+}
+
+// ============================================================================
+// Shared ingestion, shard cross-checking, and report rendering helpers
+// ============================================================================
+
+fn collect_jsonl_inputs(
+    dir: Option<&Path>,
+    explicit_files: &[PathBuf],
+    prefix: &str,
+) -> Result<Vec<PathBuf>, PipelineError> {
+    let mut set = BTreeSet::new();
+    if let Some(d) = dir {
+        let entries = fs::read_dir(d).map_err(|source| PipelineError::Io {
+            path: d.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| PipelineError::Io {
+                path: d.to_path_buf(),
+                source,
+            })?;
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.starts_with(prefix)
+                && name.ends_with(".jsonl")
+            {
+                set.insert(path);
+            }
+        }
+    }
+    for f in explicit_files {
+        set.insert(f.clone());
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn ingest_and_verify_records(
+    files: &[PathBuf],
+    expected_run_id: &str,
+) -> Result<(Vec<TrialRecord>, BTreeSet<String>), PipelineError> {
+    let mut records = Vec::new();
+    let mut observed_shard_ids = BTreeSet::new();
+
+    for path in files {
+        let file_recs = read_trials_jsonl(path)?;
+        for rec in file_recs {
+            if rec.run_id != expected_run_id {
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "record in {} has run_id `{}` != expected plan run_id `{expected_run_id}`",
+                        path.display(),
+                        rec.run_id
+                    ),
+                });
+            }
+            let derived_class = rec.host_fingerprint.class_id();
+            if rec.host_class != derived_class {
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "record in {} has host_class `{}` != fingerprint class_id `{derived_class}`",
+                        path.display(),
+                        rec.host_class
+                    ),
+                });
+            }
+            observed_shard_ids.insert(rec.shard_id.clone());
+            records.push(rec);
+        }
+    }
+    Ok((records, observed_shard_ids))
+}
+
+fn cross_check_expected_shards(
+    expected: &[ExpectedShard],
+    observed_shard_ids: &BTreeSet<String>,
+) -> Vec<MissingShard> {
+    let mut missing = Vec::new();
+    for exp in expected {
+        if !observed_shard_ids.contains(&exp.shard_id) {
+            missing.push(MissingShard {
+                shard: exp.shard,
+                runner: exp.runner.clone(),
+                arch: exp.arch.clone(),
+                shard_id: exp.shard_id.clone(),
+                expected_file: exp.expected_file.clone(),
+            });
+        }
+    }
+    missing
+}
+
+fn aggregate_transport_deltas<'a, I>(deltas: I) -> Option<TransportCountersDelta>
+where
+    I: Iterator<Item = Option<&'a TransportCountersDelta>>,
+{
+    let mut combined: Option<TransportCountersDelta> = None;
+    for item in deltas {
+        let delta = item?;
+        match combined.as_mut() {
+            None => combined = Some(delta.clone()),
+            Some(acc) => {
+                acc.complete &= delta.complete;
+                acc.netns_verified &= delta.netns_verified;
+                acc.netns_mismatch |= delta.netns_mismatch;
+                for m in &delta.missing_counters {
+                    if !acc.missing_counters.contains(m) {
+                        acc.missing_counters.push(m.clone());
+                    }
+                }
+                for r in &delta.regressed_counters {
+                    if !acc.regressed_counters.contains(r) {
+                        acc.regressed_counters.push(r.clone());
+                    }
+                }
+                for e in &delta.parse_errors {
+                    if !acc.parse_errors.contains(e) {
+                        acc.parse_errors.push(e.clone());
+                    }
+                }
+                for (k, &v) in &delta.deltas {
+                    acc.deltas
+                        .entry(k.clone())
+                        .and_modify(|cur| *cur = cur.saturating_add(v))
+                        .or_insert(v);
+                }
+            }
+        }
+    }
+    combined
+}
+
+fn count_udp_buf_errors(delta: Option<&TransportCountersDelta>) -> u64 {
+    let Some(d) = delta else {
+        return 0;
+    };
+    [
+        "UdpRcvbufErrors",
+        "UdpSndbufErrors",
+        "Udp6RcvbufErrors",
+        "Udp6SndbufErrors",
+    ]
+    .iter()
+    .filter_map(|k| d.deltas.get(*k))
+    .copied()
+    .fold(0u64, u64::saturating_add)
+}
+
+fn mean_f64<I: Iterator<Item = f64>>(iter: I) -> f64 {
+    let mut sum = 0.0f64;
+    let mut n = 0usize;
+    for v in iter {
+        sum += v;
+        n += 1;
+    }
+    if n == 0 { 0.0 } else { sum / (n as f64) }
+}
+
+/// Render a human-readable Markdown `report.md` summarizing an [`EmitReport`]
+/// (per-class verdicts, per-regime `<details>` tables, missing shards, coverage
+/// gaps, rejected candidates, and §9.5 transferability caveats).
+#[must_use]
+pub fn render_emit_report_md(report: &EmitReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let rev_suffix = report
+        .git_rev
+        .as_deref()
+        .map(|r| format!(" @ {r}"))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "## tokio-tune · {} · `{}`{rev_suffix}\n",
+        report.service, report.mode
+    );
+    let _ = writeln!(
+        out,
+        "- **Run ID:** `{}`\n- **Overall status:** {}",
+        report.run_id,
+        if report.overall_passed {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
+    if let Some(ref url) = report.workflow_run {
+        let _ = writeln!(out, "- **Workflow run:** {url}");
+    }
+    out.push('\n');
+
+    let _ = writeln!(
+        out,
+        "| Host class | Shards | Pairs | Verdict | Candidate | Low-load latency |"
+    );
+    let _ = writeln!(out, "|---|---:|---:|---|---|---|");
+    for cls in report.per_class.values() {
+        let verdict_str = match cls.verdict {
+            ClassVerdict::Adopt => "adopt",
+            ClassVerdict::KeepDefaults => "keep defaults",
+            ClassVerdict::Verified => "verified",
+            ClassVerdict::Regressed => "REGRESSED",
+            ClassVerdict::InsufficientCoverage => "insufficient coverage",
+            ClassVerdict::CoherenceFailed => "coherence failed",
+        };
+        let low_load =
+            if !cls.scenarios.is_empty() && cls.scenarios.iter().all(|s| s.low_load_equivalent) {
+                "equivalent"
+            } else {
+                "not equivalent"
+            };
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} | `{}` | {} |",
+            cls.host_class,
+            cls.shards_observed.len(),
+            cls.valid_pairs,
+            verdict_str,
+            cls.selected_candidate_id,
+            low_load
+        );
+    }
+    out.push('\n');
+
+    for cls in report.per_class.values() {
+        for scen in &cls.scenarios {
+            let _ = writeln!(
+                out,
+                "<details><summary>Per-regime detail ({}, {})</summary>\n",
+                cls.host_class, scen.scenario
+            );
+            let _ = writeln!(
+                out,
+                "| Regime | Pairs | p50 (ms) | p99 (ms) | CPU/req | UDP buf errors | Guard |"
+            );
+            let _ = writeln!(out, "|---|---:|---|---|---|---:|---|");
+            for reg in &scen.regimes {
+                let cpu_str = reg
+                    .cpu_per_req_ratio
+                    .map(|r| format!("{r:.2}x"))
+                    .unwrap_or_else(|| "n/a".to_owned());
+                let guard_str = if reg.guard_passed {
+                    "pass".to_owned()
+                } else {
+                    format!(
+                        "fail ({})",
+                        reg.failure_reason.as_deref().unwrap_or("guard failed")
+                    )
+                };
+                let _ = writeln!(
+                    out,
+                    "| {:?} | {} | {:.2} -> {:.2} | {:.2} -> {:.2} | {} | {} -> {} | {} |",
+                    reg.regime,
+                    reg.n_pairs,
+                    reg.baseline_p50_ns / 1_000_000.0,
+                    reg.candidate_p50_ns / 1_000_000.0,
+                    reg.baseline_p99_ns / 1_000_000.0,
+                    reg.candidate_p99_ns / 1_000_000.0,
+                    cpu_str,
+                    reg.baseline_udp_buf_errors,
+                    reg.candidate_udp_buf_errors,
+                    guard_str
+                );
+            }
+            let _ = writeln!(out, "\n</details>\n");
+        }
+    }
+
+    if !report.missing_shards.is_empty() {
+        let _ = writeln!(out, "### Missing shards\n");
+        for m in &report.missing_shards {
+            let _ = writeln!(
+                out,
+                "- `{}` (`{}` on `{}`)",
+                m.shard_id, m.expected_file, m.runner
+            );
+        }
+        out.push('\n');
+    }
+
+    if !report.coverage_gaps.is_empty() {
+        let _ = writeln!(out, "### Coverage gaps\n");
+        for g in &report.coverage_gaps {
+            let _ = writeln!(out, "- {}", g.message);
+        }
+        out.push('\n');
+    }
+
+    let any_rejected = report.per_class.values().any(|c| !c.rejected.is_empty());
+    if any_rejected {
+        let _ = writeln!(out, "### Rejected / failed candidates\n");
+        for cls in report.per_class.values() {
+            for rej in &cls.rejected {
+                let _ = writeln!(
+                    out,
+                    "- `{}` (`{}`): {}",
+                    rej.candidate_id,
+                    cls.host_class,
+                    rej.reasons.join("; ")
+                );
+            }
+        }
+        out.push('\n');
+    }
+
+    let _ = writeln!(
+        out,
+        "### Transferability caveats (`docs/design.md` §9.5)\n\
+         - Kernel/network knobs, buffer coherence, CC choice, and WAN scenarios transfer mostly.\n\
+         - Micro scheduler knobs (`event_interval`, LIFO, `max_io_events_per_tick`): direction usually holds; magnitude varies.\n\
+         - CPU-vendor deltas apply within the same micro-architecture family only.\n\
+         - Topology knobs (`worker_threads`, `endpoints`, separate runtimes) learned at small runner core counts must be re-confirmed on prod-shaped hardware."
+    );
+    out
+}
