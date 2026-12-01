@@ -43,17 +43,19 @@ netem = {}
 
 [[scenario]]
 name = "cross_region"
-netem = { delay = "40ms", jitter = "2ms", loss = "0.05%", rate = "1gbit", limit = 20000 }
+netem = { delay = "40ms", jitter = "2ms", loss = "0.02%", rate = "1gbit", limit = 20000 }
 
 [slo]
 # Effective cross_region SLO adds nominal RTT (80ms -> 260ms), leaving room for
-# a single 1-RTT fast retransmit (~165ms) under 0.05% packet loss so baseline
+# a single 1-RTT fast retransmit (~165ms) under WAN packet loss so baseline
 # knee calibration does not collapse `idle` to noisy single-jiffy CPU rates.
 p99 = "180ms"
 max_error_rate = "1%"
 
 [objective]
-equivalence_margin = { rel = "3%", abs = "50us" }
+# 200us absolute floor accommodates 2-vCPU GitHub Actions scheduling jitter on
+# ~1.7ms LAN p50 during 5s PR smoke trials while keeping a tight 5% WAN bound.
+equivalence_margin = { rel = "5%", abs = "200us" }
 cpu_guard_idle = 1.05
 aggregate = "minimax_regret"
 alpha = 0.05

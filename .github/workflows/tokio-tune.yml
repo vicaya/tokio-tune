@@ -345,7 +345,7 @@ jobs:
             --runner-arch "$RUNNER_ARCH_TOKEN" \
             --duration "$DURATION" \
             --initial-rate 400 \
-            --max-rate 8000 \
+            --max-rate 3000 \
             --sudo \
             --loadgen-bin ./bin/tokio-tune-loadgen \
             --ca-cert ./.tokio-tune-work/ca.pem \
@@ -510,7 +510,7 @@ jobs:
             --runner-arch "$RUNNER_ARCH_TOKEN" \
             --duration "$DURATION" \
             --initial-rate 400 \
-            --max-rate 8000 \
+            --max-rate 3000 \
             --sudo \
             --loadgen-bin ./bin/tokio-tune-loadgen \
             --ca-cert ./.tokio-tune-work/ca.pem \

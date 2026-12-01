@@ -19,7 +19,9 @@ reuse_port = false
 [quinn.public]
 socket = "quic_public"
 endpoints = 1
-congestion = "bbr"
+# `cubic` avoids quinn 0.11 BBR ProbeRTT cwnd=4 (~200ms) tail spikes under WAN
+# loss; `[space.quinn.public]` still searches both `cubic` and `bbr` in `tune`.
+congestion = "cubic"
 initial_rtt = "80ms"
 receive_window = "bdp * 2"
 stream_receive_window = "bdp"

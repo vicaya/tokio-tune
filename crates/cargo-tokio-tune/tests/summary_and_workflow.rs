@@ -1487,3 +1487,196 @@ fn network_health_guard_formats_nstat_counter_mismatch_details() {
         other => panic!("expected Discard verdict, got {other:?}"),
     }
 }
+
+#[test]
+fn verify_lan_retransmit_guard_distinguishes_noise_from_real_increase() {
+    use cargo_tokio_tune::pipeline::{
+        COMMITTED_CANDIDATE_ID, EmitOptions, PlanOptions, build_plan, run_emit,
+    };
+    use tokio_tune_probe::TransportCountersDelta;
+
+    let root = repo_root();
+    let cfg_path = root.join("tuning/ref-server/tokio-tune.toml");
+    let profile_path = root.join("tuning/ref-server/profile.toml");
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let dir = temp_dir("lan-retrans-paired");
+
+    let plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            service: Some("ref-server".to_owned()),
+            run_id: "lan-retrans-1".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            points: None,
+            seed: 0,
+            profile_path: Some(profile_path.clone()),
+            expected_connections: 1_000,
+            min_shards_per_class: 1,
+            top_k: 4,
+            confirm_replicates: 4,
+        },
+    )
+    .unwrap();
+
+    let netns_with_retrans = |retrans: u64| {
+        let mut deltas = BTreeMap::new();
+        for key in [
+            "UdpRcvbufErrors",
+            "UdpSndbufErrors",
+            "UdpInErrors",
+            "TcpInSegs",
+            "TcpOutSegs",
+        ] {
+            deltas.insert(key.to_owned(), 0);
+        }
+        deltas.insert("TcpRetransSegs".to_owned(), retrans);
+        Some(TransportCountersDelta {
+            before_netns_inode: Some("net:[1]".to_owned()),
+            after_netns_inode: Some("net:[1]".to_owned()),
+            netns_verified: true,
+            netns_mismatch: false,
+            deltas,
+            missing_counters: Vec::new(),
+            regressed_counters: Vec::new(),
+            parse_errors: Vec::new(),
+            complete: true,
+        })
+    };
+
+    let fp = fp_intel();
+
+    // Case 1: Zero-mean veth RACK-TLP noise (`cand_sum = 7 > base_sum = 6`, diffs = [+1,-1,+2,-1]).
+    let noise_dir = dir.join("noise");
+    fs::create_dir_all(&noise_dir).unwrap();
+    let noise_file = noise_dir.join("confirm-0-X64.jsonl");
+    let noise_retrans: [(u64, u64); 4] = [(1, 2), (2, 1), (1, 3), (2, 1)];
+    for scen in ["lan", "cross_region"] {
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            for (pair_idx, &(b_ret, c_ret)) in noise_retrans.iter().enumerate() {
+                let mut base = make_trial(
+                    "shard-0-X64",
+                    "baseline",
+                    true,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    4_000_000,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                base.run_id = "lan-retrans-1".to_owned();
+                base.server_netns = netns_with_retrans(b_ret);
+                base.client_netns = netns_with_retrans(b_ret);
+
+                let mut cand = make_trial(
+                    "shard-0-X64",
+                    COMMITTED_CANDIDATE_ID,
+                    false,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    3_980_000,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                cand.run_id = "lan-retrans-1".to_owned();
+                cand.server_netns = netns_with_retrans(c_ret);
+                cand.client_netns = netns_with_retrans(c_ret);
+
+                append_trial_jsonl(&noise_file, &base).unwrap();
+                append_trial_jsonl(&noise_file, &cand).unwrap();
+            }
+        }
+    }
+    let mut opts = EmitOptions::new(PipelineMode::Verify, "ref-server");
+    opts.confirm_files = vec![noise_file];
+    opts.profile_path = Some(profile_path.clone());
+    let noise_outcome = run_emit(&harness, &plan, &opts).unwrap();
+    assert!(
+        noise_outcome.report.overall_passed,
+        "non-significant LAN RACK-TLP noise must pass:\n{}",
+        noise_outcome.report_markdown
+    );
+
+    // Case 2: Consistent real LAN retransmit increase (`diffs = [+10, +11, +11, +12]`, p << 0.05) must fail.
+    let reg_dir = dir.join("reg");
+    fs::create_dir_all(&reg_dir).unwrap();
+    let reg_file = reg_dir.join("confirm-0-X64.jsonl");
+    let reg_retrans: [(u64, u64); 4] = [(0, 10), (1, 12), (0, 11), (1, 13)];
+    for scen in ["lan", "cross_region"] {
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            for (pair_idx, &(b_ret, c_ret)) in reg_retrans.iter().enumerate() {
+                let mut base = make_trial(
+                    "shard-0-X64",
+                    "baseline",
+                    true,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    4_000_000,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                base.run_id = "lan-retrans-1".to_owned();
+                base.server_netns = netns_with_retrans(b_ret);
+                base.client_netns = netns_with_retrans(0);
+
+                let mut cand = make_trial(
+                    "shard-0-X64",
+                    COMMITTED_CANDIDATE_ID,
+                    false,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    3_980_000,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                cand.run_id = "lan-retrans-1".to_owned();
+                cand.server_netns = netns_with_retrans(c_ret);
+                cand.client_netns = netns_with_retrans(0);
+
+                append_trial_jsonl(&reg_file, &base).unwrap();
+                append_trial_jsonl(&reg_file, &cand).unwrap();
+            }
+        }
+    }
+    let mut reg_opts = EmitOptions::new(PipelineMode::Verify, "ref-server");
+    reg_opts.confirm_files = vec![reg_file];
+    reg_opts.profile_path = Some(profile_path);
+    let reg_outcome = run_emit(&harness, &plan, &reg_opts).unwrap();
+    assert!(
+        !reg_outcome.report.overall_passed,
+        "statistically significant LAN retransmit increase must fail verify"
+    );
+    assert!(
+        reg_outcome
+            .report_markdown
+            .contains("server.TcpRetransSegs increased in LAN scenario `lan`"),
+        "expected LAN retransmit failure detail:\n{}",
+        reg_outcome.report_markdown
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

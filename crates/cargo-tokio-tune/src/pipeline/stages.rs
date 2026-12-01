@@ -40,6 +40,7 @@ use crate::stats::{
     TostVerdict, TrialRecord, TrialStatus, append_trial_jsonl_to_writer, calibrate_knee,
     evaluate_idle_cpu_guard, evaluate_latency_equivalence, evaluate_network_health_guard,
     evaluate_overload_guard, open_regular_file_nofollow, rank_candidates, read_trials_jsonl,
+    student_t_cdf,
 };
 use crate::sysctl::{
     BaselineSysctls, DEFAULT_EXPECTED_CONNECTIONS, DEFAULT_PAGE_SIZE_BYTES, DerivedOverrides,
@@ -4636,8 +4637,13 @@ fn evaluate_paired_candidate(
                 if !passed_low_load {
                     low_load_equiv = false;
                     regime_failures.push(format!(
-                        "{regime:?} latency TOST failed (p50={:?} p={:.4}, p99={:?} p={:.4})",
-                        eq.p50.verdict, eq.p50.p_tost, eq.p99.verdict, eq.p99.p_tost
+                        "{regime:?} latency TOST failed (p50={:?} p={:.4} p_upper={:.4}, p99={:?} p={:.4} p_upper={:.4})",
+                        eq.p50.verdict,
+                        eq.p50.p_tost,
+                        eq.p50.p_upper,
+                        eq.p99.verdict,
+                        eq.p99.p_tost,
+                        eq.p99.p_upper
                     ));
                 } else if shard_count >= 2
                     && let Some(reason) = check_low_load_shard_consensus(
@@ -4729,7 +4735,13 @@ fn evaluate_paired_candidate(
             // Network health guard across server + client netns (all regimes, §6.2),
             // enforcing both pooled and per-shard consensus.
             let (base_udp_errs, cand_udp_errs, nh_failure) =
-                check_network_health_with_shard_consensus(scen, is_lan, pairs, &pairs_by_shard);
+                check_network_health_with_shard_consensus(
+                    scen,
+                    is_lan,
+                    pairs,
+                    &pairs_by_shard,
+                    harness.objective.alpha,
+                );
             if let Some(reason) = nh_failure {
                 regime_failures.push(format!("{regime:?} net health: {reason}"));
             }
@@ -4825,8 +4837,13 @@ fn evaluate_paired_candidate(
         };
         let mut knee_net_health_passed = true;
         if !knee_pairs.is_empty() {
-            let (_, _, knee_nh_failure) =
-                check_network_health_with_shard_consensus(scen, is_lan, knee_pairs, &knee_by_shard);
+            let (_, _, knee_nh_failure) = check_network_health_with_shard_consensus(
+                scen,
+                is_lan,
+                knee_pairs,
+                &knee_by_shard,
+                harness.objective.alpha,
+            );
             if let Some(reason) = knee_nh_failure {
                 knee_net_health_passed = false;
                 scen_failures.push(format!("Knee net health: {reason}"));
@@ -5202,24 +5219,56 @@ fn check_overload_shard_consensus(
     Ok(None)
 }
 
-fn check_network_health_with_shard_consensus(
+fn check_delta_complete(label: &str, delta: Option<&TransportCountersDelta>) -> Option<String> {
+    match delta {
+        None => Some(format!("{label}: missing transport counter delta")),
+        Some(d)
+            if !d.complete
+                || !d.netns_verified
+                || d.netns_mismatch
+                || !d.missing_counters.is_empty()
+                || !d.regressed_counters.is_empty()
+                || !d.parse_errors.is_empty() =>
+        {
+            Some(format!(
+                "{label}: incomplete transport counter delta (complete={}, netns_verified={}, netns_mismatch={}, missing={:?}, regressed={:?}, parse_errors={:?})",
+                d.complete,
+                d.netns_verified,
+                d.netns_mismatch,
+                d.missing_counters,
+                d.regressed_counters,
+                d.parse_errors
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Evaluate the §6.2 network health guard on a slice of paired trials:
+/// - Strict counter completeness and zero UDP buffer errors (`UdpRcvbufErrors`,
+///   `UdpSndbufErrors`, `Udp6*`) in both `server` and `client` namespaces.
+/// - On LAN scenarios (`is_lan == true`), verifies baseline counter
+///   completeness and tests each endpoint's paired `TcpRetransSegs` deltas
+///   with a one-sided paired t-test (`H1: E[cand - base] > 0` at `alpha`) when
+///   `pairs.len() >= 2` (falling back to strict `cand > base` for a single
+///   pair), so random zero-mean hypervisor RACK-TLP probes on `veth` do not
+///   fail A/A runs while real retransmit regressions and forged-shard attacks
+///   are rejected.
+fn evaluate_pair_slice_network_health(
     scen: &str,
     is_lan: bool,
     pairs: &[TrialPair<'_>],
-    by_shard: &BTreeMap<&str, Vec<TrialPair<'_>>>,
-) -> (u64, u64, Option<String>) {
+    alpha: f64,
+) -> Option<String> {
     let cand_srv = aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.server_netns.as_ref()));
     let cand_cli = aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.client_netns.as_ref()));
     let base_srv = aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.server_netns.as_ref()));
     let base_cli = aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.client_netns.as_ref()));
-    let base_udp_errs =
-        count_udp_buf_errors(base_srv.as_ref()) + count_udp_buf_errors(base_cli.as_ref());
-    let cand_udp_errs =
-        count_udp_buf_errors(cand_srv.as_ref()) + count_udp_buf_errors(cand_cli.as_ref());
 
+    // 1. Strict candidate completeness and zero UDP buffer errors.
     let nh = evaluate_network_health_guard(&NetworkHealthInput {
         scenario: scen,
-        is_lan,
+        is_lan: false,
         cross_check_policy: CrossCheckPolicy::ProbeOnly,
         candidate_server: cand_srv.as_ref(),
         candidate_client: cand_cli.as_ref(),
@@ -5231,8 +5280,107 @@ fn check_network_health_with_shard_consensus(
     match nh.verdict {
         GuardVerdict::Pass => {}
         GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
-            return (base_udp_errs, cand_udp_errs, Some(reason));
+            return Some(reason);
         }
+    }
+
+    if !is_lan {
+        return None;
+    }
+
+    // 2. Baseline completeness on LAN (fail closed).
+    let mut discard_reasons = Vec::new();
+    if let Some(r) = check_delta_complete("baseline.server", base_srv.as_ref()) {
+        discard_reasons.push(r);
+    }
+    if let Some(r) = check_delta_complete("baseline.client", base_cli.as_ref()) {
+        discard_reasons.push(r);
+    }
+
+    let mut violations = Vec::new();
+    for (ns_label, get_ns) in [
+        (
+            "server",
+            (|r: &TrialRecord| r.server_netns.as_ref())
+                as fn(&TrialRecord) -> Option<&TransportCountersDelta>,
+        ),
+        ("client", |r: &TrialRecord| r.client_netns.as_ref()),
+    ] {
+        let mut base_sum = 0u64;
+        let mut cand_sum = 0u64;
+        let mut diffs = Vec::with_capacity(pairs.len());
+        let mut missing = false;
+        for &(b, c) in pairs {
+            let Some(b_val) = get_ns(b).and_then(|d| d.deltas.get("TcpRetransSegs").copied())
+            else {
+                discard_reasons.push(format!("baseline.{ns_label}: missing TcpRetransSegs"));
+                missing = true;
+                break;
+            };
+            let Some(c_val) = get_ns(c).and_then(|d| d.deltas.get("TcpRetransSegs").copied())
+            else {
+                discard_reasons.push(format!("candidate.{ns_label}: missing TcpRetransSegs"));
+                missing = true;
+                break;
+            };
+            base_sum = base_sum.saturating_add(b_val);
+            cand_sum = cand_sum.saturating_add(c_val);
+            diffs.push((c_val as f64) - (b_val as f64));
+        }
+        if missing || cand_sum <= base_sum {
+            continue;
+        }
+        if diffs.len() < 2 {
+            violations.push(format!(
+                "{ns_label}.TcpRetransSegs increased in LAN scenario `{scen}`: candidate={cand_sum} > baseline={base_sum}"
+            ));
+            continue;
+        }
+        let n = diffs.len();
+        let mean = diffs.iter().sum::<f64>() / (n as f64);
+        let var = diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / ((n - 1) as f64);
+        let se = (var / (n as f64)).sqrt();
+        let p_increase = if se == 0.0 {
+            0.0
+        } else {
+            student_t_cdf(mean / se, n - 1)
+                .map(|cdf| (1.0 - cdf).clamp(0.0, 1.0))
+                .unwrap_or(0.0)
+        };
+        if p_increase < alpha {
+            violations.push(format!(
+                "{ns_label}.TcpRetransSegs increased in LAN scenario `{scen}`: candidate={cand_sum} > baseline={base_sum} (paired p={p_increase:.4} < {alpha})"
+            ));
+        }
+    }
+
+    if !discard_reasons.is_empty() {
+        return Some(discard_reasons.join("; "));
+    }
+    if !violations.is_empty() {
+        return Some(violations.join("; "));
+    }
+    None
+}
+
+fn check_network_health_with_shard_consensus(
+    scen: &str,
+    is_lan: bool,
+    pairs: &[TrialPair<'_>],
+    by_shard: &BTreeMap<&str, Vec<TrialPair<'_>>>,
+    alpha: f64,
+) -> (u64, u64, Option<String>) {
+    let cand_srv = aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.server_netns.as_ref()));
+    let cand_cli = aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.client_netns.as_ref()));
+    let base_srv = aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.server_netns.as_ref()));
+    let base_cli = aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.client_netns.as_ref()));
+    let base_udp_errs =
+        count_udp_buf_errors(base_srv.as_ref()) + count_udp_buf_errors(base_cli.as_ref());
+    let cand_udp_errs =
+        count_udp_buf_errors(cand_srv.as_ref()) + count_udp_buf_errors(cand_cli.as_ref());
+
+    if let Some(reason) = evaluate_pair_slice_network_health(scen, is_lan, pairs, alpha) {
+        return (base_udp_errs, cand_udp_errs, Some(reason));
     }
 
     // Per-shard and leave-one-shard-out network health consensus prevents a
@@ -5243,28 +5391,9 @@ fn check_network_health_with_shard_consensus(
         let mut passing_shards = 0usize;
         let mut first_failure: Option<String> = None;
         for spairs in by_shard.values() {
-            let s_cand_srv =
-                aggregate_transport_deltas(spairs.iter().map(|(_, c)| c.server_netns.as_ref()));
-            let s_cand_cli =
-                aggregate_transport_deltas(spairs.iter().map(|(_, c)| c.client_netns.as_ref()));
-            let s_base_srv =
-                aggregate_transport_deltas(spairs.iter().map(|(b, _)| b.server_netns.as_ref()));
-            let s_base_cli =
-                aggregate_transport_deltas(spairs.iter().map(|(b, _)| b.client_netns.as_ref()));
-            let s_nh = evaluate_network_health_guard(&NetworkHealthInput {
-                scenario: scen,
-                is_lan,
-                cross_check_policy: CrossCheckPolicy::ProbeOnly,
-                candidate_server: s_cand_srv.as_ref(),
-                candidate_client: s_cand_cli.as_ref(),
-                baseline_server: s_base_srv.as_ref(),
-                baseline_client: s_base_cli.as_ref(),
-                server_cross_check: None,
-                client_cross_check: None,
-            });
-            match s_nh.verdict {
-                GuardVerdict::Pass => passing_shards += 1,
-                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+            match evaluate_pair_slice_network_health(scen, is_lan, spairs, alpha) {
+                None => passing_shards += 1,
+                Some(reason) => {
                     if first_failure.is_none() {
                         first_failure = Some(reason);
                     }
@@ -5289,36 +5418,14 @@ fn check_network_health_with_shard_consensus(
                 .filter(|&(&sid, _)| sid != drop_sid)
                 .flat_map(|(_, sp)| sp.iter().copied())
                 .collect();
-            let r_cand_srv =
-                aggregate_transport_deltas(rem.iter().map(|(_, c)| c.server_netns.as_ref()));
-            let r_cand_cli =
-                aggregate_transport_deltas(rem.iter().map(|(_, c)| c.client_netns.as_ref()));
-            let r_base_srv =
-                aggregate_transport_deltas(rem.iter().map(|(b, _)| b.server_netns.as_ref()));
-            let r_base_cli =
-                aggregate_transport_deltas(rem.iter().map(|(b, _)| b.client_netns.as_ref()));
-            let r_nh = evaluate_network_health_guard(&NetworkHealthInput {
-                scenario: scen,
-                is_lan,
-                cross_check_policy: CrossCheckPolicy::ProbeOnly,
-                candidate_server: r_cand_srv.as_ref(),
-                candidate_client: r_cand_cli.as_ref(),
-                baseline_server: r_base_srv.as_ref(),
-                baseline_client: r_base_cli.as_ref(),
-                server_cross_check: None,
-                client_cross_check: None,
-            });
-            match r_nh.verdict {
-                GuardVerdict::Pass => {}
-                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
-                    return (
-                        base_udp_errs,
-                        cand_udp_errs,
-                        Some(format!(
-                            "leave-one-shard-out network health guard failed after excluding shard `{drop_sid}`: {reason}"
-                        )),
-                    );
-                }
+            if let Some(reason) = evaluate_pair_slice_network_health(scen, is_lan, &rem, alpha) {
+                return (
+                    base_udp_errs,
+                    cand_udp_errs,
+                    Some(format!(
+                        "leave-one-shard-out network health guard failed after excluding shard `{drop_sid}`: {reason}"
+                    )),
+                );
             }
         }
     }
