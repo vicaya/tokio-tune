@@ -1,0 +1,759 @@
+name: tokio-tune
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Pipeline mode (verify gates committed profile; tune discovers new settings)"
+        type: choice
+        options: [verify, tune]
+        default: verify
+      service:
+        description: "Service name under tuning/<svc>/"
+        type: string
+        default: ref-server
+      shards:
+        description: "Explore shard count in tune mode (or confirm shard count in verify mode)"
+        type: string
+        default: "6"
+      confirm_shards:
+        description: "Confirm shard count in tune mode (empty = same as shards)"
+        type: string
+        default: ""
+      min_shards_per_class:
+        description: "Minimum confirm shards per host class before flagging coverage gap"
+        type: string
+        default: "3"
+      points:
+        description: "Sobol design points in tune mode (empty = auto)"
+        type: string
+        default: ""
+      replicates:
+        description: "Paired A/B/B/A replicates per confirm shard"
+        type: string
+        default: "4"
+      duration:
+        description: "Measurement duration per trial (e.g. 10s)"
+        type: string
+        default: "10s"
+  schedule:
+    - cron: "0 6 * * 1"
+  pull_request:
+    paths:
+      - "Cargo.lock"
+      - "tuning/**"
+
+# Strict least privilege by default; only the isolated `open-pr` job (which
+# runs zero built binaries and only on default-branch `workflow_dispatch` tune
+# runs) requests write permissions (§9.4, §9.5).
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build generic binaries (${{ matrix.runner }})
+    # Ephemeral GitHub-hosted runners only; never add self-hosted labels to a
+    # pull_request-triggered workflow (§9.5).
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build release binaries with generic target-cpu
+        run: |
+          # Generic target-cpu (§9.4): never enable target-cpu=native so all
+          # CPU classes execute identical codegen.
+          unset RUSTFLAGS
+          cargo build --release --locked \
+            -p tokio-tune-ref-server \
+            -p cargo-tokio-tune \
+            -p tokio-tune-loadgen
+
+      - name: Pack flat bin.tar preserving exec bits
+        run: |
+          mkdir -p dist/bin
+          cp target/release/ref-server \
+             target/release/cargo-tokio-tune \
+             target/release/tokio-tune-loadgen \
+             dist/bin/
+          chmod 0755 dist/bin/ref-server \
+                     dist/bin/cargo-tokio-tune \
+                     dist/bin/tokio-tune-loadgen
+          tar -C dist -cf bin.tar bin
+
+      - name: Upload bin tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ runner.arch }}
+          path: bin.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  plan:
+    name: Plan matrix & design
+    needs: build
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      confirm_matrix: ${{ steps.plan.outputs.confirm_matrix }}
+      mode: ${{ steps.plan.outputs.mode }}
+      run_id: ${{ steps.plan.outputs.run_id }}
+      service: ${{ steps.plan.outputs.service }}
+      duration: ${{ steps.plan.outputs.duration }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-${{ runner.arch }}
+
+      - name: Extract bin.tar
+        run: tar --no-same-owner -xf bin.tar
+
+      - name: Generate plan.json and matrix outputs
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_SERVICE: ${{ inputs.service }}
+          INPUT_SHARDS: ${{ inputs.shards }}
+          INPUT_CONFIRM_SHARDS: ${{ inputs.confirm_shards }}
+          INPUT_MIN_SHARDS_PER_CLASS: ${{ inputs.min_shards_per_class }}
+          INPUT_POINTS: ${{ inputs.points }}
+          INPUT_REPLICATES: ${{ inputs.replicates }}
+          INPUT_DURATION: ${{ inputs.duration }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -eu
+
+          # Force `verify` on pull_request and schedule triggers; only
+          # workflow_dispatch may select `tune`.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MODE="${INPUT_MODE:-verify}"
+          else
+            MODE="verify"
+          fi
+          case "$MODE" in
+            tune|verify) ;;
+            *) echo "invalid mode: $MODE" >&2; exit 1 ;;
+          esac
+
+          SERVICE="${INPUT_SERVICE:-ref-server}"
+          if ! printf '%s' "$SERVICE" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+            echo "invalid service identifier: $SERVICE" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            SHARDS="${INPUT_SHARDS:-12}"
+            MIN_SHARDS="${INPUT_MIN_SHARDS_PER_CLASS:-3}"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            SHARDS="${INPUT_SHARDS:-6}"
+            MIN_SHARDS="${INPUT_MIN_SHARDS_PER_CLASS:-1}"
+          else
+            SHARDS="${INPUT_SHARDS:-6}"
+            MIN_SHARDS="${INPUT_MIN_SHARDS_PER_CLASS:-3}"
+          fi
+          CONFIRM_SHARDS="${INPUT_CONFIRM_SHARDS:-$SHARDS}"
+          REPLICATES="${INPUT_REPLICATES:-4}"
+          DURATION="${INPUT_DURATION:-10s}"
+
+          for pair in \
+            "shards:$SHARDS:64" \
+            "confirm_shards:$CONFIRM_SHARDS:64" \
+            "min_shards_per_class:$MIN_SHARDS:64" \
+            "replicates:$REPLICATES:16"; do
+            name="${pair%%:*}"
+            rest="${pair#*:}"
+            val="${rest%%:*}"
+            max="${rest#*:}"
+            if ! printf '%s' "$val" | grep -Eq '^[1-9][0-9]*$' || [ "$val" -gt "$max" ]; then
+              echo "invalid $name: $val (must be 1..=$max)" >&2
+              exit 1
+            fi
+          done
+
+          if ! printf '%s' "$DURATION" | grep -Eq '^[1-9][0-9]*(ms|s|m)$'; then
+            echo "invalid duration: $DURATION" >&2
+            exit 1
+          fi
+
+          CONFIG="tuning/${SERVICE}/tokio-tune.toml"
+          PROFILE="tuning/${SERVICE}/profile.toml"
+          if [ ! -f "$CONFIG" ]; then
+            echo "missing config under tuning/${SERVICE}/tokio-tune.toml" >&2
+            exit 1
+          fi
+          if [ "$MODE" = "verify" ] && [ ! -f "$PROFILE" ]; then
+            echo "verify mode requires committed profile at tuning/${SERVICE}/profile.toml" >&2
+            exit 1
+          fi
+
+          set -- \
+            -c "$CONFIG" \
+            --mode "$MODE" \
+            --service "$SERVICE" \
+            --run-id "$RUN_ID" \
+            --shards "$SHARDS" \
+            --confirm-shards "$CONFIRM_SHARDS" \
+            --min-shards-per-class "$MIN_SHARDS" \
+            --confirm-replicates "$REPLICATES" \
+            --out plan.json \
+            --gha-output
+
+          if [ -f "$PROFILE" ]; then
+            set -- "$@" --profile "$PROFILE"
+          fi
+
+          if [ "$MODE" = "tune" ] && [ -n "${INPUT_POINTS:-}" ]; then
+            if ! printf '%s' "$INPUT_POINTS" | grep -Eq '^[1-9][0-9]*$' || [ "$INPUT_POINTS" -gt 1024 ]; then
+              echo "invalid points: $INPUT_POINTS (must be 1..=1024)" >&2
+              exit 1
+            fi
+            set -- "$@" --points "$INPUT_POINTS"
+          fi
+
+          ./bin/cargo-tokio-tune plan "$@" >> "$GITHUB_OUTPUT"
+          printf 'service=%s\n' "$SERVICE" >> "$GITHUB_OUTPUT"
+          printf 'duration=%s\n' "$DURATION" >> "$GITHUB_OUTPUT"
+
+      - name: Upload plan.json
+        uses: actions/upload-artifact@v7
+        with:
+          name: plan
+          path: plan.json
+          if-no-files-found: error
+          retention-days: 7
+
+  explore:
+    name: Explore (shard ${{ matrix.shard }}, ${{ matrix.runner }})
+    needs: plan
+    if: needs.plan.outputs.mode == 'tune'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-${{ runner.arch }}
+
+      - name: Extract bin.tar
+        run: tar --no-same-owner -xf bin.tar
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: plan
+
+      - name: Setup local 3-netns environment
+        run: |
+          set -eu
+          if ! sudo modprobe sch_netem 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          fi
+          mkdir -m 0700 -p ./.tokio-tune-work
+          sudo ./bin/cargo-tokio-tune env setup
+
+      - name: Run explore shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          RUNNER_ARCH_TOKEN: ${{ runner.arch }}
+          SERVICE: ${{ needs.plan.outputs.service }}
+          DURATION: ${{ needs.plan.outputs.duration }}
+        run: |
+          set -eu
+          TRIALS="trials-${SHARD}-${RUNNER_ARCH_TOKEN}.jsonl"
+          printf 'TRIALS=%s\n' "$TRIALS" >> "$GITHUB_ENV"
+          set -- \
+            -c "tuning/${SERVICE}/tokio-tune.toml" \
+            --plan plan/plan.json \
+            --shard "$SHARD" \
+            --runner-arch "$RUNNER_ARCH_TOKEN" \
+            --duration "$DURATION" \
+            --sudo \
+            --loadgen-bin ./bin/tokio-tune-loadgen \
+            --ca-cert ./.tokio-tune-work/ca.pem \
+            --out "$TRIALS"
+          if [ -f "tuning/${SERVICE}/profile.toml" ]; then
+            set -- "$@" --profile "tuning/${SERVICE}/profile.toml"
+          fi
+          ./bin/cargo-tokio-tune explore "$@"
+
+      - name: Teardown local 3-netns environment
+        if: always()
+        run: |
+          if [ -x ./bin/cargo-tokio-tune ]; then
+            sudo ./bin/cargo-tokio-tune env teardown || true
+          fi
+
+      - name: Write shard summary
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+          RUNNER_ARCH_TOKEN: ${{ runner.arch }}
+        run: |
+          TRIALS="${TRIALS:-trials-${SHARD}-${RUNNER_ARCH_TOKEN}.jsonl}"
+          if [ -x ./bin/cargo-tokio-tune ]; then
+            ./bin/cargo-tokio-tune summary --shard "$TRIALS" --allow-missing >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '### 🎛️ tokio-tune shard · setup failed before binary extraction\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload explore shard artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: explore-${{ matrix.shard }}-${{ runner.arch }}
+          path: trials-${{ matrix.shard }}-${{ runner.arch }}.jsonl
+          if-no-files-found: warn
+          retention-days: 7
+
+  fit:
+    name: Fit per-class top-K candidates
+    needs: [plan, explore]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.mode == 'tune' &&
+      (needs.explore.result == 'success' || needs.explore.result == 'failure')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-${{ runner.arch }}
+
+      - name: Extract bin.tar
+        run: tar --no-same-owner -xf bin.tar
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: plan
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: explore-*
+          path: trials
+          merge-multiple: true
+
+      - name: Run fit across explore shards
+        env:
+          SERVICE: ${{ needs.plan.outputs.service }}
+        run: |
+          set -eu
+          mkdir -p trials
+          ./bin/cargo-tokio-tune fit \
+            -c "tuning/${SERVICE}/tokio-tune.toml" \
+            --plan plan/plan.json \
+            --trials-dir trials \
+            --out fit.json
+
+      - name: Upload fit.json
+        uses: actions/upload-artifact@v7
+        with:
+          name: fit
+          path: fit.json
+          if-no-files-found: error
+          retention-days: 7
+
+  confirm:
+    name: Confirm (shard ${{ matrix.shard }}, ${{ matrix.runner }})
+    needs: [plan, fit]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      (needs.plan.outputs.mode == 'verify' || needs.fit.result == 'success')
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.confirm_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-${{ runner.arch }}
+
+      - name: Extract bin.tar
+        run: tar --no-same-owner -xf bin.tar
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: plan
+
+      - name: Download fit.json (tune mode)
+        if: needs.plan.outputs.mode == 'tune'
+        uses: actions/download-artifact@v8
+        with:
+          name: fit
+          path: fit
+
+      - name: Setup local 3-netns environment
+        run: |
+          set -eu
+          if ! sudo modprobe sch_netem 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          fi
+          mkdir -m 0700 -p ./.tokio-tune-work
+          sudo ./bin/cargo-tokio-tune env setup
+
+      - name: Run paired A/B/B/A confirm shard
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          SHARD: ${{ matrix.shard }}
+          RUNNER_ARCH_TOKEN: ${{ runner.arch }}
+          SERVICE: ${{ needs.plan.outputs.service }}
+          DURATION: ${{ needs.plan.outputs.duration }}
+        run: |
+          set -eu
+          CONFIRM="confirm-${SHARD}-${RUNNER_ARCH_TOKEN}.jsonl"
+          printf 'CONFIRM=%s\n' "$CONFIRM" >> "$GITHUB_ENV"
+          set -- \
+            -c "tuning/${SERVICE}/tokio-tune.toml" \
+            --plan plan/plan.json \
+            --shard "$SHARD" \
+            --runner-arch "$RUNNER_ARCH_TOKEN" \
+            --duration "$DURATION" \
+            --sudo \
+            --loadgen-bin ./bin/tokio-tune-loadgen \
+            --ca-cert ./.tokio-tune-work/ca.pem \
+            --out "$CONFIRM"
+          if [ -f "tuning/${SERVICE}/profile.toml" ]; then
+            set -- "$@" --profile "tuning/${SERVICE}/profile.toml"
+          fi
+          if [ "$MODE" = "tune" ]; then
+            set -- "$@" --fit fit/fit.json
+          fi
+          ./bin/cargo-tokio-tune confirm "$@"
+
+      - name: Teardown local 3-netns environment
+        if: always()
+        run: |
+          if [ -x ./bin/cargo-tokio-tune ]; then
+            sudo ./bin/cargo-tokio-tune env teardown || true
+          fi
+
+      - name: Write shard summary
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+          RUNNER_ARCH_TOKEN: ${{ runner.arch }}
+        run: |
+          CONFIRM="${CONFIRM:-confirm-${SHARD}-${RUNNER_ARCH_TOKEN}.jsonl}"
+          if [ -x ./bin/cargo-tokio-tune ]; then
+            ./bin/cargo-tokio-tune summary --shard "$CONFIRM" --allow-missing >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '### 🎛️ tokio-tune shard · setup failed before binary extraction\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload confirm shard artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: confirm-${{ matrix.shard }}-${{ runner.arch }}
+          path: confirm-${{ matrix.shard }}-${{ runner.arch }}.jsonl
+          if-no-files-found: warn
+          retention-days: 7
+
+  emit:
+    name: Emit bundle & verify gate
+    needs: [plan, fit, confirm]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      (needs.plan.outputs.mode == 'verify' || needs.fit.result == 'success') &&
+      (needs.confirm.result == 'success' || needs.confirm.result == 'failure')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-${{ runner.arch }}
+
+      - name: Extract bin.tar
+        run: tar --no-same-owner -xf bin.tar
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: plan
+
+      - name: Download fit.json (tune mode)
+        if: needs.plan.outputs.mode == 'tune'
+        uses: actions/download-artifact@v8
+        with:
+          name: fit
+          path: fit
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: confirm-*
+          path: confirm
+          merge-multiple: true
+
+      - name: Evaluate guards and emit report/bundle
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          SERVICE: ${{ needs.plan.outputs.service }}
+          GIT_REV: ${{ github.sha }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -eu
+          mkdir -p confirm out_bundle
+          SHORT_REV="$(printf '%s' "$GIT_REV" | cut -c1-12)"
+          WORKFLOW_RUN_URL="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+          set -- \
+            -c "tuning/${SERVICE}/tokio-tune.toml" \
+            --plan plan/plan.json \
+            --mode "$MODE" \
+            --service "$SERVICE" \
+            --confirm-dir confirm \
+            --out-dir out_bundle \
+            --git-rev "$SHORT_REV" \
+            --workflow-run "$WORKFLOW_RUN_URL"
+          if [ -f "tuning/${SERVICE}/profile.toml" ]; then
+            set -- "$@" --profile "tuning/${SERVICE}/profile.toml"
+          fi
+          if [ "$MODE" = "tune" ]; then
+            set -- "$@" --fit fit/fit.json
+          fi
+          ./bin/cargo-tokio-tune emit "$@"
+
+      - name: Write workflow job summary
+        if: always()
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: |
+          set -eu
+          if [ ! -x ./bin/cargo-tokio-tune ]; then
+            printf '## 🎛️ tokio-tune · emit failed before binary extraction\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          set -- \
+            --report out_bundle/emit-report.json \
+            --allow-missing \
+            --artifact emit-report
+          if [ "$MODE" = "tune" ] && [ -f fit/fit.json ]; then
+            set -- "$@" --fit fit/fit.json --artifact emit-bundle
+          fi
+          ./bin/cargo-tokio-tune summary "$@" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload emit report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: emit-report
+          path: |
+            out_bundle/report.md
+            out_bundle/emit-report.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload emit bundle (tune mode)
+        if: success() && needs.plan.outputs.mode == 'tune'
+        uses: actions/upload-artifact@v7
+        with:
+          name: emit-bundle
+          path: out_bundle/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Write-privileged PR creation job isolated from all project code execution:
+  # runs ZERO built binaries, runs strictly on default-branch `workflow_dispatch`
+  # tune runs, and validates every staged file against a strict relative-path
+  # allowlist before copying into `tuning/<svc>/`.
+  open-pr:
+    name: Open tuning pull request
+    needs: [plan, emit]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      needs.plan.outputs.mode == 'tune' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.emit.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: emit-bundle
+          path: _staging_bundle
+
+      - name: Validate bundle allowlist and open pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVICE: ${{ needs.plan.outputs.service }}
+          RUN_ID: ${{ needs.plan.outputs.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$SERVICE" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+            echo "invalid service identifier: $SERVICE" >&2
+            exit 1
+          fi
+          if ! [[ "$RUN_ID" =~ ^[0-9A-Za-z._-]+$ ]] || [[ "$RUN_ID" == *".."* ]]; then
+            echo "invalid run_id: $RUN_ID" >&2
+            exit 1
+          fi
+          if ! [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "invalid run_attempt: $RUN_ATTEMPT" >&2
+            exit 1
+          fi
+
+          is_allowed_rel() {
+            local rel="$1"
+            if [[ "$rel" == *".."* ]] || [[ "$rel" == *$'\n'* ]] || [[ "$rel" == *$'\r'* ]]; then
+              return 1
+            fi
+            case "$rel" in
+              profile.toml|report.md|emit-report.json|host-notes.md|k8s-sysctls.yaml|k8s-unsafe-sysctls.yaml|k8s-node-sysctls.yaml)
+                return 0
+                ;;
+              "sysctl/99-${SERVICE}.conf")
+                return 0
+                ;;
+            esac
+            if [[ "$rel" =~ ^(k8s-sysctls|k8s-unsafe-sysctls|k8s-node-sysctls)\.[a-z0-9][a-z0-9._-]*\.yaml$ ]]; then
+              return 0
+            fi
+            if [[ "$rel" =~ ^sysctl/99-${SERVICE}\.[a-z0-9][a-z0-9._-]*\.conf$ ]]; then
+              return 0
+            fi
+            return 1
+          }
+
+          # Fail closed on any symlink, non-regular file, or unexpected path in the staging bundle.
+          if [ ! -d _staging_bundle ] || [ -L _staging_bundle ]; then
+            echo "missing or unsafe _staging_bundle directory" >&2
+            exit 1
+          fi
+          while IFS= read -r -d '' entry; do
+            if [ -L "$entry" ]; then
+              echo "refusing symlink in emit-bundle: $entry" >&2
+              exit 1
+            fi
+            rel="${entry#_staging_bundle/}"
+            if [ -d "$entry" ]; then
+              if [ "$rel" != "sysctl" ]; then
+                echo "refusing unexpected directory in emit-bundle: $rel" >&2
+                exit 1
+              fi
+              continue
+            fi
+            if [ ! -f "$entry" ]; then
+              echo "refusing non-regular file in emit-bundle: $rel" >&2
+              exit 1
+            fi
+            if ! is_allowed_rel "$rel"; then
+              echo "refusing unexpected file in emit-bundle: $rel" >&2
+              exit 1
+            fi
+          done < <(find _staging_bundle -mindepth 1 -print0)
+
+          if [ ! -f _staging_bundle/profile.toml ] || [ ! -f _staging_bundle/report.md ]; then
+            echo "emit-bundle is missing profile.toml or report.md" >&2
+            exit 1
+          fi
+
+          DEST="tuning/${SERVICE}"
+          if [ -L tuning ] || [ -L "$DEST" ] || [ -L "${DEST}/sysctl" ]; then
+            echo "refusing symlink destination under tuning/${SERVICE}" >&2
+            exit 1
+          fi
+          if [ ! -f "${DEST}/tokio-tune.toml" ]; then
+            echo "refusing to open PR for unconfigured service (missing ${DEST}/tokio-tune.toml)" >&2
+            exit 1
+          fi
+          mkdir -p "${DEST}/sysctl"
+
+          # Retire previously generated files matching the allowlist (preserving
+          # repository-owned files such as tuning/<svc>/tokio-tune.toml).
+          while IFS= read -r -d '' existing; do
+            if [ -L "$existing" ]; then
+              echo "refusing symlink inside ${DEST}: $existing" >&2
+              exit 1
+            fi
+            if [ -f "$existing" ]; then
+              rel="${existing#${DEST}/}"
+              if is_allowed_rel "$rel"; then
+                rm -f -- "$existing"
+              fi
+            fi
+          done < <(find "$DEST" -mindepth 1 -maxdepth 2 -print0)
+
+          # Copy validated regular files into tuning/<svc>/.
+          while IFS= read -r -d '' src; do
+            rel="${src#_staging_bundle/}"
+            install -m 0644 -- "$src" "${DEST}/${rel}"
+          done < <(find _staging_bundle -mindepth 1 -type f -print0)
+
+          if [ -z "$(git status --porcelain -- "$DEST")" ]; then
+            echo "No changes in ${DEST}; skipping pull request."
+            exit 0
+          fi
+
+          BRANCH="tokio-tune/${SERVICE}-${RUN_ID}-${RUN_ATTEMPT}"
+          git checkout -b "$BRANCH"
+          git add -- "$DEST"
+          git commit -m "chore(tune): update ${SERVICE} profile (run ${RUN_ID})"
+          git push -u origin "$BRANCH"
+          PR_URL="$(gh pr create \
+            --base "$DEFAULT_BRANCH" \
+            --head "$BRANCH" \
+            --title "chore(tune): update ${SERVICE} profile (run ${RUN_ID})" \
+            --body-file _staging_bundle/report.md)"
+          printf '🔀 Opened pull request: %s\n' "$PR_URL" >> "$GITHUB_STEP_SUMMARY"

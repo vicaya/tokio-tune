@@ -1,0 +1,31 @@
+# Kubernetes safe namespaced sysctls PodSpec fragment for `ref-server` (target Kubernetes 1.32).
+# Pod `spec.securityContext.sysctls` is immutable after creation (NOT a standalone v1/Pod manifest;
+# do not patch an existing Pod directly). Apply before creation or via a controller rollout:
+#   - Pod manifest: merge `spec.securityContext` into your Pod spec before `kubectl apply`
+#   - Deployment / StatefulSet / DaemonSet: merge `spec.securityContext` into `spec.template.spec.securityContext`
+#     (e.g. via Kustomize, Helm values, or `kubectl patch deployment <name>` to roll out replacement Pods)
+# Contains ONLY safe namespaced sysctls allowed by default in pod securityContext.
+# Unsafe namespaced sysctls are emitted separately in k8s-unsafe-sysctls.yaml.
+# Host-only sysctls are emitted separately in k8s-node-sysctls.yaml.
+spec:
+  securityContext:
+    sysctls:
+      - name: "net.ipv4.tcp_rmem"
+        value: "4096 131072 20971520"
+      - name: "net.ipv4.tcp_wmem"
+        value: "4096 16384 20971520"
+      - name: "net.ipv4.ip_local_port_range"
+        value: "10240 65535"
+
+# Opt-in unsafe namespaced sysctls (NOT applied above; see k8s-unsafe-sysctls.yaml):
+#   net.core.somaxconn = 4096
+#   net.ipv4.tcp_max_syn_backlog = 8192
+#   net.ipv4.tcp_fastopen = 3
+#   net.ipv4.tcp_mtu_probing = 1
+
+# Host-only node sysctls (cannot be set in pod securityContext; see k8s-node-sysctls.yaml):
+#   net.core.rmem_max = 16777216
+#   net.core.wmem_max = 16777216
+#   net.ipv4.udp_mem = 2441407 4882813 9765625
+#   net.core.optmem_max = 65536
+#   net.core.netdev_max_backlog = 16384

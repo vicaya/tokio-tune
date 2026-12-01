@@ -1865,6 +1865,10 @@ pub struct TrialRecord {
     /// Server process CPU seconds consumed during measurement window (`None` if unavailable).
     #[serde(default)]
     pub server_cpu_secs: Option<f64>,
+    /// Measured host hypervisor CPU steal percentage (`0.0..=100.0`) during the
+    /// trial window (`None` if unavailable, §8, §9.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_steal_pct: Option<f64>,
     /// Total completed requests during measurement window.
     pub completed_requests: u64,
     /// Server network-namespace transport counter delta (`None` if unavailable).
@@ -1940,6 +1944,11 @@ impl TrialRecord {
             && (!cpu.is_finite() || cpu < 0.0)
         {
             return Err(format!("invalid server_cpu_secs {cpu}"));
+        }
+        if let Some(steal_pct) = self.host_steal_pct
+            && (!steal_pct.is_finite() || !(0.0..=100.0).contains(&steal_pct))
+        {
+            return Err(format!("invalid host_steal_pct {steal_pct}"));
         }
         for (k, v) in &self.knobs {
             if !knob_value_finite(v) {

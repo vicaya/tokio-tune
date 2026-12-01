@@ -1,0 +1,76 @@
+# Reference harness configuration for `examples/ref-server` (`docs/design.md` §11).
+# Used by `.github/workflows/tokio-tune.yml` for self-validation and CI smoke runs.
+
+[target]
+run = "./bin/ref-server --quic 10.200.2.2:4433 --grpc 10.200.2.2:50051 --http 10.200.2.2:8080 --probe-unix ./.tokio-tune-work/probe.sock --write-ca-cert ./.tokio-tune-work/ca.pem --tls-san 10.200.2.2 --tls-san ref-server.local"
+ready = { http = "http://10.200.2.2:8080/healthz" }
+probe_socket = "./.tokio-tune-work/probe.sock"
+ready_timeout = "15s"
+server_cpus = "half"
+
+[[workload]]
+name = "http"
+driver = "http1"
+weight = 0.4
+target = "10.200.2.2:8080"
+payload = "1KiB"
+connections = 4
+method = "POST"
+path = "/echo"
+
+[[workload]]
+name = "grpc"
+driver = "grpc"
+weight = 0.3
+target = "http://10.200.2.2:50051"
+payload = "1KiB"
+connections = 2
+method = "/tokio_tune.Ref/Echo"
+
+[[workload]]
+name = "quic"
+driver = "quinn"
+weight = 0.3
+target = "10.200.2.2:4433"
+server_name = "ref-server.local"
+payload = "1KiB"
+connections = 2
+streams_per_conn = 4
+
+[[scenario]]
+name = "lan"
+netem = {}
+
+[[scenario]]
+name = "cross_region"
+netem = { delay = "40ms", jitter = "2ms", loss = "0.05%", rate = "1gbit", limit = 20000 }
+
+[slo]
+p99 = "250ms"
+max_error_rate = "1%"
+
+[objective]
+equivalence_margin = { rel = "3%", abs = "50us" }
+cpu_guard_idle = 1.05
+aggregate = "minimax_regret"
+alpha = 0.05
+min_pairs = 4
+
+[space.tokio.main]
+event_interval = [31, 61, 127]
+global_queue_interval = ["auto", 31, 61]
+max_io_events_per_tick = [512, 1024, 2048]
+disable_lifo_slot = [false, true]
+
+[space.quinn.public]
+congestion = ["cubic", "bbr"]
+receive_window = ["bdp", "bdp * 2"]
+send_window = ["bdp", "bdp * 2"]
+
+[space.h2.grpc]
+adaptive_window = [false, true]
+initial_stream_window = ["64KiB", "bdp"]
+
+[space.sysctl]
+"net.ipv4.tcp_notsent_lowat" = [4294967295, 131072, 16384]
+"net.ipv4.tcp_slow_start_after_idle" = [0, 1]

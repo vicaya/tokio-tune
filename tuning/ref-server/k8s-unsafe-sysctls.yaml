@@ -1,0 +1,21 @@
+# Opt-in Kubernetes UNSAFE namespaced sysctls for `ref-server` (target Kubernetes 1.32).
+# Pods using these sysctls will fail to launch unless the cluster admin enables
+# `allowedUnsafeSysctls` on the target kubelet node pool (recommended: taint nodes).
+service: "ref-server"
+kubernetesVersion: "1.32"
+kubeletConfiguration:
+  allowedUnsafeSysctls:
+    - "net.core.somaxconn"
+    - "net.ipv4.tcp_max_syn_backlog"
+    - "net.ipv4.tcp_fastopen"
+    - "net.ipv4.tcp_mtu_probing"
+podSecurityContext:
+  sysctls:
+    - name: "net.core.somaxconn"
+      value: "4096"
+    - name: "net.ipv4.tcp_max_syn_backlog"
+      value: "8192"
+    - name: "net.ipv4.tcp_fastopen"
+      value: "3"
+    - name: "net.ipv4.tcp_mtu_probing"
+      value: "1"

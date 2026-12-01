@@ -1,0 +1,14 @@
+# Host-only (non-namespaced) Linux sysctls for `ref-server`.
+# These CANNOT be set in Pod spec.securityContext.sysctls; apply them via
+# node image /etc/sysctl.d/99-<svc>.conf or a privileged DaemonSet.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: "ref-server-node-sysctls"
+data:
+  99-ref-server.host.conf: |
+    net.core.rmem_max = 16777216
+    net.core.wmem_max = 16777216
+    net.ipv4.udp_mem = 2441407 4882813 9765625
+    net.core.optmem_max = 65536
+    net.core.netdev_max_backlog = 16384

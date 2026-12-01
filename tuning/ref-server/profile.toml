@@ -1,0 +1,44 @@
+schema_version = 2
+
+[network]
+target_rtt = "80ms"
+target_bandwidth = "1Gbit"
+
+[runtime.main]
+flavor = "multi_thread"
+worker_threads = "cgroup"
+event_interval = 61
+global_queue_interval = "auto"
+max_io_events_per_tick = 1024
+
+[socket.quic_public]
+recv_buffer = "bdp"
+send_buffer = "bdp"
+reuse_port = false
+
+[quinn.public]
+socket = "quic_public"
+endpoints = 1
+congestion = "bbr"
+initial_rtt = "80ms"
+receive_window = "bdp * 2"
+stream_receive_window = "bdp"
+send_window = "bdp * 2"
+max_concurrent_bidi_streams = 256
+initial_mtu = 1200
+mtu_discovery = true
+keep_alive_interval = "10s"
+max_idle_timeout = "30s"
+
+[h2.grpc]
+tcp_nodelay = true
+adaptive_window = false
+initial_stream_window = "bdp"
+initial_connection_window = "bdp * 4"
+max_concurrent_streams = 512
+max_frame_size = "16KiB"
+keepalive_interval = "20s"
+
+[http1.rest]
+tcp_nodelay = true
+max_buf_size = "400KiB"

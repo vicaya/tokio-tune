@@ -5870,6 +5870,10 @@ pub fn evaluate_trial_observation(
         error_rate: lg.error_rate,
         latency,
         server_cpu_secs,
+        host_steal_pct: contam
+            .steal_ratio
+            .map(|r| (r * 100.0).clamp(0.0, 100.0))
+            .filter(|p| p.is_finite()),
         completed_requests: lg.completed_requests,
         server_netns,
         client_netns,

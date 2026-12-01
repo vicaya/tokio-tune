@@ -225,6 +225,7 @@ fn make_trial_record(candidate_id: &str, is_baseline: bool, regime: Regime) -> T
             max_ns: 110_000_000,
         },
         server_cpu_secs: Some(12.5),
+        host_steal_pct: Some(0.15),
         completed_requests: 180_000,
         server_netns: Some(make_complete_delta("net:[1001]", 0, 0, 2, Some(0), Some(0))),
         client_netns: Some(make_complete_delta("net:[1002]", 0, 0, 1, Some(0), Some(0))),

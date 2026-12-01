@@ -22,8 +22,8 @@
 | **Foundation** | Repo bootstrap, design doc, task plan | 3 / 3 | ✅ Merged |
 | **Phase 0 – Core** | Workspace, schema v2, host detect, Tokio builder, `#[tokio_tune::main]` | 0 / 5 | 🔄 PRs #4–#8 ready |
 | **Phase 1 – Adapters + sysctl** | quinn/tonic/hyper adapters, derived/baseline sysctl emitter, coherence checks | 0 / 3 | 🔄 PRs #9–#11 ready |
-| **Phase 2 – Local harness** | Probe, open-loop loadgen, stats/TOST, 3-netns `LocalNetns` runner | 0 / 4 | 🔄 In Progress (`P2.1`) |
-| **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | ⬜ Planned |
+| **Phase 2 – Local harness** | Probe, open-loop loadgen, stats/TOST, 3-netns `LocalNetns` runner | 0 / 4 | 🔄 PRs #12–#15 ready |
+| **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | 🔄 PR #16 ready; `P3.2` in progress |
 | **Phase 4 – Smarter search** | Surrogate model + successive halving, sensitivity, searched sysctls, per-class `when` | 0 / 2 | ⬜ Planned |
 | **Phase 5 – Lightsail tier** | `LightsailProvider`, OIDC/IAM/budget caps, drift/credit guards, janitor, calibration | 0 / 3 | ⬜ Planned |
 | **Phase 6 – Prod-shaped** | Self-hosted/EC2 providers, separate default-branch workflow, topology & REUSEPORT | 0 / 2 | ⬜ Planned |
@@ -233,8 +233,8 @@ Every implementation PR should satisfy the following before merge:
 
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
-| **P3.1** | CI pipeline subcommands (`plan`, `explore`, `fit`, `confirm`, `emit`) | `antigravity/gha-pipeline-cmds` | P2.4 | 🔄 In Progress | — |
-| **P3.2** | Summary renderer (`summary`) and GitHub Actions tuning workflows | `*/gha-summary-workflows` | P3.1 | ⬜ Planned | — |
+| **P3.1** | CI pipeline subcommands (`plan`, `explore`, `fit`, `confirm`, `emit`) | `antigravity/gha-pipeline-cmds` | P2.4 | 🔄 In Progress | [#16](https://github.com/vicaya/tokio-tune/pull/16) |
+| **P3.2** | Summary renderer (`summary`) and GitHub Actions tuning workflows | `antigravity/gha-summary-workflows` | P3.1 | 🔄 In Progress | — |
 
 #### P3.1 — CI pipeline subcommands (`cargo-tokio-tune`)
 - **Deliverables:**

@@ -4092,9 +4092,8 @@ pub fn run_emit(
                 tune_bundle: None,
                 notes,
             };
-            let report_md = render_emit_report_md(&report);
 
-            if let Some(ref out_dir) = opts.out_dir {
+            let report_md = if let Some(ref out_dir) = opts.out_dir {
                 // Write `profile.toml`
                 let profile_toml = toml::to_string_pretty(&emitted_profile).map_err(|e| {
                     PipelineError::InvalidInput {
@@ -4174,14 +4173,12 @@ pub fn run_emit(
                 // traversing symlinks.
                 retire_stale_bundle_files(out_dir, prev_manifest.as_ref(), &report.written_files)?;
 
-                // Write `report.md` and `emit-report.json`, recording relative
-                // tune-bundle inventory paths so subsequent `verify` runs can
-                // carry ownership forward.
+                // Populate final written_files and tune_bundle inventory BEFORE
+                // rendering `report.md` so `report.md` matches `summary --report`
+                // (including the `📦 Artifacts:` footer).
                 let report_md_path = out_dir.join("report.md");
-                write_regular_file_nofollow(&report_md_path, report_md.as_bytes())?;
-                report.written_files.push(report_md_path);
-
                 let report_json_path = out_dir.join("emit-report.json");
+                report.written_files.push(report_md_path.clone());
                 report.written_files.push(report_json_path.clone());
                 let rel_inventory: Vec<PathBuf> = report
                     .written_files
@@ -4194,8 +4191,25 @@ pub fn run_emit(
                     service: opts.service.clone(),
                     files: rel_inventory,
                 });
+                let rendered = crate::pipeline::summary::render_report_summary_md(
+                    &report,
+                    &crate::pipeline::summary::ReportSummaryOptions {
+                        fit: fit_opt.as_ref(),
+                        ..crate::pipeline::summary::ReportSummaryOptions::default()
+                    },
+                );
+                write_regular_file_nofollow(&report_md_path, rendered.as_bytes())?;
                 report.write_to_file(&report_json_path)?;
-            }
+                rendered
+            } else {
+                crate::pipeline::summary::render_report_summary_md(
+                    &report,
+                    &crate::pipeline::summary::ReportSummaryOptions {
+                        fit: fit_opt.as_ref(),
+                        ..crate::pipeline::summary::ReportSummaryOptions::default()
+                    },
+                )
+            };
 
             Ok(EmitOutcome {
                 report,
@@ -6230,178 +6244,15 @@ fn mean_f64<I: Iterator<Item = f64>>(iter: I) -> f64 {
 }
 
 /// Render a human-readable Markdown `report.md` summarizing an [`EmitReport`]
-/// (per-class verdicts, per-regime `<details>` tables, missing shards, coverage
-/// gaps, rejected candidates, and §9.5 transferability caveats).
+/// (per-class verdicts with Peak p99 and Knee rps deltas, per-regime `<details>`
+/// tables, top knob effects, missing shards, coverage gaps, rejected candidates,
+/// and §9.5 transferability caveats).
 #[must_use]
 pub fn render_emit_report_md(report: &EmitReport) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    let rev_suffix = report
-        .git_rev
-        .as_deref()
-        .map(|r| format!(" @ {r}"))
-        .unwrap_or_default();
-    let _ = writeln!(
-        out,
-        "## tokio-tune · {} · `{}`{rev_suffix}\n",
-        report.service, report.mode
-    );
-    let _ = writeln!(
-        out,
-        "- **Run ID:** `{}`\n- **Overall status:** {}",
-        report.run_id,
-        if report.overall_passed {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
-    if let Some(ref url) = report.workflow_run {
-        let _ = writeln!(out, "- **Workflow run:** {url}");
-    }
-    out.push('\n');
-
-    let _ = writeln!(
-        out,
-        "| Host class | Shards | Pairs | Verdict | Candidate | Low-load latency |"
-    );
-    let _ = writeln!(out, "|---|---:|---:|---|---|---|");
-    for cls in report.per_class.values() {
-        let verdict_str = match cls.verdict {
-            ClassVerdict::Adopt => "adopt",
-            ClassVerdict::KeepDefaults => "keep defaults",
-            ClassVerdict::Verified => "verified",
-            ClassVerdict::Regressed => "REGRESSED",
-            ClassVerdict::InsufficientCoverage => "insufficient coverage",
-            ClassVerdict::CoherenceFailed => "coherence failed",
-        };
-        let low_load =
-            if !cls.scenarios.is_empty() && cls.scenarios.iter().all(|s| s.low_load_equivalent) {
-                "equivalent"
-            } else {
-                "not equivalent"
-            };
-        let shards_str = if cls.shards_with_complete_pairs.len() == cls.shards_observed.len() {
-            cls.shards_with_complete_pairs.len().to_string()
-        } else {
-            format!(
-                "{}/{}",
-                cls.shards_with_complete_pairs.len(),
-                cls.shards_observed.len()
-            )
-        };
-        let _ = writeln!(
-            out,
-            "| `{}` | {} | {} | {} | `{}` | {} |",
-            cls.host_class,
-            shards_str,
-            cls.valid_pairs,
-            verdict_str,
-            cls.selected_candidate_id,
-            low_load
-        );
-    }
-    out.push('\n');
-
-    for cls in report.per_class.values() {
-        for scen in &cls.scenarios {
-            let _ = writeln!(
-                out,
-                "<details><summary>Per-regime detail ({}, {})</summary>\n",
-                cls.host_class, scen.scenario
-            );
-            let _ = writeln!(
-                out,
-                "| Regime | Pairs | p50 (ms) | p99 (ms) | CPU/req | UDP buf errors | Guard |"
-            );
-            let _ = writeln!(out, "|---|---:|---|---|---|---:|---|");
-            for reg in &scen.regimes {
-                let cpu_str = reg
-                    .cpu_per_req_ratio
-                    .map(|r| format!("{r:.2}x"))
-                    .unwrap_or_else(|| "n/a".to_owned());
-                let guard_str = if reg.guard_passed {
-                    "pass".to_owned()
-                } else {
-                    format!(
-                        "fail ({})",
-                        reg.failure_reason.as_deref().unwrap_or("guard failed")
-                    )
-                };
-                let _ = writeln!(
-                    out,
-                    "| {:?} | {} | {:.2} -> {:.2} | {:.2} -> {:.2} | {} | {} -> {} | {} |",
-                    reg.regime,
-                    reg.n_pairs,
-                    reg.baseline_p50_ns / 1_000_000.0,
-                    reg.candidate_p50_ns / 1_000_000.0,
-                    reg.baseline_p99_ns / 1_000_000.0,
-                    reg.candidate_p99_ns / 1_000_000.0,
-                    cpu_str,
-                    reg.baseline_udp_buf_errors,
-                    reg.candidate_udp_buf_errors,
-                    guard_str
-                );
-            }
-            let _ = writeln!(out, "\n</details>\n");
-        }
-    }
-
-    if !report.missing_shards.is_empty() {
-        let _ = writeln!(out, "### Missing shards\n");
-        for m in &report.missing_shards {
-            let _ = writeln!(
-                out,
-                "- `{}` (`{}` on `{}`)",
-                m.shard_id, m.expected_file, m.runner
-            );
-        }
-        out.push('\n');
-    }
-
-    if !report.coverage_gaps.is_empty() {
-        let _ = writeln!(out, "### Coverage gaps\n");
-        for g in &report.coverage_gaps {
-            let _ = writeln!(out, "- {}", g.message);
-        }
-        out.push('\n');
-    }
-
-    let any_rejected = report.per_class.values().any(|c| !c.rejected.is_empty());
-    if any_rejected {
-        let _ = writeln!(out, "### Rejected / failed candidates\n");
-        for cls in report.per_class.values() {
-            for rej in &cls.rejected {
-                let _ = writeln!(
-                    out,
-                    "- `{}` (`{}`): {}",
-                    rej.candidate_id,
-                    cls.host_class,
-                    rej.reasons.join("; ")
-                );
-            }
-        }
-        out.push('\n');
-    }
-
-    if !report.notes.is_empty() {
-        let _ = writeln!(out, "### Notes\n");
-        for note in &report.notes {
-            let _ = writeln!(out, "- {note}");
-        }
-        out.push('\n');
-    }
-
-    let _ = writeln!(
-        out,
-        "### Transferability caveats (`docs/design.md` §9.5)\n\
-         - Kernel/network knobs, buffer coherence, CC choice, and WAN scenarios transfer mostly.\n\
-         - Micro scheduler knobs (`event_interval`, LIFO, `max_io_events_per_tick`): direction usually holds; magnitude varies.\n\
-         - CPU-vendor deltas apply within the same micro-architecture family only.\n\
-         - Topology knobs (`worker_threads`, `endpoints`, separate runtimes) learned at small runner core counts must be re-confirmed on prod-shaped hardware."
-    );
-    out
+    crate::pipeline::summary::render_report_summary_md(
+        report,
+        &crate::pipeline::summary::ReportSummaryOptions::default(),
+    )
 }
 
 fn render_bundle_host_notes_md(

@@ -411,6 +411,7 @@ impl TrialExecutor for SyntheticExecutor {
                 max_ns: max_u,
             },
             server_cpu_secs: Some(cpu_secs),
+            host_steal_pct: None,
             completed_requests: 10_000,
             server_netns: Some(clean_netns_delta(0, 0)),
             client_netns: Some(clean_netns_delta(0, 0)),
@@ -819,18 +820,23 @@ fn offline_e2e_tune_pipeline_multi_class_missing_shard_and_bundle_emission() {
         &mut err,
     )
     .unwrap();
-    let gha_line = String::from_utf8(out).unwrap();
+    let gha_text = String::from_utf8(out).unwrap();
+    let gha_kv: BTreeMap<&str, &str> = gha_text.lines().filter_map(|l| l.split_once('=')).collect();
     assert!(
-        gha_line.starts_with("matrix="),
-        "expected matrix= output for GITHUB_OUTPUT, got: {gha_line}"
+        gha_kv.contains_key("matrix"),
+        "expected matrix= output for GITHUB_OUTPUT, got: {gha_text}"
     );
-    let matrix_val: serde_json::Value =
-        serde_json::from_str(gha_line.trim().strip_prefix("matrix=").unwrap()).unwrap();
+    let matrix_val: serde_json::Value = serde_json::from_str(gha_kv["matrix"]).unwrap();
     assert_eq!(matrix_val["shard"], serde_json::json!([0, 1, 2]));
     assert_eq!(
         matrix_val["runner"],
         serde_json::json!(["ubuntu-24.04", "ubuntu-24.04-arm"])
     );
+    let confirm_matrix_val: serde_json::Value =
+        serde_json::from_str(gha_kv["confirm_matrix"]).unwrap();
+    assert_eq!(confirm_matrix_val["shard"], serde_json::json!([0, 1, 2, 3]));
+    assert_eq!(gha_kv.get("mode").copied(), Some("tune"));
+    assert_eq!(gha_kv.get("run_id").copied(), Some("tune-e2e-1"));
 
     let harness = HarnessConfig::from_file(&cfg_path).unwrap();
     let plan = PlanManifest::from_file(&plan_path).unwrap();
@@ -2124,6 +2130,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
             max_ns: p99_ns + 1_000_000,
         },
         server_cpu_secs: Some(1.0),
+        host_steal_pct: None,
         completed_requests: 10_000,
         server_netns: Some(clean_netns_delta(0, udp_err)),
         client_netns: Some(clean_netns_delta(0, 0)),
@@ -2902,6 +2909,7 @@ receive_window = "bdp"
                                 max_ns: p99 + 1_000_000,
                             },
                             server_cpu_secs: Some(1.0),
+                            host_steal_pct: None,
                             completed_requests: 10_000,
                             server_netns: Some(clean_netns_delta(0, 0)),
                             client_netns: Some(clean_netns_delta(0, 0)),
@@ -3961,6 +3969,7 @@ max_buf_size = "32KiB"
                                         max_ns: p99 + 1_000_000,
                                     },
                                     server_cpu_secs: Some(1.0),
+                                    host_steal_pct: None,
                                     completed_requests: 10_000,
                                     server_netns: Some(clean_netns_delta(0, 0)),
                                     client_netns: Some(clean_netns_delta(0, 0)),
@@ -4328,6 +4337,7 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
                                     max_ns: p99 + 1_000_000,
                                 },
                                 server_cpu_secs: Some(1.0),
+                                host_steal_pct: None,
                                 completed_requests: 10_000,
                                 server_netns: Some(clean_netns_delta(0, 0)),
                                 client_netns: Some(clean_netns_delta(0, 0)),
@@ -4451,6 +4461,7 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
                     max_ns: 21_000_000,
                 },
                 server_cpu_secs: Some(1.0),
+                host_steal_pct: None,
                 completed_requests: 10_000,
                 server_netns: Some(clean_netns_delta(0, 0)),
                 client_netns: Some(clean_netns_delta(0, 0)),
@@ -4559,6 +4570,7 @@ fn round4_review_invariants_same_shard_fit_tune_verify_tune_retire_and_confirm_p
                     max_ns: p99_ns + 1_000_000,
                 },
                 server_cpu_secs: Some(1.0),
+                host_steal_pct: None,
                 completed_requests: 10_000,
                 server_netns: Some(clean_netns_delta(0, 0)),
                 client_netns: Some(clean_netns_delta(0, 0)),
@@ -4779,6 +4791,7 @@ fn round4_review_invariants_same_shard_fit_tune_verify_tune_retire_and_confirm_p
                                     max_ns: p99 + 1_000_000,
                                 },
                                 server_cpu_secs: Some(1.0),
+                                host_steal_pct: None,
                                 completed_requests: 10_000,
                                 server_netns: Some(clean_netns_delta(0, 0)),
                                 client_netns: Some(clean_netns_delta(0, 0)),
@@ -5434,6 +5447,7 @@ send_window = "bdp"
                                 max_ns: p99_ns + 1_000_000,
                             },
                             server_cpu_secs: Some(1.0),
+                            host_steal_pct: None,
                             completed_requests: 10_000,
                             server_netns: Some(clean_netns_delta(0, 0)),
                             client_netns: Some(clean_netns_delta(0, 0)),
@@ -6088,6 +6102,7 @@ net.core.somaxconn = 4096
                                 max_ns: 2_500_000,
                             },
                             server_cpu_secs: Some(cpu_secs),
+                            host_steal_pct: None,
                             completed_requests: 5_000,
                             server_netns: Some(clean_netns_delta(0, 0)),
                             client_netns: Some(clean_netns_delta(0, 0)),
@@ -7187,6 +7202,7 @@ net.core.netdev_max_backlog = 24576
                         max_ns: p99_ns + 200_000,
                     },
                     server_cpu_secs: Some(0.5),
+                    host_steal_pct: None,
                     completed_requests: 5_000,
                     server_netns: Some(clean_netns_delta(0, 0)),
                     client_netns: Some(clean_netns_delta(0, 0)),
