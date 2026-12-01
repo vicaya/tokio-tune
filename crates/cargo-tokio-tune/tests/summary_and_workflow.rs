@@ -1212,3 +1212,140 @@ fn relativize_path_for_workload_uid_handles_cwd_and_external_paths() {
         PathBuf::from("/usr/local/bin/cargo-tokio-tune")
     );
 }
+
+#[test]
+fn verify_accepts_proven_low_load_latency_improvement_with_neutral_cpu() {
+    use cargo_tokio_tune::pipeline::{
+        COMMITTED_CANDIDATE_ID, EmitOptions, PlanOptions, build_plan, run_emit,
+    };
+    use tokio_tune_probe::TransportCountersDelta;
+
+    let root = repo_root();
+    let cfg_path = root.join("tuning/ref-server/tokio-tune.toml");
+    let profile_path = root.join("tuning/ref-server/profile.toml");
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let dir = temp_dir("low-load-improvement");
+
+    let plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            service: Some("ref-server".to_owned()),
+            run_id: "lowload-win-1".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            points: None,
+            seed: 0,
+            profile_path: Some(profile_path.clone()),
+            expected_connections: 1_000,
+            min_shards_per_class: 1,
+            top_k: 4,
+            confirm_replicates: 4,
+        },
+    )
+    .unwrap();
+
+    let clean_netns = || {
+        let mut deltas = BTreeMap::new();
+        for key in [
+            "UdpRcvbufErrors",
+            "UdpSndbufErrors",
+            "UdpInErrors",
+            "TcpRetransSegs",
+            "TcpInSegs",
+            "TcpOutSegs",
+        ] {
+            deltas.insert(key.to_owned(), 0);
+        }
+        Some(TransportCountersDelta {
+            before_netns_inode: Some("net:[1]".to_owned()),
+            after_netns_inode: Some("net:[1]".to_owned()),
+            netns_verified: true,
+            netns_mismatch: false,
+            deltas,
+            missing_counters: Vec::new(),
+            regressed_counters: Vec::new(),
+            parse_errors: Vec::new(),
+            complete: true,
+        })
+    };
+
+    let fp = fp_intel();
+    let confirm_file = dir.join("confirm-0-X64.jsonl");
+    for scen in ["lan", "cross_region"] {
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            for pair_idx in 0..4usize {
+                // Replicate real live-GHA observation: baseline idle p99 = 4.6ms,
+                // tuned idle p99 = 2.1ms (-54% faster, neutral CPU), moderate neutral,
+                // peak faster, overload non-collapsing.
+                let (base_p99, cand_p99) = match regime {
+                    Regime::Idle => (
+                        4_600_000 + (pair_idx as u64) * 10_000,
+                        2_100_000 + (pair_idx as u64) * 5_000,
+                    ),
+                    Regime::Moderate => (2_100_000, 2_090_000),
+                    Regime::Peak => (25_000_000, 18_000_000),
+                    Regime::Overload => (60_000_000, 45_000_000),
+                    Regime::Knee => unreachable!(),
+                };
+                let mut base = make_trial(
+                    "shard-0-X64",
+                    "baseline",
+                    true,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    base_p99,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                base.run_id = "lowload-win-1".to_owned();
+                base.server_netns = clean_netns();
+                base.client_netns = clean_netns();
+
+                let mut cand = make_trial(
+                    "shard-0-X64",
+                    COMMITTED_CANDIDATE_ID,
+                    false,
+                    &fp,
+                    scen,
+                    regime,
+                    Some(pair_idx),
+                    cand_p99,
+                    1_000.0,
+                    Some(0.0),
+                    TrialStatus::Valid,
+                );
+                cand.run_id = "lowload-win-1".to_owned();
+                cand.server_netns = clean_netns();
+                cand.client_netns = clean_netns();
+
+                append_trial_jsonl(&confirm_file, &base).unwrap();
+                append_trial_jsonl(&confirm_file, &cand).unwrap();
+            }
+        }
+    }
+
+    let mut opts = EmitOptions::new(PipelineMode::Verify, "ref-server");
+    opts.confirm_files = vec![confirm_file];
+    opts.profile_path = Some(profile_path);
+    let outcome = run_emit(&harness, &plan, &opts).unwrap();
+    assert!(
+        outcome.report.overall_passed,
+        "proven low-load latency improvement with neutral CPU must pass verify:\n{}",
+        outcome.report_markdown
+    );
+    let cls = outcome.report.per_class.values().next().unwrap();
+    assert_eq!(cls.verdict, ClassVerdict::Verified);
+    assert!(cls.scenarios.iter().all(|s| s.low_load_equivalent));
+
+    let _ = fs::remove_dir_all(&dir);
+}

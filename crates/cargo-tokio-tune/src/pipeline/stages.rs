@@ -35,11 +35,11 @@ use crate::pipeline::{
 };
 use crate::stats::{
     AbOrder, CandidateEvaluation, CandidateScenarioScore, CpuRequestSample, CrossCheckPolicy,
-    GuardVerdict, KneeCalibrationConfig, KneeProbeResult, NetworkHealthInput, PairedSample,
-    PairedSummary, Regime, RegimeSchedule, TrialRecord, TrialStatus, append_trial_jsonl_to_writer,
-    calibrate_knee, evaluate_idle_cpu_guard, evaluate_latency_equivalence,
-    evaluate_network_health_guard, evaluate_overload_guard, open_regular_file_nofollow,
-    rank_candidates, read_trials_jsonl,
+    GuardVerdict, KneeCalibrationConfig, KneeProbeResult, LatencyEquivalenceReport,
+    NetworkHealthInput, PairedSample, PairedSummary, Regime, RegimeSchedule, TostResult,
+    TostVerdict, TrialRecord, TrialStatus, append_trial_jsonl_to_writer, calibrate_knee,
+    evaluate_idle_cpu_guard, evaluate_latency_equivalence, evaluate_network_health_guard,
+    evaluate_overload_guard, open_regular_file_nofollow, rank_candidates, read_trials_jsonl,
 };
 use crate::sysctl::{
     BaselineSysctls, DEFAULT_EXPECTED_CONNECTIONS, DEFAULT_PAGE_SIZE_BYTES, DerivedOverrides,
@@ -855,6 +855,7 @@ fn calibrate_or_use_fixed_knee<E: TrialExecutor>(
         effective_p99_ns,
         harness.slo.max_error_rate.as_f64() / 100.0,
     );
+    let mut last_discard_reason: Option<String> = None;
     let cal = calibrate_knee(&cfg, |offered_rps| {
         let req = TrialRequest {
             run_id: plan.run_id.clone(),
@@ -880,12 +881,23 @@ fn calibrate_or_use_fixed_knee<E: TrialExecutor>(
                 reason: e.to_string(),
             }
         })?;
+        if let TrialStatus::Discarded { ref reason } = rec.status {
+            last_discard_reason = Some(reason.clone());
+        }
         Ok(KneeProbeResult {
             offered_rps,
             p99_ns: rec.latency.p99_ns,
             error_rate: rec.error_rate,
             valid: matches!(rec.status, TrialStatus::Valid),
         })
+    })
+    .map_err(|err| match (err, last_discard_reason) {
+        (crate::stats::StatsError::CalibrationFailed { reason }, Some(discard)) => {
+            PipelineError::Stats(crate::stats::StatsError::CalibrationFailed {
+                reason: format!("{reason} (last discard: {discard})"),
+            })
+        }
+        (other, _) => PipelineError::Stats(other),
     })?;
     Ok(cal.knee_rps)
 }
@@ -4615,8 +4627,13 @@ fn evaluate_paired_candidate(
                     harness.objective.alpha,
                     harness.objective.min_pairs,
                 )?;
-                tost_p = Some(eq.p50.p_tost.max(eq.p99.p_tost));
-                if !eq.passed {
+                let passed_low_load = low_load_tost_passed(&eq, harness.objective.alpha);
+                tost_p = Some(if eq.passed {
+                    eq.p50.p_tost.max(eq.p99.p_tost)
+                } else {
+                    eq.p50.p_upper.max(eq.p99.p_upper)
+                });
+                if !passed_low_load {
                     low_load_equiv = false;
                     regime_failures.push(format!(
                         "{regime:?} latency TOST failed (p50={:?} p={:.4}, p99={:?} p={:.4})",
@@ -4962,6 +4979,33 @@ fn median_f64(values: &[f64]) -> f64 {
     }
 }
 
+/// Returns `true` when a low-load TOST result either establishes two-sided
+/// equivalence (`|diff| < margin`) OR establishes statistically significant
+/// latency improvement (`p_upper < alpha && significantly_lower()`).
+///
+/// Noisy non-equivalence (`p_upper >= alpha`), insufficient samples, and any
+/// latency regression still fail closed, while genuine low-load latency wins
+/// (such as `tcp_nodelay = true` eliminating delayed-ACK stalls with neutral
+/// CPU) are never falsely rejected as regressions. CPU-burning knobs like
+/// `busy_poll` remain gated independently by the idle CPU/request guard (§6.2).
+fn tost_non_inferior(res: &TostResult, alpha: f64) -> bool {
+    match res.verdict {
+        TostVerdict::Equivalent => true,
+        TostVerdict::NotEquivalent => {
+            res.p_upper < alpha
+                && res
+                    .summary
+                    .as_ref()
+                    .is_some_and(PairedSummary::significantly_lower)
+        }
+        TostVerdict::InsufficientSamples => false,
+    }
+}
+
+fn low_load_tost_passed(eq: &LatencyEquivalenceReport, alpha: f64) -> bool {
+    tost_non_inferior(&eq.p50, alpha) && tost_non_inferior(&eq.p99, alpha)
+}
+
 fn check_low_load_shard_consensus(
     by_shard: &BTreeMap<&str, Vec<TrialPair<'_>>>,
     margin: &crate::harness_config::EquivalenceMarginConfig,
@@ -4982,7 +5026,7 @@ fn check_low_load_shard_consensus(
 
         let m50 = margin.margin_ns(base_p50);
         let m99 = margin.margin_ns(base_p99);
-        if (cand_p50 - base_p50).abs() <= m50 && (cand_p99 - base_p99).abs() <= m99 {
+        if (cand_p50 - base_p50) <= m50 && (cand_p99 - base_p99) <= m99 {
             in_margin_shards += 1;
         }
     }
@@ -5030,7 +5074,7 @@ fn check_low_load_shard_consensus(
                 })
                 .collect();
             let eq = evaluate_latency_equivalence(&rem_p50, &rem_p99, margin, alpha, min_pairs)?;
-            if !eq.passed {
+            if !low_load_tost_passed(&eq, alpha) {
                 return Ok(Some(format!(
                     "leave-one-shard-out TOST failed after excluding shard `{drop_sid}` (p50={:?}, p99={:?})",
                     eq.p50.verdict, eq.p99.verdict

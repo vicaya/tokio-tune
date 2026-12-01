@@ -173,16 +173,18 @@ jobs:
           if [ "$EVENT_NAME" = "schedule" ]; then
             SHARDS="${INPUT_SHARDS:-12}"
             MIN_SHARDS="${INPUT_MIN_SHARDS_PER_CLASS:-3}"
+            DURATION="${INPUT_DURATION:-10s}"
           elif [ "$EVENT_NAME" = "pull_request" ]; then
             SHARDS="${INPUT_SHARDS:-6}"
             MIN_SHARDS="${INPUT_MIN_SHARDS_PER_CLASS:-1}"
+            DURATION="${INPUT_DURATION:-5s}"
           else
             SHARDS="${INPUT_SHARDS:-6}"
             MIN_SHARDS="${INPUT_MIN_SHARDS_PER_CLASS:-3}"
+            DURATION="${INPUT_DURATION:-10s}"
           fi
           CONFIRM_SHARDS="${INPUT_CONFIRM_SHARDS:-$SHARDS}"
           REPLICATES="${INPUT_REPLICATES:-4}"
-          DURATION="${INPUT_DURATION:-10s}"
 
           for pair in \
             "shards:$SHARDS:64" \
@@ -342,6 +344,8 @@ jobs:
             --shard "$SHARD" \
             --runner-arch "$RUNNER_ARCH_TOKEN" \
             --duration "$DURATION" \
+            --initial-rate 400 \
+            --max-rate 8000 \
             --sudo \
             --loadgen-bin ./bin/tokio-tune-loadgen \
             --ca-cert ./.tokio-tune-work/ca.pem \
@@ -505,6 +509,8 @@ jobs:
             --shard "$SHARD" \
             --runner-arch "$RUNNER_ARCH_TOKEN" \
             --duration "$DURATION" \
+            --initial-rate 400 \
+            --max-rate 8000 \
             --sudo \
             --loadgen-bin ./bin/tokio-tune-loadgen \
             --ca-cert ./.tokio-tune-work/ca.pem \
