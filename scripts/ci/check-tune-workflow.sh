@@ -31,15 +31,26 @@ def load_yaml(path: str):
                 "-ryaml",
                 "-rjson",
                 "-e",
-                "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))",
+                (
+                    "doc = YAML.safe_load(File.read(ARGV[0]), aliases: true); "
+                    "doc['on'] = doc.delete(true) if doc.is_a?(Hash) && doc.key?(true) && !doc.key?('on'); "
+                    "puts JSON.generate(doc)"
+                ),
                 path,
             ],
             text=True,
         )
-        return json.loads(out)
-    with open(path, "r", encoding="utf-8") as fh:
-        # Use BaseLoader-like behavior for YAML 1.1 `on:` key (PyYAML turns unquoted `on` into True).
-        return yaml.safe_load(fh)
+        doc = json.loads(out)
+    else:
+        with open(path, "r", encoding="utf-8") as fh:
+            # PyYAML follows YAML 1.1 and parses unquoted `on:` as boolean True.
+            doc = yaml.safe_load(fh)
+    if isinstance(doc, dict) and "on" not in doc:
+        if True in doc:
+            doc["on"] = doc.pop(True)
+        elif "true" in doc:
+            doc["on"] = doc.pop("true")
+    return doc
 
 
 doc = load_yaml(workflow_path)
@@ -74,8 +85,8 @@ if not isinstance(top_perms, dict) or top_perms != {"contents": "read"}:
         f"top-level permissions must be strictly {{contents: read}}, got: {top_perms!r}"
     )
 
-# 2. Triggers (`on` or YAML 1.1 boolean True key).
-triggers = doc.get("on", doc.get(True))
+# 2. Triggers (normalized from YAML 1.1 boolean `true` / `"true"` -> `"on"`).
+triggers = doc.get("on")
 if not isinstance(triggers, dict):
     errors.append("workflow must define an `on:` trigger mapping")
     triggers = {}

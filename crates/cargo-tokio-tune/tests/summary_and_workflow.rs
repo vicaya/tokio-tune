@@ -923,9 +923,36 @@ fn workflow_static_security_checker_passes_real_workflow_and_rejects_violations(
         String::from_utf8_lossy(&ok_out.stderr)
     );
 
+    // 1b. Exercise the Ruby YAML fallback explicitly by shadowing PyYAML via PYTHONPATH.
+    let dir = temp_dir("workflow-negative");
+    if Command::new("ruby")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let shadow_py = dir.join("no-pyyaml");
+        fs::create_dir_all(&shadow_py).unwrap();
+        fs::write(
+            shadow_py.join("yaml.py"),
+            "raise ImportError('forced Ruby YAML fallback in test')\n",
+        )
+        .unwrap();
+        let ruby_out = Command::new("sh")
+            .arg(&script)
+            .arg(&workflow)
+            .env("PYTHONPATH", &shadow_py)
+            .output()
+            .expect("run check-tune-workflow.sh via Ruby fallback");
+        assert!(
+            ruby_out.status.success(),
+            "check-tune-workflow.sh failed via Ruby YAML fallback:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&ruby_out.stdout),
+            String::from_utf8_lossy(&ruby_out.stderr)
+        );
+    }
+
     // 2. Negative mutation tests: EVERY security/isolation violation MUST fail closed.
     let base_yaml = fs::read_to_string(&workflow).unwrap();
-    let dir = temp_dir("workflow-negative");
 
     let mutations: [(&str, String, &str); 9] = [
         (

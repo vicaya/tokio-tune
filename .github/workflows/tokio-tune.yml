@@ -283,7 +283,11 @@ jobs:
             sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
             sudo modprobe sch_netem
           fi
-          mkdir -m 0700 -p ./.tokio-tune-work
+          sudo rm -rf ./.tokio-tune-work
+          # Non-root `--sudo` drops trial workloads (ref-server, loadgen, probe
+          # helpers) to UID/GID 65534:65534; own the scratch dir by 65534 and
+          # grant the runner's primary group read/traverse (0750) for inode checks.
+          sudo install -d -o 65534 -g "$(id -g)" -m 0750 ./.tokio-tune-work
           sudo ./bin/cargo-tokio-tune env setup
 
       - name: Run explore shard
@@ -317,6 +321,7 @@ jobs:
           if [ -x ./bin/cargo-tokio-tune ]; then
             sudo ./bin/cargo-tokio-tune env teardown || true
           fi
+          sudo rm -rf ./.tokio-tune-work || true
 
       - name: Write shard summary
         if: always()
@@ -436,7 +441,11 @@ jobs:
             sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
             sudo modprobe sch_netem
           fi
-          mkdir -m 0700 -p ./.tokio-tune-work
+          sudo rm -rf ./.tokio-tune-work
+          # Non-root `--sudo` drops trial workloads (ref-server, loadgen, probe
+          # helpers) to UID/GID 65534:65534; own the scratch dir by 65534 and
+          # grant the runner's primary group read/traverse (0750) for inode checks.
+          sudo install -d -o 65534 -g "$(id -g)" -m 0750 ./.tokio-tune-work
           sudo ./bin/cargo-tokio-tune env setup
 
       - name: Run paired A/B/B/A confirm shard
@@ -474,6 +483,7 @@ jobs:
           if [ -x ./bin/cargo-tokio-tune ]; then
             sudo ./bin/cargo-tokio-tune env teardown || true
           fi
+          sudo rm -rf ./.tokio-tune-work || true
 
       - name: Write shard summary
         if: always()
@@ -719,8 +729,8 @@ jobs:
             echo "refusing symlink destination under tuning/${SERVICE}" >&2
             exit 1
           fi
-          if [ ! -f "${DEST}/tokio-tune.toml" ]; then
-            echo "refusing to open PR for unconfigured service (missing ${DEST}/tokio-tune.toml)" >&2
+          if [ ! -f "${DEST}/tokio-tune.toml" ] || [ -L "${DEST}/tokio-tune.toml" ]; then
+            echo "refusing to open PR for unconfigured or symlinked service config (${DEST}/tokio-tune.toml)" >&2
             exit 1
           fi
           mkdir -p "${DEST}/sysctl"
