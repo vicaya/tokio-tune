@@ -982,6 +982,10 @@ pub struct CommittedSearchedSysctls {
     /// Structured searched sysctls for §7.2 coherence verification (`cpu_guard_passed`
     /// is populated from the observed paired idle CPU guard in `run_emit`).
     pub searched: SearchedSysctls,
+    /// `true` when a committed companion `.conf` explicitly contained zero
+    /// sysctl assignments (preserving untouched OS kernel defaults for a
+    /// non-adopting host class).
+    pub keep_kernel_defaults: bool,
 }
 
 fn bundle_dir_for_profile(profile_path: &Path) -> &Path {
@@ -1334,17 +1338,6 @@ enum SysctlConfSection {
     Other,
 }
 
-fn empty_baseline_sysctls() -> BaselineSysctls {
-    BaselineSysctls {
-        somaxconn: None,
-        tcp_max_syn_backlog: None,
-        ip_local_port_range: None,
-        tcp_fastopen: None,
-        tcp_mtu_probing: None,
-        netdev_max_backlog: None,
-    }
-}
-
 fn parse_conf_positive_u64(
     key: &str,
     val: &str,
@@ -1457,10 +1450,11 @@ fn parse_searched_sysctl_conf_str(
     let mut out = CommittedSearchedSysctls {
         source_file: Some(source_name.to_owned()),
         derived_overrides: DerivedOverrides::default(),
-        baseline: empty_baseline_sysctls(),
+        baseline: BaselineSysctls::none(),
         trial_sysctls: BTreeMap::new(),
         qdisc: None,
         searched: SearchedSysctls::default(),
+        keep_kernel_defaults: false,
     };
 
     for (line_idx, raw_line) in text.lines().enumerate() {
@@ -1733,6 +1727,7 @@ fn parse_searched_sysctl_conf_str(
         }
     }
 
+    out.keep_kernel_defaults = seen_keys.is_empty();
     Ok(out)
 }
 
@@ -2486,6 +2481,7 @@ pub fn run_confirm<E: TrialExecutor>(
                 plan.expected_connections,
                 committed_searched.derived_overrides.clone(),
                 committed_searched.baseline.clone(),
+                committed_searched.keep_kernel_defaults,
                 &committed_searched.trial_sysctls,
             )?;
             let committed_qdisc = committed_searched
@@ -3253,6 +3249,7 @@ pub fn run_emit(
                     committed_searched.derived_overrides,
                     committed_searched.baseline,
                     committed_searched.searched,
+                    committed_searched.keep_kernel_defaults,
                 )?;
 
                 let complete_shards = eval.complete_shards;
@@ -3880,10 +3877,15 @@ pub fn run_emit(
             let mut cls_derived_by_class: BTreeMap<String, BTreeMap<String, String>> =
                 BTreeMap::new();
             for cls_report in per_class_reports.values_mut() {
-                let cls_searched = per_class_searched
-                    .get(&cls_report.host_class)
-                    .cloned()
-                    .unwrap_or_else(|| shared_searched.clone());
+                let cls_adopted = adopted_by_class.contains_key(&cls_report.host_class);
+                let cls_searched = if cls_adopted {
+                    per_class_searched
+                        .get(&cls_report.host_class)
+                        .cloned()
+                        .unwrap_or_else(|| shared_searched.clone())
+                } else {
+                    SearchedSysctls::default()
+                };
                 let cls_page_size = class_page_sizes
                     .get(&cls_report.host_class)
                     .copied()
@@ -3897,18 +3899,25 @@ pub fn run_emit(
                     expected_connections,
                     effective_cls_ps_opt,
                     DerivedOverrides::default(),
-                    BaselineSysctls::default(),
+                    if cls_adopted {
+                        BaselineSysctls::default()
+                    } else {
+                        BaselineSysctls::none()
+                    },
                     cls_searched,
+                    !cls_adopted,
                 )?;
-                cls_derived_by_class.insert(
-                    cls_report.host_class.clone(),
-                    extract_derived_sysctl_map(&cls_plan),
-                );
-                merge_derived_max(
-                    &mut merged_derived,
-                    &cls_plan,
-                    effective_cls_ps == base_effective_page_size,
-                );
+                if cls_adopted {
+                    cls_derived_by_class.insert(
+                        cls_report.host_class.clone(),
+                        extract_derived_sysctl_map(&cls_plan),
+                    );
+                    merge_derived_max(
+                        &mut merged_derived,
+                        &cls_plan,
+                        effective_cls_ps == base_effective_page_size,
+                    );
+                }
                 cls_report.coherence_warnings = warns;
                 if !errs.is_empty() {
                     for e in &errs {
@@ -3928,9 +3937,18 @@ pub fn run_emit(
                 });
             }
 
-            // Render the base companion sysctl bundle using universally shared
-            // searched sysctls and the merged worst-case derived buffer ceilings
-            // across all observed host classes.
+            // Render the base companion sysctl bundle:
+            // - When `promote_shared_to_base` is true (every observed class
+            //   adopted and no shards are missing), emit Tier-1 merged derived
+            //   ceilings + Tier-3 curated baseline + universally shared Tier-2
+            //   searched sysctls.
+            // - Otherwise (at least one class received KeepDefaults /
+            //   InsufficientCoverage, or a shard is missing), keep untouched OS
+            //   kernel defaults (`keep_kernel_defaults = true`, zero overrides)
+            //   in the base `99-<svc>.conf` so non-adopting classes reproduce
+            //   the exact untuned kernel settings measured during baseline
+            //   confirmation, while every adopting class receives its own
+            //   dedicated `sysctl/99-<svc>.<host_class>.conf`.
             let rep_fp = per_class_reports
                 .values()
                 .next()
@@ -3941,22 +3959,33 @@ pub fn run_emit(
                 opts,
                 expected_connections,
                 base_page_size_opt,
-                shared_searched.clone(),
+                if promote_shared_to_base {
+                    shared_searched.clone()
+                } else {
+                    SearchedSysctls::default()
+                },
                 confirmed_classes,
             );
-            sysctl_opts.derived_overrides = merged_derived;
+            if promote_shared_to_base {
+                sysctl_opts.derived_overrides = merged_derived;
+            } else {
+                sysctl_opts.baseline = BaselineSysctls::none();
+                sysctl_opts.keep_kernel_defaults = true;
+            }
             let bundle = emit_bundle(&resolved_for_bundle, &sysctl_opts)?;
             let base_derived = extract_derived_sysctl_map(&bundle.plan);
             let base_has_udp_mem = base_derived.contains_key("net.ipv4.udp_mem");
 
-            // Build class-specific companion sysctl bundles for any observed
-            // class whose searched sysctls differ from `shared_searched`, whose
-            // derived memory limits (e.g. `net.ipv4.udp_mem`, `rmem_max`,
-            // `wmem_max`) differ from the merged base bundle, OR whose
-            // confirmed worker kernel page size differs from the base bundle's
-            // page size when page-denominated `net.ipv4.udp_mem` is emitted.
+            // Build class-specific companion sysctl bundles for any adopting
+            // class when the base file preserves untouched OS defaults
+            // (`!promote_shared_to_base`), or when the adopting class's
+            // searched sysctls, derived memory limits, or confirmed worker
+            // kernel page size differ from the merged base bundle.
             let mut class_bundles = Vec::new();
             for (host_class, cls_report) in &per_class_reports {
+                if !adopted_by_class.contains_key(host_class) {
+                    continue;
+                }
                 let cls_searched = per_class_searched
                     .get(host_class)
                     .cloned()
@@ -3970,7 +3999,10 @@ pub fn run_emit(
                 let derived_differs = cls_derived_by_class
                     .get(host_class)
                     .is_some_and(|cls_derived| cls_derived != &base_derived);
-                if cls_searched == shared_searched && !derived_differs && !needs_page_size_companion
+                if promote_shared_to_base
+                    && cls_searched == shared_searched
+                    && !derived_differs
+                    && !needs_page_size_companion
                 {
                     continue;
                 }
@@ -5467,6 +5499,7 @@ fn check_profile_coherence(
     derived_overrides: DerivedOverrides,
     baseline: BaselineSysctls,
     searched: SearchedSysctls,
+    keep_kernel_defaults: bool,
 ) -> Result<(Vec<String>, Vec<String>, SysctlPlan), PipelineError> {
     let resolved = resolve_profile_for_emit(profile, fp, opts)?;
     let mut s_opts = build_sysctl_emit_options(
@@ -5478,6 +5511,7 @@ fn check_profile_coherence(
     );
     s_opts.derived_overrides = derived_overrides;
     s_opts.baseline = baseline;
+    s_opts.keep_kernel_defaults = keep_kernel_defaults;
     let sysctl_plan = plan_sysctls(&resolved, &s_opts)?;
     let errors: Vec<String> = sysctl_plan
         .coherence
@@ -5789,10 +5823,12 @@ pub fn derive_trial_sysctls_for_profile(
         expected_connections,
         DerivedOverrides::default(),
         BaselineSysctls::default(),
+        false,
         searched_sysctls,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_trial_sysctls_with_options(
     profile: &Profile,
     host_fp: &HostFingerprint,
@@ -5800,6 +5836,7 @@ fn derive_trial_sysctls_with_options(
     expected_connections: u64,
     derived_overrides: DerivedOverrides,
     baseline: BaselineSysctls,
+    keep_kernel_defaults: bool,
     overlay_sysctls: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, PipelineError> {
     if expected_connections == 0 {
@@ -5807,6 +5844,9 @@ fn derive_trial_sysctls_with_options(
             field: "expected_connections".to_owned(),
             reason: "expected_connections must be >= 1".to_owned(),
         });
+    }
+    if keep_kernel_defaults {
+        return Ok(BTreeMap::new());
     }
     let resolved = profile.resolve(host_fp)?;
     let mut sysctl_opts = SysctlEmitOptions::for_service("trial");

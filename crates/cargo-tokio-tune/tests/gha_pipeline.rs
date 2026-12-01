@@ -10399,3 +10399,338 @@ max_blocking_threads = 128
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round13_review_invariants_keep_defaults_preserves_measured_untuned_kernel_sysctls() {
+    use cargo_tokio_tune::pipeline::load_committed_searched_sysctls;
+
+    let dir = temp_dir("round13-keep-defaults-sysctls");
+    let intel = fp_intel();
+    let arm = fp_arm();
+    let intel_class = intel.class_id();
+    let arm_class = arm.class_id();
+
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+
+    // 1. Mixed Tune run: Intel adopts (`event_interval = 31`, `tcp_notsent_lowat = 131072`),
+    //    while ARM rejects candidates (`KeepDefaults`).
+    let mut plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r13-mixed-sysctls".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned(), "ubuntu-24.04-arm".to_owned()],
+            min_shards_per_class: 1,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let cand_knobs = BTreeMap::from([
+        ("tokio.main.event_interval".to_owned(), KnobValue::Int(31)),
+        (
+            "sysctl.net.ipv4.tcp_notsent_lowat".to_owned(),
+            KnobValue::Int(131_072),
+        ),
+    ]);
+    let fit_path = dir.join("fit.json");
+    authorize_synthetic_candidates(
+        &mut plan,
+        &fit_path,
+        &[
+            (&intel, "cand-r13", &cand_knobs),
+            (&arm, "cand-r13", &cand_knobs),
+        ],
+    );
+    let fit = FitResult::from_file(&fit_path).unwrap();
+
+    let confirm_dir = dir.join("confirm");
+    let out_dir = dir.join("bundle");
+    fs::create_dir_all(&confirm_dir).unwrap();
+    for (fp, arch, syn) in [
+        (&intel, "X64", SyntheticProfile::TuneAlwaysImprove),
+        (&arm, "ARM64", SyntheticProfile::TuneNoImprovement),
+    ] {
+        let mut ex = SyntheticExecutor::new(fp.clone(), syn).with_page_size(4096);
+        run_confirm(
+            &harness,
+            &plan,
+            Some(&fit),
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: arch.to_owned(),
+                replicates: 4,
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(confirm_dir.join(format!("confirm-0-{arch}.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+
+    let mut emit_opts = EmitOptions::new(PipelineMode::Tune, "api-r13");
+    emit_opts.confirm_dir = Some(confirm_dir);
+    emit_opts.fit_path = Some(fit_path.clone());
+    emit_opts.out_dir = Some(out_dir.clone());
+    let emit_res = run_emit(&harness, &plan, &emit_opts).unwrap();
+    assert_eq!(
+        emit_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::Adopt
+    );
+    assert_eq!(
+        emit_res.report.per_class[&arm_class].verdict,
+        ClassVerdict::KeepDefaults
+    );
+
+    // Base `sysctl/99-api-r13.conf` MUST preserve untouched OS kernel defaults
+    // (ZERO `key = value` overrides — no Tier-3 `tcp_fastopen`/`tcp_mtu_probing`/
+    // `netdev_max_backlog`/`somaxconn`, no Tier-1 derived, no Tier-2 searched!).
+    let base_conf = fs::read_to_string(out_dir.join("sysctl/99-api-r13.conf")).unwrap();
+    let base_assignments: Vec<&str> = base_conf
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert!(
+        base_assignments.is_empty(),
+        "base sysctl/99-api-r13.conf must contain zero sysctl overrides when a class receives KeepDefaults; found={base_assignments:?}"
+    );
+    assert!(base_conf.contains("No kernel sysctl overrides emitted"));
+    assert!(!out_dir.join("k8s-unsafe-sysctls.yaml").exists());
+    assert!(!out_dir.join("k8s-node-sysctls.yaml").exists());
+
+    // ARM (`KeepDefaults`) MUST NOT receive a tuned companion file.
+    assert!(
+        !out_dir
+            .join(format!("sysctl/99-api-r13.{arm_class}.conf"))
+            .exists()
+    );
+
+    // Intel (`Adopt`) MUST receive its full confirmed companion file (Tier-1 + Tier-2 + Tier-3).
+    let intel_conf =
+        fs::read_to_string(out_dir.join(format!("sysctl/99-api-r13.{intel_class}.conf"))).unwrap();
+    assert!(intel_conf.contains("net.ipv4.tcp_notsent_lowat = 131072"));
+    assert!(intel_conf.contains("net.ipv4.tcp_fastopen = 3"));
+    assert!(intel_conf.contains("net.core.rmem_max ="));
+
+    // 2. Round-trip `Verify` mode against the emitted mixed bundle:
+    //    - ARM loads base `99-api-r13.conf` -> `keep_kernel_defaults == true`,
+    //      and `run_confirm` executes committed trials with ZERO sysctl overrides!
+    //    - Intel loads `99-api-r13.<intel>.conf` -> `keep_kernel_defaults == false`,
+    //      and `run_confirm` executes committed trials with Intel's exact confirmed sysctls!
+    let emitted_profile_path = out_dir.join("profile.toml");
+    let v_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r13-verify-rt".to_owned(),
+            service: Some("api-r13".to_owned()),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned(), "ubuntu-24.04-arm".to_owned()],
+            profile_path: Some(emitted_profile_path.clone()),
+            min_shards_per_class: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+
+    let arm_loaded = load_committed_searched_sysctls(
+        &emitted_profile_path,
+        &arm_class,
+        v_plan.service.as_deref(),
+        &v_plan.committed_sysctl_sha256,
+    )
+    .unwrap();
+    assert!(arm_loaded.keep_kernel_defaults);
+    assert!(arm_loaded.trial_sysctls.is_empty());
+
+    let intel_loaded = load_committed_searched_sysctls(
+        &emitted_profile_path,
+        &intel_class,
+        v_plan.service.as_deref(),
+        &v_plan.committed_sysctl_sha256,
+    )
+    .unwrap();
+    assert!(!intel_loaded.keep_kernel_defaults);
+    assert_eq!(
+        intel_loaded
+            .trial_sysctls
+            .get("net.ipv4.tcp_notsent_lowat")
+            .map(String::as_str),
+        Some("131072")
+    );
+
+    struct CaptureCommittedSysctls {
+        inner: SyntheticExecutor,
+        committed_sysctls: Vec<BTreeMap<String, String>>,
+    }
+    impl TrialExecutor for CaptureCommittedSysctls {
+        fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
+            self.inner.fingerprint()
+        }
+        fn page_size_bytes(&self) -> Option<u64> {
+            self.inner.page_size_bytes()
+        }
+        fn execute_trial(
+            &mut self,
+            h: &HarnessConfig,
+            req: &TrialRequest,
+        ) -> Result<TrialRecord, PipelineError> {
+            if !req.is_baseline {
+                self.committed_sysctls.push(req.sysctls.clone());
+            }
+            self.inner.execute_trial(h, req)
+        }
+    }
+
+    let v_confirm_dir = dir.join("verify-confirm");
+    fs::create_dir_all(&v_confirm_dir).unwrap();
+
+    let mut arm_cap = CaptureCommittedSysctls {
+        inner: SyntheticExecutor::new(arm.clone(), SyntheticProfile::VerifyPass)
+            .with_page_size(4096),
+        committed_sysctls: Vec::new(),
+    };
+    run_confirm(
+        &harness,
+        &v_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "ARM64".to_owned(),
+            replicates: 4,
+            profile_path: Some(emitted_profile_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(v_confirm_dir.join("confirm-0-ARM64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut arm_cap,
+    )
+    .unwrap();
+    assert!(!arm_cap.committed_sysctls.is_empty());
+    assert!(
+        arm_cap.committed_sysctls.iter().all(BTreeMap::is_empty),
+        "Verify on ARM KeepDefaults fallback must execute with empty sysctl map: {:?}",
+        arm_cap.committed_sysctls.first()
+    );
+
+    let mut intel_cap = CaptureCommittedSysctls {
+        inner: SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyPass)
+            .with_page_size(4096),
+        committed_sysctls: Vec::new(),
+    };
+    run_confirm(
+        &harness,
+        &v_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(emitted_profile_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(v_confirm_dir.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut intel_cap,
+    )
+    .unwrap();
+    assert!(!intel_cap.committed_sysctls.is_empty());
+    assert!(intel_cap.committed_sysctls.iter().all(|s| {
+        s.get("net.ipv4.tcp_notsent_lowat").map(String::as_str) == Some("131072")
+            && s.get("net.ipv4.tcp_fastopen").map(String::as_str) == Some("3")
+    }));
+
+    let mut v_emit_opts = EmitOptions::new(PipelineMode::Verify, "api-r13");
+    v_emit_opts.confirm_dir = Some(v_confirm_dir);
+    v_emit_opts.profile_path = Some(emitted_profile_path);
+    let v_emit_res = run_emit(&harness, &v_plan, &v_emit_opts).unwrap();
+    assert!(v_emit_res.report.overall_passed);
+    assert_eq!(
+        v_emit_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::Verified
+    );
+    assert_eq!(
+        v_emit_res.report.per_class[&arm_class].verdict,
+        ClassVerdict::Verified
+    );
+
+    // 3. All classes receiving KeepDefaults -> base 99-<svc>.conf has zero overrides
+    //    and zero class companions are emitted.
+    let all_keep_confirm = dir.join("all-keep-confirm");
+    let all_keep_out = dir.join("all-keep-bundle");
+    fs::create_dir_all(&all_keep_confirm).unwrap();
+    for (fp, arch) in [(&intel, "X64"), (&arm, "ARM64")] {
+        let mut ex = SyntheticExecutor::new(fp.clone(), SyntheticProfile::TuneNoImprovement)
+            .with_page_size(4096);
+        run_confirm(
+            &harness,
+            &plan,
+            Some(&fit),
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: arch.to_owned(),
+                replicates: 4,
+                fixed_knee_rps: BTreeMap::from([
+                    ("lan".to_owned(), 10_000.0),
+                    ("cross_region".to_owned(), 6_000.0),
+                ]),
+                out_path: Some(all_keep_confirm.join(format!("confirm-0-{arch}.jsonl"))),
+                ..ConfirmOptions::default()
+            },
+            &mut ex,
+        )
+        .unwrap();
+    }
+    let mut ak_emit = EmitOptions::new(PipelineMode::Tune, "api-r13-ak");
+    ak_emit.confirm_dir = Some(all_keep_confirm);
+    ak_emit.fit_path = Some(fit_path);
+    ak_emit.out_dir = Some(all_keep_out.clone());
+    let ak_res = run_emit(&harness, &plan, &ak_emit).unwrap();
+    assert_eq!(
+        ak_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::KeepDefaults
+    );
+    assert_eq!(
+        ak_res.report.per_class[&arm_class].verdict,
+        ClassVerdict::KeepDefaults
+    );
+    let ak_conf = fs::read_to_string(all_keep_out.join("sysctl/99-api-r13-ak.conf")).unwrap();
+    assert!(
+        ak_conf
+            .lines()
+            .map(str::trim)
+            .all(|l| l.is_empty() || l.starts_with('#')),
+        "all-KeepDefaults base sysctl conf must emit zero overrides: {ak_conf}"
+    );
+    assert!(
+        !all_keep_out
+            .join(format!("sysctl/99-api-r13-ak.{intel_class}.conf"))
+            .exists()
+    );
+    assert!(
+        !all_keep_out
+            .join(format!("sysctl/99-api-r13-ak.{arm_class}.conf"))
+            .exists()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

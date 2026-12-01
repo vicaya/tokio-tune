@@ -699,6 +699,22 @@ impl Default for BaselineSysctls {
     }
 }
 
+impl BaselineSysctls {
+    /// Return a [`BaselineSysctls`] with every Tier-3 baseline setting omitted
+    /// (preserving the host kernel's untouched OS defaults).
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            somaxconn: None,
+            tcp_max_syn_backlog: None,
+            ip_local_port_range: None,
+            tcp_fastopen: None,
+            tcp_mtu_probing: None,
+            netdev_max_backlog: None,
+        }
+    }
+}
+
 /// Options controlling sysctl derivation, coherence checks, and artifact
 /// rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -732,6 +748,11 @@ pub struct SysctlEmitOptions {
     pub searched: SearchedSysctls,
     /// Curated baseline sysctls (overridable).
     pub baseline: BaselineSysctls,
+    /// When `true`, emit zero kernel sysctl overrides (skipping Tier-1 derived,
+    /// Tier-2 searched, and Tier-3 baseline entries) so non-adopting
+    /// (`KeepDefaults` / `InsufficientCoverage`) host classes preserve the exact
+    /// untouched OS kernel settings measured during baseline confirmation.
+    pub keep_kernel_defaults: bool,
     /// Optional provenance git revision for header comments.
     pub git_rev: Option<String>,
     /// Optional CI workflow run URL for header comments.
@@ -755,6 +776,7 @@ impl SysctlEmitOptions {
             derived_overrides: DerivedOverrides::default(),
             searched: SearchedSysctls::default(),
             baseline: BaselineSysctls::default(),
+            keep_kernel_defaults: false,
             git_rev: None,
             workflow_run: None,
             classes: Vec::new(),
@@ -1222,185 +1244,188 @@ pub fn plan_sysctls(
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut entries = Vec::new();
+    let mut rmem_max: Option<u64> = None;
+    let mut wmem_max: Option<u64> = None;
 
-    // ---------------- Tier 1: Derived ----------------
-    let max_socket_recv = resolved
-        .socket
-        .values()
-        .filter_map(|s| s.recv_buffer.as_ref().map(|e| e.value.effective))
-        .max();
-    let max_socket_send = resolved
-        .socket
-        .values()
-        .filter_map(|s| s.send_buffer.as_ref().map(|e| e.value.effective))
-        .max();
+    if !options.keep_kernel_defaults {
+        // ---------------- Tier 1: Derived ----------------
+        let max_socket_recv = resolved
+            .socket
+            .values()
+            .filter_map(|s| s.recv_buffer.as_ref().map(|e| e.value.effective))
+            .max();
+        let max_socket_send = resolved
+            .socket
+            .values()
+            .filter_map(|s| s.send_buffer.as_ref().map(|e| e.value.effective))
+            .max();
 
-    let rmem_max = options
-        .derived_overrides
-        .rmem_max
-        .or_else(|| max_socket_recv.or(bdp).map(round_up_socket_ceiling));
-    let wmem_max = options
-        .derived_overrides
-        .wmem_max
-        .or_else(|| max_socket_send.or(bdp).map(round_up_socket_ceiling));
+        rmem_max = options
+            .derived_overrides
+            .rmem_max
+            .or_else(|| max_socket_recv.or(bdp).map(round_up_socket_ceiling));
+        wmem_max = options
+            .derived_overrides
+            .wmem_max
+            .or_else(|| max_socket_send.or(bdp).map(round_up_socket_ceiling));
 
-    if let Some(rmem) = rmem_max {
-        if rmem == 0 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.core.rmem_max".to_owned(),
-                reason: "must be greater than zero".to_owned(),
-            });
-        }
-        let mut comments = Vec::new();
-        if let Some(req) = max_socket_recv {
-            comments.push(format!(
-                "socket.*.recv_buffer max = {} ({req} B) -> needs rmem_max >= {} B",
-                ByteSize::from_bytes(req),
-                req
-            ));
-        } else if let Some(b) = bdp {
-            comments.push(format!(
-                "derived from network BDP {} ({b} B)",
-                ByteSize::from_bytes(b)
-            ));
-        }
-        entries.push(make_entry(
-            "net.core.rmem_max",
-            rmem.to_string(),
-            SysctlTier::Derived,
-            options.k8s_version,
-            target_kernel.as_ref(),
-            comments,
-        ));
-    }
-
-    if let Some(wmem) = wmem_max {
-        if wmem == 0 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.core.wmem_max".to_owned(),
-                reason: "must be greater than zero".to_owned(),
-            });
-        }
-        let mut comments = Vec::new();
-        if let Some(req) = max_socket_send {
-            comments.push(format!(
-                "socket.*.send_buffer max = {} ({req} B) -> needs wmem_max >= {} B",
-                ByteSize::from_bytes(req),
-                req
+        if let Some(rmem) = rmem_max {
+            if rmem == 0 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.core.rmem_max".to_owned(),
+                    reason: "must be greater than zero".to_owned(),
+                });
+            }
+            let mut comments = Vec::new();
+            if let Some(req) = max_socket_recv {
+                comments.push(format!(
+                    "socket.*.recv_buffer max = {} ({req} B) -> needs rmem_max >= {} B",
+                    ByteSize::from_bytes(req),
+                    req
+                ));
+            } else if let Some(b) = bdp {
+                comments.push(format!(
+                    "derived from network BDP {} ({b} B)",
+                    ByteSize::from_bytes(b)
+                ));
+            }
+            entries.push(make_entry(
+                "net.core.rmem_max",
+                rmem.to_string(),
+                SysctlTier::Derived,
+                options.k8s_version,
+                target_kernel.as_ref(),
+                comments,
             ));
         }
-        entries.push(make_entry(
-            "net.core.wmem_max",
-            wmem.to_string(),
-            SysctlTier::Derived,
-            options.k8s_version,
-            target_kernel.as_ref(),
-            comments,
-        ));
-    }
 
-    // TCP autotuning ceilings ≈ 2 * bdp; explicitly NOT driven by userspace h2 windows (§7.1).
-    let tcp_rmem = options.derived_overrides.tcp_rmem.or_else(|| {
-        bdp.map(|b| {
-            let target = round_up_mib(b.saturating_mul(2))
-                .clamp(MIN_DERIVED_TCP_RMEM_MAX_BYTES, MAX_DERIVED_TCP_MEM_BYTES);
-            [4096, 131_072, target]
-        })
-    });
-    let tcp_wmem = options.derived_overrides.tcp_wmem.or_else(|| {
-        bdp.map(|b| {
-            let target = round_up_mib(b.saturating_mul(2))
-                .clamp(MIN_DERIVED_TCP_WMEM_MAX_BYTES, MAX_DERIVED_TCP_MEM_BYTES);
-            [4096, 16_384, target]
-        })
-    });
-
-    if let Some([min, def, max]) = tcp_rmem {
-        if min == 0 || !(min <= def && def <= max) {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.ipv4.tcp_rmem".to_owned(),
-                reason: format!("requires 0 < min <= default <= max, got `{min} {def} {max}`"),
-            });
+        if let Some(wmem) = wmem_max {
+            if wmem == 0 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.core.wmem_max".to_owned(),
+                    reason: "must be greater than zero".to_owned(),
+                });
+            }
+            let mut comments = Vec::new();
+            if let Some(req) = max_socket_send {
+                comments.push(format!(
+                    "socket.*.send_buffer max = {} ({req} B) -> needs wmem_max >= {} B",
+                    ByteSize::from_bytes(req),
+                    req
+                ));
+            }
+            entries.push(make_entry(
+                "net.core.wmem_max",
+                wmem.to_string(),
+                SysctlTier::Derived,
+                options.k8s_version,
+                target_kernel.as_ref(),
+                comments,
+            ));
         }
-        let mut comments = vec![
+
+        // TCP autotuning ceilings ≈ 2 * bdp; explicitly NOT driven by userspace h2 windows (§7.1).
+        let tcp_rmem = options.derived_overrides.tcp_rmem.or_else(|| {
+            bdp.map(|b| {
+                let target = round_up_mib(b.saturating_mul(2))
+                    .clamp(MIN_DERIVED_TCP_RMEM_MAX_BYTES, MAX_DERIVED_TCP_MEM_BYTES);
+                [4096, 131_072, target]
+            })
+        });
+        let tcp_wmem = options.derived_overrides.tcp_wmem.or_else(|| {
+            bdp.map(|b| {
+                let target = round_up_mib(b.saturating_mul(2))
+                    .clamp(MIN_DERIVED_TCP_WMEM_MAX_BYTES, MAX_DERIVED_TCP_MEM_BYTES);
+                [4096, 16_384, target]
+            })
+        });
+
+        if let Some([min, def, max]) = tcp_rmem {
+            if min == 0 || !(min <= def && def <= max) {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.ipv4.tcp_rmem".to_owned(),
+                    reason: format!("requires 0 < min <= default <= max, got `{min} {def} {max}`"),
+                });
+            }
+            let mut comments = vec![
             "TCP autotuning ceiling ~= 2 * bdp (kernel buffer accounting includes skb overhead)."
                 .to_owned(),
         ];
-        if !resolved.h2.is_empty() {
-            comments.push(
+            if !resolved.h2.is_empty() {
+                comments.push(
                 "HTTP/2 windows live in userspace and intentionally do not raise tcp_rmem / tcp_wmem."
                     .to_owned(),
             );
+            }
+            entries.push(make_entry(
+                "net.ipv4.tcp_rmem",
+                format!("{min} {def} {max}"),
+                SysctlTier::Derived,
+                options.k8s_version,
+                target_kernel.as_ref(),
+                comments,
+            ));
         }
-        entries.push(make_entry(
-            "net.ipv4.tcp_rmem",
-            format!("{min} {def} {max}"),
-            SysctlTier::Derived,
-            options.k8s_version,
-            target_kernel.as_ref(),
-            comments,
-        ));
-    }
 
-    if let Some([min, def, max]) = tcp_wmem {
-        if min == 0 || !(min <= def && def <= max) {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.ipv4.tcp_wmem".to_owned(),
-                reason: format!("requires 0 < min <= default <= max, got `{min} {def} {max}`"),
-            });
+        if let Some([min, def, max]) = tcp_wmem {
+            if min == 0 || !(min <= def && def <= max) {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.ipv4.tcp_wmem".to_owned(),
+                    reason: format!("requires 0 < min <= default <= max, got `{min} {def} {max}`"),
+                });
+            }
+            entries.push(make_entry(
+                "net.ipv4.tcp_wmem",
+                format!("{min} {def} {max}"),
+                SysctlTier::Derived,
+                options.k8s_version,
+                target_kernel.as_ref(),
+                Vec::new(),
+            ));
         }
-        entries.push(make_entry(
-            "net.ipv4.tcp_wmem",
-            format!("{min} {def} {max}"),
-            SysctlTier::Derived,
-            options.k8s_version,
-            target_kernel.as_ref(),
-            Vec::new(),
-        ));
-    }
 
-    // UDP memory limits (in native kernel pages) when QUIC endpoints are configured.
-    let udp_mem = options.derived_overrides.udp_mem.or_else(|| {
-        if resolved.quinn.is_empty() {
-            return None;
-        }
-        let per_conn_bytes = resolved
-            .quinn
-            .values()
-            .map(|q| {
-                let rx = q
-                    .receive_window
-                    .as_ref()
-                    .map_or(bdp.unwrap_or(1024 * 1024), |e| e.value.effective);
-                let tx = q
-                    .send_window
-                    .as_ref()
-                    .map_or(bdp.unwrap_or(1024 * 1024), |e| e.value.effective);
-                rx.saturating_add(tx)
-            })
-            .max()
-            .unwrap_or(2 * 1024 * 1024);
-        let total_bytes = options
-            .expected_connections
-            .saturating_mul(per_conn_bytes)
-            .max(MIN_DERIVED_UDP_MEM_MAX_BYTES);
-        let max_pages = total_bytes.div_ceil(page_size_bytes);
-        let pressure_pages = max_pages.div_ceil(2).max(1);
-        let min_pages = max_pages.div_ceil(4).max(1);
-        Some([min_pages, pressure_pages, max_pages])
-    });
+        // UDP memory limits (in native kernel pages) when QUIC endpoints are configured.
+        let udp_mem = options.derived_overrides.udp_mem.or_else(|| {
+            if resolved.quinn.is_empty() {
+                return None;
+            }
+            let per_conn_bytes = resolved
+                .quinn
+                .values()
+                .map(|q| {
+                    let rx = q
+                        .receive_window
+                        .as_ref()
+                        .map_or(bdp.unwrap_or(1024 * 1024), |e| e.value.effective);
+                    let tx = q
+                        .send_window
+                        .as_ref()
+                        .map_or(bdp.unwrap_or(1024 * 1024), |e| e.value.effective);
+                    rx.saturating_add(tx)
+                })
+                .max()
+                .unwrap_or(2 * 1024 * 1024);
+            let total_bytes = options
+                .expected_connections
+                .saturating_mul(per_conn_bytes)
+                .max(MIN_DERIVED_UDP_MEM_MAX_BYTES);
+            let max_pages = total_bytes.div_ceil(page_size_bytes);
+            let pressure_pages = max_pages.div_ceil(2).max(1);
+            let min_pages = max_pages.div_ceil(4).max(1);
+            Some([min_pages, pressure_pages, max_pages])
+        });
 
-    if let Some([min, pressure, max]) = udp_mem {
-        if min == 0 || !(min <= pressure && pressure <= max) {
-            errors.push(CoherenceError::InvalidSysctlValue {
+        if let Some([min, pressure, max]) = udp_mem {
+            if min == 0 || !(min <= pressure && pressure <= max) {
+                errors.push(CoherenceError::InvalidSysctlValue {
                 key: "net.ipv4.udp_mem".to_owned(),
                 reason: format!(
                     "requires 0 < min <= pressure <= max (in {} pages), got `{min} {pressure} {max}`",
                     ByteSize::from_bytes(page_size_bytes)
                 ),
             });
-        }
-        entries.push(make_entry(
+            }
+            entries.push(make_entry(
             "net.ipv4.udp_mem",
             format!("{min} {pressure} {max}"),
             SysctlTier::Derived,
@@ -1412,49 +1437,49 @@ pub fn plan_sysctls(
                 options.expected_connections
             )],
         ));
-    }
-
-    let optmem_max = options.derived_overrides.optmem_max.or_else(|| {
-        (!resolved.quinn.is_empty() || !resolved.socket.is_empty())
-            .then_some(DEFAULT_DERIVED_OPTMEM_MAX_BYTES)
-    });
-    if let Some(optmem) = optmem_max {
-        if optmem == 0 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.core.optmem_max".to_owned(),
-                reason: "must be greater than zero".to_owned(),
-            });
         }
-        entries.push(make_entry(
-            "net.core.optmem_max",
-            optmem.to_string(),
-            SysctlTier::Derived,
-            options.k8s_version,
-            target_kernel.as_ref(),
-            vec!["ancillary cmsg/GSO buffer limit per socket".to_owned()],
-        ));
-    }
 
-    // ---------------- Tier 2: Searched ----------------
-    let searched = &options.searched;
-    let mut verified_qdisc_name: Option<String> = None;
-
-    if let Some(ref vq) = searched.default_qdisc {
-        if !is_safe_token(&vq.qdisc) {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.core.default_qdisc".to_owned(),
-                reason: format!("unsafe qdisc token `{}`", vq.qdisc),
-            });
-        } else if !vq.verified_active || vq.observed_packets.is_none_or(|p| p == 0) {
-            errors.push(CoherenceError::UnverifiedDefaultQdisc {
-                qdisc: vq.qdisc.clone(),
-                verified_active: vq.verified_active,
-                observed_packets: vq.observed_packets,
-            });
-        } else {
-            let pkts = vq.observed_packets.unwrap_or(0);
-            verified_qdisc_name = Some(vq.qdisc.clone());
+        let optmem_max = options.derived_overrides.optmem_max.or_else(|| {
+            (!resolved.quinn.is_empty() || !resolved.socket.is_empty())
+                .then_some(DEFAULT_DERIVED_OPTMEM_MAX_BYTES)
+        });
+        if let Some(optmem) = optmem_max {
+            if optmem == 0 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.core.optmem_max".to_owned(),
+                    reason: "must be greater than zero".to_owned(),
+                });
+            }
             entries.push(make_entry(
+                "net.core.optmem_max",
+                optmem.to_string(),
+                SysctlTier::Derived,
+                options.k8s_version,
+                target_kernel.as_ref(),
+                vec!["ancillary cmsg/GSO buffer limit per socket".to_owned()],
+            ));
+        }
+
+        // ---------------- Tier 2: Searched ----------------
+        let searched = &options.searched;
+        let mut verified_qdisc_name: Option<String> = None;
+
+        if let Some(ref vq) = searched.default_qdisc {
+            if !is_safe_token(&vq.qdisc) {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.core.default_qdisc".to_owned(),
+                    reason: format!("unsafe qdisc token `{}`", vq.qdisc),
+                });
+            } else if !vq.verified_active || vq.observed_packets.is_none_or(|p| p == 0) {
+                errors.push(CoherenceError::UnverifiedDefaultQdisc {
+                    qdisc: vq.qdisc.clone(),
+                    verified_active: vq.verified_active,
+                    observed_packets: vq.observed_packets,
+                });
+            } else {
+                let pkts = vq.observed_packets.unwrap_or(0);
+                verified_qdisc_name = Some(vq.qdisc.clone());
+                entries.push(make_entry(
                 "net.core.default_qdisc",
                 vq.qdisc.clone(),
                 SysctlTier::Searched,
@@ -1473,42 +1498,42 @@ pub fn plan_sysctls(
                     ),
                 ],
             ));
+            }
         }
-    }
 
-    if let Some(ref cc) = searched.tcp_congestion_control {
-        if !is_safe_token(cc) {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.ipv4.tcp_congestion_control".to_owned(),
-                reason: format!("unsafe congestion control token `{cc}`"),
-            });
-        } else {
-            if let Some(ref avail) = options.host_caps.available_congestion_controls
-                && !avail.iter().any(|item| item == cc)
-            {
-                errors.push(CoherenceError::MissingCongestionControl {
-                    algorithm: cc.clone(),
-                    available: avail.clone(),
+        if let Some(ref cc) = searched.tcp_congestion_control {
+            if !is_safe_token(cc) {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.ipv4.tcp_congestion_control".to_owned(),
+                    reason: format!("unsafe congestion control token `{cc}`"),
                 });
+            } else {
+                if let Some(ref avail) = options.host_caps.available_congestion_controls
+                    && !avail.iter().any(|item| item == cc)
+                {
+                    errors.push(CoherenceError::MissingCongestionControl {
+                        algorithm: cc.clone(),
+                        available: avail.clone(),
+                    });
+                }
+                if cc == "bbr" && verified_qdisc_name.as_deref() != Some("fq") {
+                    warnings.push(CoherenceWarning::BbrWithoutFqQdisc {
+                        configured_qdisc: verified_qdisc_name.clone(),
+                    });
+                }
+                entries.push(make_entry(
+                    "net.ipv4.tcp_congestion_control",
+                    cc.clone(),
+                    SysctlTier::Searched,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
             }
-            if cc == "bbr" && verified_qdisc_name.as_deref() != Some("fq") {
-                warnings.push(CoherenceWarning::BbrWithoutFqQdisc {
-                    configured_qdisc: verified_qdisc_name.clone(),
-                });
-            }
+        }
+
+        if let Some(lowat) = searched.tcp_notsent_lowat {
             entries.push(make_entry(
-                "net.ipv4.tcp_congestion_control",
-                cc.clone(),
-                SysctlTier::Searched,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
-        }
-    }
-
-    if let Some(lowat) = searched.tcp_notsent_lowat {
-        entries.push(make_entry(
             "net.ipv4.tcp_notsent_lowat",
             lowat.to_string(),
             SysctlTier::Searched,
@@ -1519,221 +1544,222 @@ pub fn plan_sysctls(
                     .to_owned(),
             ],
         ));
-    }
-
-    if let Some(ssai) = searched.tcp_slow_start_after_idle {
-        if ssai > 1 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.ipv4.tcp_slow_start_after_idle".to_owned(),
-                reason: format!("expected 0 or 1, got {ssai}"),
-            });
-        } else {
-            entries.push(make_entry(
-                "net.ipv4.tcp_slow_start_after_idle",
-                ssai.to_string(),
-                SysctlTier::Searched,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
         }
-    }
 
-    if let Some(autocork) = searched.tcp_autocorking {
-        if autocork > 1 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.ipv4.tcp_autocorking".to_owned(),
-                reason: format!("expected 0 or 1, got {autocork}"),
-            });
-        } else {
-            entries.push(make_entry(
-                "net.ipv4.tcp_autocorking",
-                autocork.to_string(),
-                SysctlTier::Searched,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
+        if let Some(ssai) = searched.tcp_slow_start_after_idle {
+            if ssai > 1 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.ipv4.tcp_slow_start_after_idle".to_owned(),
+                    reason: format!("expected 0 or 1, got {ssai}"),
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.ipv4.tcp_slow_start_after_idle",
+                    ssai.to_string(),
+                    SysctlTier::Searched,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
         }
-    }
 
-    if let Some(bp) = searched.busy_poll {
-        if bp > 0 && searched.cpu_guard_passed != Some(true) {
-            errors.push(CoherenceError::BusyPollWithoutCpuGuard {
-                key: "net.core.busy_poll",
-                value: bp,
-                cpu_guard_passed: searched.cpu_guard_passed,
-            });
-        } else {
-            entries.push(make_entry(
-                "net.core.busy_poll",
-                bp.to_string(),
-                SysctlTier::Searched,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
+        if let Some(autocork) = searched.tcp_autocorking {
+            if autocork > 1 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.ipv4.tcp_autocorking".to_owned(),
+                    reason: format!("expected 0 or 1, got {autocork}"),
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.ipv4.tcp_autocorking",
+                    autocork.to_string(),
+                    SysctlTier::Searched,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
         }
-    }
 
-    if let Some(br) = searched.busy_read {
-        if br > 0 && searched.cpu_guard_passed != Some(true) {
-            errors.push(CoherenceError::BusyPollWithoutCpuGuard {
-                key: "net.core.busy_read",
-                value: br,
-                cpu_guard_passed: searched.cpu_guard_passed,
-            });
-        } else {
-            entries.push(make_entry(
-                "net.core.busy_read",
-                br.to_string(),
-                SysctlTier::Searched,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
+        if let Some(bp) = searched.busy_poll {
+            if bp > 0 && searched.cpu_guard_passed != Some(true) {
+                errors.push(CoherenceError::BusyPollWithoutCpuGuard {
+                    key: "net.core.busy_poll",
+                    value: bp,
+                    cpu_guard_passed: searched.cpu_guard_passed,
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.core.busy_poll",
+                    bp.to_string(),
+                    SysctlTier::Searched,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
         }
-    }
 
-    if let Some(backlog) = searched.netdev_max_backlog {
-        if backlog == 0 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.core.netdev_max_backlog".to_owned(),
-                reason: "must be >= 1".to_owned(),
-            });
-        } else {
-            entries.push(make_entry(
-                "net.core.netdev_max_backlog",
-                backlog.to_string(),
-                SysctlTier::Searched,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
+        if let Some(br) = searched.busy_read {
+            if br > 0 && searched.cpu_guard_passed != Some(true) {
+                errors.push(CoherenceError::BusyPollWithoutCpuGuard {
+                    key: "net.core.busy_read",
+                    value: br,
+                    cpu_guard_passed: searched.cpu_guard_passed,
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.core.busy_read",
+                    br.to_string(),
+                    SysctlTier::Searched,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
         }
-    }
 
-    if let Some(budget) = searched.netdev_budget {
-        if budget == 0 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.core.netdev_budget".to_owned(),
-                reason: "must be >= 1".to_owned(),
-            });
-        } else {
-            entries.push(make_entry(
-                "net.core.netdev_budget",
-                budget.to_string(),
-                SysctlTier::Searched,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
+        if let Some(backlog) = searched.netdev_max_backlog {
+            if backlog == 0 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.core.netdev_max_backlog".to_owned(),
+                    reason: "must be >= 1".to_owned(),
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.core.netdev_max_backlog",
+                    backlog.to_string(),
+                    SysctlTier::Searched,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
         }
-    }
 
-    // ---------------- Tier 3: Baseline ----------------
-    let baseline = &options.baseline;
-    if let Some(somaxconn) = baseline.somaxconn {
-        if somaxconn == 0 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.core.somaxconn".to_owned(),
-                reason: "must be >= 1".to_owned(),
-            });
-        } else {
+        if let Some(budget) = searched.netdev_budget {
+            if budget == 0 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.core.netdev_budget".to_owned(),
+                    reason: "must be >= 1".to_owned(),
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.core.netdev_budget",
+                    budget.to_string(),
+                    SysctlTier::Searched,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
+        }
+
+        // ---------------- Tier 3: Baseline ----------------
+        let baseline = &options.baseline;
+        if let Some(somaxconn) = baseline.somaxconn {
+            if somaxconn == 0 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.core.somaxconn".to_owned(),
+                    reason: "must be >= 1".to_owned(),
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.core.somaxconn",
+                    somaxconn.to_string(),
+                    SysctlTier::Baseline,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
+        }
+
+        if let Some(syn_backlog) = baseline.tcp_max_syn_backlog {
+            if syn_backlog == 0 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.ipv4.tcp_max_syn_backlog".to_owned(),
+                    reason: "must be >= 1".to_owned(),
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.ipv4.tcp_max_syn_backlog",
+                    syn_backlog.to_string(),
+                    SysctlTier::Baseline,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
+        }
+
+        if let Some((low, high)) = baseline.ip_local_port_range {
+            if low < 1024 || low >= high {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.ipv4.ip_local_port_range".to_owned(),
+                    reason: format!("requires 1024 <= low < high, got `{low} {high}`"),
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.ipv4.ip_local_port_range",
+                    format!("{low} {high}"),
+                    SysctlTier::Baseline,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
+        }
+
+        if let Some(tfo) = baseline.tcp_fastopen {
             entries.push(make_entry(
-                "net.core.somaxconn",
-                somaxconn.to_string(),
+                "net.ipv4.tcp_fastopen",
+                tfo.to_string(),
                 SysctlTier::Baseline,
                 options.k8s_version,
                 target_kernel.as_ref(),
                 Vec::new(),
             ));
         }
-    }
 
-    if let Some(syn_backlog) = baseline.tcp_max_syn_backlog {
-        if syn_backlog == 0 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.ipv4.tcp_max_syn_backlog".to_owned(),
-                reason: "must be >= 1".to_owned(),
-            });
-        } else {
-            entries.push(make_entry(
-                "net.ipv4.tcp_max_syn_backlog",
-                syn_backlog.to_string(),
-                SysctlTier::Baseline,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
+        // Avoid duplicate key if searched already emitted netdev_max_backlog.
+        if searched.netdev_max_backlog.is_none()
+            && let Some(backlog) = baseline.netdev_max_backlog
+        {
+            if backlog == 0 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.core.netdev_max_backlog".to_owned(),
+                    reason: "must be >= 1".to_owned(),
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.core.netdev_max_backlog",
+                    backlog.to_string(),
+                    SysctlTier::Baseline,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
         }
-    }
 
-    if let Some((low, high)) = baseline.ip_local_port_range {
-        if low < 1024 || low >= high {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.ipv4.ip_local_port_range".to_owned(),
-                reason: format!("requires 1024 <= low < high, got `{low} {high}`"),
-            });
-        } else {
-            entries.push(make_entry(
-                "net.ipv4.ip_local_port_range",
-                format!("{low} {high}"),
-                SysctlTier::Baseline,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
-        }
-    }
-
-    if let Some(tfo) = baseline.tcp_fastopen {
-        entries.push(make_entry(
-            "net.ipv4.tcp_fastopen",
-            tfo.to_string(),
-            SysctlTier::Baseline,
-            options.k8s_version,
-            target_kernel.as_ref(),
-            Vec::new(),
-        ));
-    }
-
-    // Avoid duplicate key if searched already emitted netdev_max_backlog.
-    if searched.netdev_max_backlog.is_none()
-        && let Some(backlog) = baseline.netdev_max_backlog
-    {
-        if backlog == 0 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.core.netdev_max_backlog".to_owned(),
-                reason: "must be >= 1".to_owned(),
-            });
-        } else {
-            entries.push(make_entry(
-                "net.core.netdev_max_backlog",
-                backlog.to_string(),
-                SysctlTier::Baseline,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
-        }
-    }
-
-    if let Some(mtu_probing) = baseline.tcp_mtu_probing {
-        if mtu_probing > 2 {
-            errors.push(CoherenceError::InvalidSysctlValue {
-                key: "net.ipv4.tcp_mtu_probing".to_owned(),
-                reason: format!("expected 0, 1, or 2, got {mtu_probing}"),
-            });
-        } else {
-            entries.push(make_entry(
-                "net.ipv4.tcp_mtu_probing",
-                mtu_probing.to_string(),
-                SysctlTier::Baseline,
-                options.k8s_version,
-                target_kernel.as_ref(),
-                Vec::new(),
-            ));
+        if let Some(mtu_probing) = baseline.tcp_mtu_probing {
+            if mtu_probing > 2 {
+                errors.push(CoherenceError::InvalidSysctlValue {
+                    key: "net.ipv4.tcp_mtu_probing".to_owned(),
+                    reason: format!("expected 0, 1, or 2, got {mtu_probing}"),
+                });
+            } else {
+                entries.push(make_entry(
+                    "net.ipv4.tcp_mtu_probing",
+                    mtu_probing.to_string(),
+                    SysctlTier::Baseline,
+                    options.k8s_version,
+                    target_kernel.as_ref(),
+                    Vec::new(),
+                ));
+            }
         }
     }
 

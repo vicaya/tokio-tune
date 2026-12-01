@@ -102,6 +102,12 @@ pub fn render_sysctl_conf(
         let _ = writeln!(out, "# {}", env_parts.join(" · "));
     }
 
+    if options.keep_kernel_defaults && plan.entries.is_empty() {
+        out.push_str(
+            "\n# No kernel sysctl overrides emitted (preserving measured untuned OS defaults for non-adopting host class(es)).\n",
+        );
+    }
+
     write_tier_section(
         &mut out,
         "derived (from profile.toml)",
