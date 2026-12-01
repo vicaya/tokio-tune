@@ -5788,7 +5788,10 @@ net.core.somaxconn = 4096
             Some("600")
         );
         assert!(t.sysctls.contains_key("net.core.rmem_max"));
-        assert!(t.sysctls.contains_key("net.ipv4.udp_mem"));
+        assert!(
+            !t.sysctls.contains_key("net.ipv4.udp_mem"),
+            "omitted derived udp_mem must not be synthesized during verify"
+        );
     }
 
     // Shard 1 runs on AMD -> falls back to base `99-api-server.conf` (`cubic`, `fq`,
@@ -11478,6 +11481,270 @@ fn round15_cli_emit_tune_defaults_to_tuning_service_dir_while_verify_stays_repor
     assert!(
         !verify_cwd.join("tuning").exists(),
         "emit --mode verify without --out-dir must remain report-only and not create tuning/"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round16_review_invariants_absent_network_envelope_and_partial_verify_companion() {
+    let dir = temp_dir("round16-review");
+    let intel = fp_intel();
+    let intel_class = intel.class_id();
+
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+
+    struct CaptureTrialSysctls {
+        inner: SyntheticExecutor,
+        cand_sysctls: Vec<BTreeMap<String, String>>,
+    }
+    impl TrialExecutor for CaptureTrialSysctls {
+        fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
+            self.inner.fingerprint()
+        }
+        fn page_size_bytes(&self) -> Option<u64> {
+            self.inner.page_size_bytes()
+        }
+        fn execute_trial(
+            &mut self,
+            h: &HarnessConfig,
+            req: &TrialRequest,
+        ) -> Result<TrialRecord, PipelineError> {
+            if !req.is_baseline {
+                self.cand_sysctls.push(req.sysctls.clone());
+            }
+            self.inner.execute_trial(h, req)
+        }
+    }
+
+    // 1. Codex Code P2 (4759791833): A supplied base `profile.toml` without
+    //    `[network]` MUST keep `network = None` through `baseline_defaults_profile`,
+    //    confirm trials, and `run_emit` synthesis so emitted sysctl companions do
+    //    not gain BDP-derived buffer ceilings never applied during confirmation.
+    //    Use a harness with `[space.h2.grpc]` (fixed window sizes, no `bdp`
+    //    expressions) so `default_base_profile_for_harness` would synthesize
+    //    `[network]`, whereas the supplied runtime-only base profile omits it.
+    let no_bdp_harness_toml = r#"
+[target]
+run = "./bin/api --http 0.0.0.0:8080"
+ready = { tcp = "127.0.0.1:8080" }
+server_cpus = "half"
+
+[[workload]]
+name = "rest-get"
+driver = "http1"
+weight = 1.0
+path = "/items/1"
+
+[[scenario]]
+name = "lan"
+netem = {}
+
+[[scenario]]
+name = "cross_region"
+netem = { delay = "40ms", jitter = "2ms", loss = "0.05%", rate = "1gbit", limit = 20000 }
+
+[slo]
+p99 = "50ms"
+max_error_rate = "1%"
+
+[objective]
+min_pairs = 4
+
+[space.tokio.main]
+event_interval = [31, 61]
+
+[space.h2.grpc]
+initial_stream_window = ["64KiB", "256KiB"]
+"#;
+    let no_bdp_cfg_path = dir.join("no-bdp-tokio-tune.toml");
+    fs::write(&no_bdp_cfg_path, no_bdp_harness_toml).unwrap();
+    let no_bdp_harness = HarnessConfig::from_file(&no_bdp_cfg_path).unwrap();
+    assert!(
+        cargo_tokio_tune::pipeline::default_base_profile_for_harness(&no_bdp_harness)
+            .network
+            .is_some(),
+        "default_base_profile_for_harness synthesizes [network] when [space.h2] is present"
+    );
+
+    let no_net_profile_path = dir.join("runtime-only-base.toml");
+    fs::write(
+        &no_net_profile_path,
+        "schema_version = 2\n[runtime.main]\nevent_interval = 61\n",
+    )
+    .unwrap();
+    let no_net_prof = Profile::from_file(&no_net_profile_path).unwrap();
+    assert!(no_net_prof.network.is_none());
+    assert!(
+        baseline_defaults_profile(&no_net_prof, &no_bdp_harness)
+            .network
+            .is_none(),
+        "baseline_defaults_profile must preserve absent [network] envelope"
+    );
+
+    let mut tune_plan = build_plan(
+        &no_bdp_harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r16-no-net-tune".to_owned(),
+            service: Some("api-r16".to_owned()),
+            shards: 1,
+            confirm_shards: Some(1),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(no_net_profile_path.clone()),
+            min_shards_per_class: 1,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let rt_knobs = BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]);
+    let fit_path = dir.join("r16-fit.json");
+    authorize_synthetic_candidates(
+        &mut tune_plan,
+        &fit_path,
+        &[(&intel, "cand-rt-only", &rt_knobs)],
+    );
+    let fit = FitResult::from_file(&fit_path).unwrap();
+
+    let tune_confirm_dir = dir.join("r16-tune-confirm");
+    fs::create_dir_all(&tune_confirm_dir).unwrap();
+    let mut tune_cap = CaptureTrialSysctls {
+        inner: SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneAlwaysImprove)
+            .with_page_size(4096),
+        cand_sysctls: Vec::new(),
+    };
+    run_confirm(
+        &no_bdp_harness,
+        &tune_plan,
+        Some(&fit),
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(no_net_profile_path.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(tune_confirm_dir.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut tune_cap,
+    )
+    .unwrap();
+    assert!(!tune_cap.cand_sysctls.is_empty());
+    for derived_key in [
+        "net.core.rmem_max",
+        "net.core.wmem_max",
+        "net.ipv4.tcp_rmem",
+        "net.ipv4.tcp_wmem",
+    ] {
+        assert!(
+            tune_cap
+                .cand_sysctls
+                .iter()
+                .all(|m| !m.contains_key(derived_key)),
+            "candidate confirm trials without [network] must not apply `{derived_key}`"
+        );
+    }
+
+    let tune_out_dir = dir.join("r16-tune-out");
+    let mut tune_emit = EmitOptions::new(PipelineMode::Tune, "api-r16");
+    tune_emit.confirm_dir = Some(tune_confirm_dir);
+    tune_emit.fit_path = Some(fit_path);
+    tune_emit.profile_path = Some(no_net_profile_path);
+    tune_emit.out_dir = Some(tune_out_dir.clone());
+    let tune_res = run_emit(&no_bdp_harness, &tune_plan, &tune_emit).unwrap();
+    assert_eq!(
+        tune_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::Adopt
+    );
+    assert!(
+        tune_res.emitted_profile.as_ref().unwrap().network.is_none(),
+        "emitted profile must preserve absent [network] envelope"
+    );
+    let emitted_conf = fs::read_to_string(tune_out_dir.join("sysctl/99-api-r16.conf")).unwrap();
+    for derived_key in [
+        "net.core.rmem_max",
+        "net.core.wmem_max",
+        "net.ipv4.tcp_rmem",
+        "net.ipv4.tcp_wmem",
+    ] {
+        assert!(
+            !emitted_conf.contains(derived_key),
+            "emitted companion must not add unconfirmed `{derived_key}` when base profile omitted [network]:\n{emitted_conf}"
+        );
+    }
+
+    // 2. Codex Code P2 (4759791843): Verifying a committed profile with a partial
+    //    sysctl companion (e.g. only `net.ipv4.tcp_congestion_control = bbr`
+    //    alongside a profile containing `[network]`) MUST apply ONLY the parsed
+    //    companion map verbatim without synthesizing uncommitted derived limits.
+    let partial_bundle = dir.join("r16-partial-bundle");
+    fs::create_dir_all(partial_bundle.join("sysctl")).unwrap();
+    let partial_profile = partial_bundle.join("profile.toml");
+    fs::write(&partial_profile, SAMPLE_COMMITTED_PROFILE).unwrap();
+    fs::write(
+        partial_bundle.join("sysctl/99-api-r16-partial.conf"),
+        "# --- searched ---\nnet.ipv4.tcp_congestion_control = bbr\n",
+    )
+    .unwrap();
+    let partial_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r16-partial-verify".to_owned(),
+            service: Some("api-r16-partial".to_owned()),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(partial_profile.clone()),
+            min_shards_per_class: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut verify_cap = CaptureTrialSysctls {
+        inner: SyntheticExecutor::new(intel, SyntheticProfile::VerifyPass).with_page_size(4096),
+        cand_sysctls: Vec::new(),
+    };
+    run_confirm(
+        &harness,
+        &partial_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 2,
+            profile_path: Some(partial_profile),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            ..ConfirmOptions::default()
+        },
+        &mut verify_cap,
+    )
+    .unwrap();
+    assert!(!verify_cap.cand_sysctls.is_empty());
+    let expected_partial = BTreeMap::from([(
+        "net.ipv4.tcp_congestion_control".to_owned(),
+        "bbr".to_owned(),
+    )]);
+    assert!(
+        verify_cap
+            .cand_sysctls
+            .iter()
+            .all(|m| m == &expected_partial),
+        "partial companion Verify must apply ONLY committed sysctls verbatim, got: {:?}",
+        verify_cap.cand_sysctls.first()
     );
 
     let _ = fs::remove_dir_all(&dir);

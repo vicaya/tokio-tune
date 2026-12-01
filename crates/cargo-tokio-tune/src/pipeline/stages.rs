@@ -402,7 +402,6 @@ pub fn default_base_profile_for_harness(harness: &HarnessConfig) -> Profile {
 /// all non-structural `[[...when]]` overrides.
 #[must_use]
 pub fn baseline_defaults_profile(template: &Profile, harness: &HarnessConfig) -> Profile {
-    let fallback = default_base_profile_for_harness(harness);
     let mut runtime = BTreeMap::new();
     for (name, rt) in &template.runtime {
         let structural_when = rt
@@ -507,7 +506,7 @@ pub fn baseline_defaults_profile(template: &Profile, harness: &HarnessConfig) ->
     Profile {
         schema_version: SUPPORTED_SCHEMA_VERSION,
         meta: None,
-        network: template.network.or(fallback.network),
+        network: template.network,
         runtime,
         socket,
         quinn,
@@ -2489,15 +2488,12 @@ pub fn run_confirm<E: TrialExecutor>(
                 plan.service.as_deref(),
                 &plan.committed_sysctl_sha256,
             )?;
-            let committed_sysctls = derive_trial_sysctls_with_options(
+            let committed_sysctls = committed_trial_sysctls_for_verify(
                 &committed,
                 &host_fp,
                 host_page_size,
                 plan.expected_connections,
-                committed_searched.derived_overrides.clone(),
-                committed_searched.baseline.clone(),
-                committed_searched.keep_kernel_defaults,
-                &committed_searched.trial_sysctls,
+                &committed_searched,
             )?;
             let committed_qdisc = committed_searched
                 .qdisc
@@ -5815,43 +5811,15 @@ pub fn derive_trial_sysctls_for_profile(
     expected_connections: u64,
     searched_sysctls: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, PipelineError> {
-    derive_trial_sysctls_with_options(
-        profile,
-        host_fp,
-        page_size_bytes,
-        expected_connections,
-        DerivedOverrides::default(),
-        BaselineSysctls::default(),
-        false,
-        searched_sysctls,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn derive_trial_sysctls_with_options(
-    profile: &Profile,
-    host_fp: &HostFingerprint,
-    page_size_bytes: Option<u64>,
-    expected_connections: u64,
-    derived_overrides: DerivedOverrides,
-    baseline: BaselineSysctls,
-    keep_kernel_defaults: bool,
-    overlay_sysctls: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, PipelineError> {
     if expected_connections == 0 {
         return Err(PipelineError::InvalidInput {
             field: "expected_connections".to_owned(),
             reason: "expected_connections must be >= 1".to_owned(),
         });
     }
-    if keep_kernel_defaults {
-        return Ok(BTreeMap::new());
-    }
     let resolved = profile.resolve(host_fp)?;
     let mut sysctl_opts = SysctlEmitOptions::for_service("trial");
     sysctl_opts.expected_connections = expected_connections;
-    sysctl_opts.derived_overrides = derived_overrides;
-    sysctl_opts.baseline = baseline;
     if let Some(ps) = page_size_bytes {
         sysctl_opts.target_page_size_bytes = Some(ps);
     }
@@ -5877,10 +5845,57 @@ fn derive_trial_sysctls_with_options(
             merged.insert(entry.key, entry.value);
         }
     }
-    for (k, v) in overlay_sysctls {
+    for (k, v) in searched_sysctls {
         merged.insert(k.clone(), v.clone());
     }
     Ok(merged)
+}
+
+/// Validate §7.2 coherence for a committed bundle in `verify` mode and return
+/// ONLY the sysctls explicitly parsed from the committed companion `.conf`
+/// verbatim, so partial or absent companions never silently inject uncommitted
+/// Tier-1 derived or Tier-3 baseline kernel changes during verification.
+fn committed_trial_sysctls_for_verify(
+    profile: &Profile,
+    host_fp: &HostFingerprint,
+    page_size_bytes: Option<u64>,
+    expected_connections: u64,
+    committed: &CommittedSearchedSysctls,
+) -> Result<BTreeMap<String, String>, PipelineError> {
+    if expected_connections == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: "expected_connections".to_owned(),
+            reason: "expected_connections must be >= 1".to_owned(),
+        });
+    }
+    let resolved = profile.resolve(host_fp)?;
+    if committed.keep_kernel_defaults {
+        return Ok(BTreeMap::new());
+    }
+    let mut sysctl_opts = SysctlEmitOptions::for_service("trial");
+    sysctl_opts.expected_connections = expected_connections;
+    sysctl_opts.derived_overrides = committed.derived_overrides.clone();
+    sysctl_opts.baseline = committed.baseline.clone();
+    if let Some(ps) = page_size_bytes {
+        sysctl_opts.target_page_size_bytes = Some(ps);
+    }
+    let sysctl_plan = plan_sysctls(&resolved, &sysctl_opts)?;
+    if !sysctl_plan.coherence.errors.is_empty() {
+        let reasons: Vec<String> = sysctl_plan
+            .coherence
+            .errors
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        return Err(PipelineError::InvalidInput {
+            field: "sysctl.derived".to_owned(),
+            reason: format!(
+                "committed sysctl companion failed coherence checks for trial: {}",
+                reasons.join("; ")
+            ),
+        });
+    }
+    Ok(committed.trial_sysctls.clone())
 }
 
 /// Validate that `(shard, runner_arch)` corresponds to a planned shard in
