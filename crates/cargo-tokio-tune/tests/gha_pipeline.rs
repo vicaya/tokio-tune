@@ -1950,7 +1950,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
     }
 
     // 2. Build tune plan + test run_explore/run_confirm timing & shard error paths.
-    let plan = build_plan(
+    let mut plan = build_plan(
         &harness,
         &PlanOptions {
             mode: PipelineMode::Tune,
@@ -2043,6 +2043,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
     fs::create_dir_all(&trials_dir).unwrap();
     let trials_file = trials_dir.join("trials-0-X64.jsonl");
     let intel = fp_intel();
+    let plan_run_id = plan.run_id.clone();
     let make_rec = |fp: &HostFingerprint,
                     shard: &str,
                     cand_id: &str,
@@ -2056,7 +2057,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
                     udp_err: u64,
                     knobs: BTreeMap<String, KnobValue>| TrialRecord {
         schema_version: TRIAL_SCHEMA_VERSION,
-        run_id: plan.run_id.clone(),
+        run_id: plan_run_id.clone(),
         shard_id: shard.to_owned(),
         candidate_id: cand_id.to_owned(),
         is_baseline: is_base,
@@ -2087,6 +2088,15 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
     };
 
     let good_knobs = BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]);
+    let bad_knobs = BTreeMap::new();
+    authorize_synthetic_candidates(
+        &mut plan,
+        &dir.join("fit-seed.json"),
+        &[
+            (&intel, "cand-000", &good_knobs),
+            (&intel, "cand-bad", &bad_knobs),
+        ],
+    );
     for scen in ["lan", "cross_region"] {
         for regime in [
             Regime::Idle,
@@ -2155,7 +2165,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
                     5_000.0
                 },
                 if regime == Regime::Peak { 12 } else { 0 },
-                BTreeMap::new(),
+                bad_knobs.clone(),
             );
             if let Some(ref mut sn) = bad_rec.server_netns {
                 sn.missing_counters.push("TcpExtFake".to_owned());
@@ -2270,7 +2280,19 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
     );
 
     let amd = fp_amd();
-    for (shard_idx, fp, knobs) in [(0usize, &intel, &intel_knobs), (1usize, &amd, &amd_knobs)] {
+    let all_sys_fit_path = dir.join("fit-all-sys.json");
+    authorize_synthetic_candidates(
+        &mut plan,
+        &all_sys_fit_path,
+        &[
+            (&intel, "cand-all-sys-intel", &intel_knobs),
+            (&amd, "cand-all-sys-amd", &amd_knobs),
+        ],
+    );
+    for (shard_idx, fp, cand_id, knobs) in [
+        (0usize, &intel, "cand-all-sys-intel", &intel_knobs),
+        (1usize, &amd, "cand-all-sys-amd", &amd_knobs),
+    ] {
         let fpath = all_sys_dir.join(format!("confirm-{shard_idx}-X64.jsonl"));
         let sid = format!("shard-{shard_idx}-X64");
         for scen in ["lan", "cross_region"] {
@@ -2310,7 +2332,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
                         &make_rec(
                             fp,
                             &sid,
-                            "cand-all-sys",
+                            cand_id,
                             false,
                             scen,
                             regime,
@@ -2334,6 +2356,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
 
     let mut emit_opts = EmitOptions::new(PipelineMode::Tune, "edge-gw");
     emit_opts.confirm_dir = Some(all_sys_dir.clone());
+    emit_opts.fit_path = Some(all_sys_fit_path.clone());
     emit_opts.profile_path = Some(base_profile_path.clone());
     emit_opts.out_dir = Some(all_sys_out.clone());
     let emit_out = run_emit(&harness, &plan, &emit_opts).unwrap();
@@ -2364,6 +2387,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
     let bad_coh_out = dir.join("bundle-coh-fail");
     let mut coh_opts = EmitOptions::new(PipelineMode::Tune, "edge-gw");
     coh_opts.confirm_dir = Some(all_sys_dir.clone());
+    coh_opts.fit_path = Some(all_sys_fit_path);
     coh_opts.profile_path = Some(base_profile_path.clone());
     coh_opts.out_dir = Some(bad_coh_out.clone());
     coh_opts.host_caps = HostKernelCaps {
@@ -2378,6 +2402,12 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
     // 7. `InsufficientCoverage` (only 2 pairs < min_pairs=4) + `strict_shards` missing shard + empty confirm error.
     let sparse_dir = dir.join("confirm-sparse");
     fs::create_dir_all(&sparse_dir).unwrap();
+    let sparse_fit_path = dir.join("fit-sparse.json");
+    authorize_synthetic_candidates(
+        &mut plan,
+        &sparse_fit_path,
+        &[(&intel, "cand-sparse", &good_knobs)],
+    );
     let sparse_file = sparse_dir.join("confirm-0-X64.jsonl");
     for scen in ["lan", "cross_region"] {
         for rep in 0..2usize {
@@ -2428,6 +2458,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
     }
     let mut strict_emit = EmitOptions::new(PipelineMode::Tune, "edge-gw");
     strict_emit.confirm_dir = Some(sparse_dir.clone());
+    strict_emit.fit_path = Some(sparse_fit_path.clone());
     strict_emit.profile_path = Some(base_profile_path.clone());
     strict_emit.strict_shards = true;
     assert!(matches!(
@@ -2452,6 +2483,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
     fs::create_dir_all(&empty_dir).unwrap();
     let mut empty_tune = EmitOptions::new(PipelineMode::Tune, "edge-gw");
     empty_tune.confirm_dir = Some(empty_dir);
+    empty_tune.fit_path = Some(sparse_fit_path);
     empty_tune.profile_path = Some(base_profile_path);
     assert!(run_emit(&harness, &plan, &empty_tune).is_err());
 
@@ -2842,7 +2874,7 @@ receive_window = "bdp"
     // `congestion = "bbr"` + `tcp_notsent_lowat = 131072`, while ARM receives
     // `KeepDefaults`. ARM MUST retain base `event_interval = 61`, `cubic`, and
     // base `99-svc.conf` MUST NOT apply Intel/AMD's searched sysctl to ARM.
-    let plan_keep_defaults = build_plan(
+    let mut plan_keep_defaults = build_plan(
         &harness,
         &PlanOptions {
             mode: PipelineMode::Tune,
@@ -2870,6 +2902,16 @@ receive_window = "bdp"
             KnobValue::Int(131_072),
         ),
     ]);
+    let fit1_path = dir.join("fit-scope-1.json");
+    authorize_synthetic_candidates(
+        &mut plan_keep_defaults,
+        &fit1_path,
+        &[
+            (&intel, "cand-win", &shared_winner_knobs),
+            (&amd, "cand-win", &shared_winner_knobs),
+            (&arm, "cand-win", &shared_winner_knobs),
+        ],
+    );
     write_class_confirm(
         &cdir1,
         &plan_keep_defaults.run_id,
@@ -2913,6 +2955,7 @@ receive_window = "bdp"
 
     let mut emit1 = EmitOptions::new(PipelineMode::Tune, "scoped-svc");
     emit1.confirm_dir = Some(cdir1);
+    emit1.fit_path = Some(fit1_path);
     emit1.profile_path = Some(base_profile_path.clone());
     emit1.out_dir = Some(out1.clone());
     let res1 = run_emit(&harness, &plan_keep_defaults, &emit1).unwrap();
@@ -2960,7 +3003,7 @@ receive_window = "bdp"
     // Intel vs `cubic` on AMD, shared `tcp_notsent_lowat = 131072`). Both
     // divergent CC settings MUST be preserved in class-specific companions AND
     // enforced by per-class §7.2 coherence checks!
-    let plan_div = build_plan(
+    let mut plan_div = build_plan(
         &harness,
         &PlanOptions {
             mode: PipelineMode::Tune,
@@ -2997,6 +3040,15 @@ receive_window = "bdp"
             KnobValue::Int(131_072),
         ),
     ]);
+    let fit2_path = dir.join("fit-div-2.json");
+    authorize_synthetic_candidates(
+        &mut plan_div,
+        &fit2_path,
+        &[
+            (&intel, "cand-intel-cc", &intel_div_knobs),
+            (&amd, "cand-amd-cc", &amd_div_knobs),
+        ],
+    );
     write_class_confirm(
         &cdir2,
         &plan_div.run_id,
@@ -3020,6 +3072,7 @@ receive_window = "bdp"
 
     let mut emit2 = EmitOptions::new(PipelineMode::Tune, "div-svc");
     emit2.confirm_dir = Some(cdir2.clone());
+    emit2.fit_path = Some(fit2_path.clone());
     emit2.profile_path = Some(base_profile_path.clone());
     emit2.out_dir = Some(out2.clone());
     let res2 = run_emit(&harness, &plan_div, &emit2).unwrap();
@@ -3045,6 +3098,7 @@ receive_window = "bdp"
     // `tcp_congestion_control` was divergent across Intel and AMD!
     let mut emit2_coh_fail = EmitOptions::new(PipelineMode::Tune, "div-svc");
     emit2_coh_fail.confirm_dir = Some(cdir2);
+    emit2_coh_fail.fit_path = Some(fit2_path);
     emit2_coh_fail.profile_path = Some(base_profile_path.clone());
     emit2_coh_fail.host_caps = HostKernelCaps {
         available_congestion_controls: Some(vec!["cubic".to_owned(), "reno".to_owned()]),
@@ -3059,6 +3113,12 @@ receive_window = "bdp"
         "sysctl.net.ipv4.tcp_unsupported_custom_key".to_owned(),
         KnobValue::Int(42),
     )]);
+    let fit3_path = dir.join("fit-unrep-3.json");
+    authorize_synthetic_candidates(
+        &mut plan_div,
+        &fit3_path,
+        &[(&intel, "cand-bad-sys", &bad_sysctl_knobs)],
+    );
     write_class_confirm(
         &cdir3,
         &plan_div.run_id,
@@ -3071,6 +3131,7 @@ receive_window = "bdp"
     );
     let mut emit3 = EmitOptions::new(PipelineMode::Tune, "div-svc");
     emit3.confirm_dir = Some(cdir3);
+    emit3.fit_path = Some(fit3_path);
     emit3.profile_path = Some(base_profile_path);
     assert!(matches!(
         run_emit(&harness, &plan_div, &emit3),
@@ -3743,7 +3804,7 @@ max_buf_size = "32KiB"
 
     // 4. Astra: Re-emitting a bundle into the same directory retires stale
     //    class-specific `.conf` and `k8s-*.yaml` files while preserving unrelated files!
-    let retire_plan = build_plan(
+    let mut retire_plan = build_plan(
         &harness,
         &PlanOptions {
             mode: PipelineMode::Tune,
@@ -3757,97 +3818,125 @@ max_buf_size = "32KiB"
         },
     )
     .unwrap();
+    let bbr_knobs = BTreeMap::from([(
+        "sysctl.net.ipv4.tcp_congestion_control".to_owned(),
+        KnobValue::String("bbr".to_owned()),
+    )]);
+    let cubic_knobs = BTreeMap::from([(
+        "sysctl.net.ipv4.tcp_congestion_control".to_owned(),
+        KnobValue::String("cubic".to_owned()),
+    )]);
+    let retire_fit_r1 = dir.join("fit-retire-r1.json");
+    authorize_synthetic_candidates(
+        &mut retire_plan,
+        &retire_fit_r1,
+        &[
+            (&intel, "cand-bbr", &bbr_knobs),
+            (&amd, "cand-cubic", &cubic_knobs),
+        ],
+    );
+    let retire_fit_r2 = dir.join("fit-retire-r2.json");
+    authorize_synthetic_candidates(
+        &mut retire_plan,
+        &retire_fit_r2,
+        &[
+            (&intel, "cand-bbr", &bbr_knobs),
+            (&amd, "cand-bbr", &bbr_knobs),
+        ],
+    );
 
-    let write_pair_file = |dir: &Path, shard_idx: usize, fp: &HostFingerprint, cc: &str| {
-        let fpath = dir.join(format!("confirm-{shard_idx}-X64.jsonl"));
-        let sid = format!("shard-{shard_idx}-X64");
-        let knobs = BTreeMap::from([(
-            "sysctl.net.ipv4.tcp_congestion_control".to_owned(),
-            KnobValue::String(cc.to_owned()),
-        )]);
-        for scen in ["lan", "cross_region"] {
-            for rep in 0..4usize {
-                let order = if rep % 2 == 0 {
-                    AbOrder::Ab
-                } else {
-                    AbOrder::Ba
-                };
-                let jitter = (rep as u64) * 10_000;
-                for regime in [
-                    Regime::Idle,
-                    Regime::Moderate,
-                    Regime::Peak,
-                    Regime::Overload,
-                ] {
-                    for (cid, is_base, p99, rec_knobs) in [
-                        (
-                            BASELINE_CANDIDATE_ID,
-                            true,
-                            20_000_000 + jitter,
-                            BTreeMap::new(),
-                        ),
-                        (
-                            "cand-cc",
-                            false,
-                            if regime == Regime::Peak {
-                                14_000_000 + jitter
-                            } else {
-                                20_000_000 + jitter
-                            },
-                            knobs.clone(),
-                        ),
+    let write_pair_file =
+        |dir: &Path, shard_idx: usize, fp: &HostFingerprint, cand_id: &str, cc: &str| {
+            let fpath = dir.join(format!("confirm-{shard_idx}-X64.jsonl"));
+            let sid = format!("shard-{shard_idx}-X64");
+            let knobs = BTreeMap::from([(
+                "sysctl.net.ipv4.tcp_congestion_control".to_owned(),
+                KnobValue::String(cc.to_owned()),
+            )]);
+            for scen in ["lan", "cross_region"] {
+                for rep in 0..4usize {
+                    let order = if rep % 2 == 0 {
+                        AbOrder::Ab
+                    } else {
+                        AbOrder::Ba
+                    };
+                    let jitter = (rep as u64) * 10_000;
+                    for regime in [
+                        Regime::Idle,
+                        Regime::Moderate,
+                        Regime::Peak,
+                        Regime::Overload,
                     ] {
-                        append_trial_jsonl(
-                            &fpath,
-                            &TrialRecord {
-                                schema_version: TRIAL_SCHEMA_VERSION,
-                                run_id: retire_plan.run_id.clone(),
-                                shard_id: sid.clone(),
-                                candidate_id: cid.to_owned(),
-                                is_baseline: is_base,
-                                host_class: fp.class_id(),
-                                host_fingerprint: fp.clone(),
-                                scenario: scen.to_owned(),
-                                regime,
-                                pair_index: Some(rep),
-                                ab_order: Some(order),
-                                offered_rps: 5_000.0,
-                                goodput_rps: 5_000.0,
-                                error_rate: 0.0,
-                                latency: LatencyPercentiles {
-                                    p50_ns: p99 / 2,
-                                    p90_ns: p99 * 8 / 10,
-                                    p95_ns: p99 * 9 / 10,
-                                    p99_ns: p99,
-                                    p999_ns: p99 + 500_000,
-                                    max_ns: p99 + 1_000_000,
+                        for (cid, is_base, p99, rec_knobs) in [
+                            (
+                                BASELINE_CANDIDATE_ID,
+                                true,
+                                20_000_000 + jitter,
+                                BTreeMap::new(),
+                            ),
+                            (
+                                cand_id,
+                                false,
+                                if regime == Regime::Peak {
+                                    14_000_000 + jitter
+                                } else {
+                                    20_000_000 + jitter
                                 },
-                                server_cpu_secs: Some(1.0),
-                                completed_requests: 10_000,
-                                server_netns: Some(clean_netns_delta(0, 0)),
-                                client_netns: Some(clean_netns_delta(0, 0)),
-                                knobs: rec_knobs,
-                                status: TrialStatus::Valid,
-                                timestamp_unix_ms: 1_700_000_000_000,
-                            },
-                        )
-                        .unwrap();
+                                knobs.clone(),
+                            ),
+                        ] {
+                            append_trial_jsonl(
+                                &fpath,
+                                &TrialRecord {
+                                    schema_version: TRIAL_SCHEMA_VERSION,
+                                    run_id: retire_plan.run_id.clone(),
+                                    shard_id: sid.clone(),
+                                    candidate_id: cid.to_owned(),
+                                    is_baseline: is_base,
+                                    host_class: fp.class_id(),
+                                    host_fingerprint: fp.clone(),
+                                    scenario: scen.to_owned(),
+                                    regime,
+                                    pair_index: Some(rep),
+                                    ab_order: Some(order),
+                                    offered_rps: 5_000.0,
+                                    goodput_rps: 5_000.0,
+                                    error_rate: 0.0,
+                                    latency: LatencyPercentiles {
+                                        p50_ns: p99 / 2,
+                                        p90_ns: p99 * 8 / 10,
+                                        p95_ns: p99 * 9 / 10,
+                                        p99_ns: p99,
+                                        p999_ns: p99 + 500_000,
+                                        max_ns: p99 + 1_000_000,
+                                    },
+                                    server_cpu_secs: Some(1.0),
+                                    completed_requests: 10_000,
+                                    server_netns: Some(clean_netns_delta(0, 0)),
+                                    client_netns: Some(clean_netns_delta(0, 0)),
+                                    knobs: rec_knobs,
+                                    status: TrialStatus::Valid,
+                                    timestamp_unix_ms: 1_700_000_000_000,
+                                },
+                            )
+                            .unwrap();
+                        }
                     }
                 }
             }
-        }
-    };
+        };
 
     let cdir_div = dir.join("confirm-retire-1");
     let cdir_uni = dir.join("confirm-retire-2");
     let bundle_dir = dir.join("bundle-retire");
     fs::create_dir_all(&cdir_div).unwrap();
     fs::create_dir_all(&cdir_uni).unwrap();
-    write_pair_file(&cdir_div, 0, &intel, "bbr");
-    write_pair_file(&cdir_div, 1, &amd, "cubic");
+    write_pair_file(&cdir_div, 0, &intel, "cand-bbr", "bbr");
+    write_pair_file(&cdir_div, 1, &amd, "cand-cubic", "cubic");
 
     let mut emit_r1 = EmitOptions::new(PipelineMode::Tune, "retire-svc");
     emit_r1.confirm_dir = Some(cdir_div);
+    emit_r1.fit_path = Some(retire_fit_r1);
     emit_r1.profile_path = Some(profile_path.clone());
     emit_r1.out_dir = Some(bundle_dir.clone());
     let _ = run_emit(&harness, &retire_plan, &emit_r1).unwrap();
@@ -3874,10 +3963,11 @@ max_buf_size = "32KiB"
     fs::write(&repo_owned_sysctl_custom, "# hand-maintained\n").unwrap();
 
     // Run 2: Both classes now converge on `bbr` (shared only -> class files disappear!).
-    write_pair_file(&cdir_uni, 0, &intel, "bbr");
-    write_pair_file(&cdir_uni, 1, &amd, "bbr");
+    write_pair_file(&cdir_uni, 0, &intel, "cand-bbr", "bbr");
+    write_pair_file(&cdir_uni, 1, &amd, "cand-bbr", "bbr");
     let mut emit_r2 = EmitOptions::new(PipelineMode::Tune, "retire-svc");
     emit_r2.confirm_dir = Some(cdir_uni);
+    emit_r2.fit_path = Some(retire_fit_r2);
     emit_r2.profile_path = Some(profile_path);
     emit_r2.out_dir = Some(bundle_dir.clone());
     let _ = run_emit(&harness, &retire_plan, &emit_r2).unwrap();
@@ -3908,6 +3998,86 @@ max_buf_size = "32KiB"
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn authorize_synthetic_candidates(
+    plan: &mut PlanManifest,
+    fit_path: &Path,
+    entries: &[(&HostFingerprint, &str, &BTreeMap<String, KnobValue>)],
+) {
+    use std::collections::BTreeSet;
+
+    use cargo_tokio_tune::pipeline::{
+        CandidateFitScore, CandidateSpec, ClassFitSummary, FitResult, PIPELINE_SCHEMA_VERSION,
+    };
+
+    let mut per_class: BTreeMap<String, ClassFitSummary> = BTreeMap::new();
+    let mut global_top_k: Vec<CandidateSpec> = Vec::new();
+    let mut seen_plan: BTreeSet<String> = plan
+        .explore_shards
+        .iter()
+        .flat_map(|s| s.candidates.iter().map(|c| c.candidate_id.clone()))
+        .collect();
+    let mut seen_global = BTreeSet::new();
+
+    for &(fp, cand_id, knobs) in entries {
+        let spec = CandidateSpec {
+            candidate_id: cand_id.to_owned(),
+            knobs: knobs.clone(),
+        };
+        if seen_plan.insert(cand_id.to_owned()) {
+            plan.explore_shards[0].candidates.push(spec.clone());
+        } else {
+            for shard in &mut plan.explore_shards {
+                for c in &mut shard.candidates {
+                    if c.candidate_id == cand_id {
+                        c.knobs = knobs.clone();
+                    }
+                }
+            }
+        }
+        if seen_global.insert(cand_id.to_owned()) {
+            global_top_k.push(spec.clone());
+        }
+        let cls = per_class
+            .entry(fp.class_id())
+            .or_insert_with(|| ClassFitSummary {
+                host_class: fp.class_id(),
+                host_fingerprint: fp.clone(),
+                shards_observed: vec!["shard-0-X64".to_owned()],
+                valid_trials: 8,
+                discarded_trials: 0,
+                top_k: Vec::new(),
+                rejected: Vec::new(),
+            });
+        if !cls
+            .top_k
+            .iter()
+            .any(|item| item.candidate.candidate_id == cand_id)
+        {
+            cls.top_k.push(CandidateFitScore {
+                candidate: spec,
+                max_regret: 0.0,
+                mean_loss: 0.8,
+                scenario_loss: BTreeMap::new(),
+                valid_trials: 8,
+            });
+        }
+    }
+
+    let fit = FitResult {
+        schema_version: PIPELINE_SCHEMA_VERSION,
+        run_id: plan.run_id.clone(),
+        mode: PipelineMode::Tune,
+        ingested_files: Vec::new(),
+        missing_shards: Vec::new(),
+        coverage_gaps: Vec::new(),
+        total_valid_trials: 8 * entries.len(),
+        total_discarded_trials: 0,
+        per_class,
+        global_top_k,
+    };
+    fit.write_to_file(fit_path).unwrap();
 }
 
 #[test]
@@ -4018,7 +4188,7 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
     fs::write(&keep_legacy_conf, "# manual legacy\n").unwrap();
 
     let intel = fp_intel();
-    let simple_plan = build_plan(
+    let mut simple_plan = build_plan(
         &harness,
         &PlanOptions {
             mode: PipelineMode::Tune,
@@ -4033,6 +4203,13 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
         },
     )
     .unwrap();
+    let win_knobs = BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]);
+    let simple_fit_path = dir.join("fit-simple.json");
+    authorize_synthetic_candidates(
+        &mut simple_plan,
+        &simple_fit_path,
+        &[(&intel, "cand-win", &win_knobs)],
+    );
     let cdir_simple = dir.join("confirm-simple");
     fs::create_dir_all(&cdir_simple).unwrap();
     let write_complete_shard = |fpath: &Path,
@@ -4120,12 +4297,13 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
         "shard-0-X64",
         "cand-win",
         &intel,
-        BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(31))]),
+        win_knobs,
         4,
     );
 
     let mut fresh_emit = EmitOptions::new(PipelineMode::Tune, "fresh-svc");
     fresh_emit.confirm_dir = Some(cdir_simple.clone());
+    fresh_emit.fit_path = Some(simple_fit_path);
     fresh_emit.profile_path = Some(profile_path.clone());
     fresh_emit.out_dir = Some(fresh_out.clone());
     let _ = run_emit(&harness, &simple_plan, &fresh_emit).unwrap();
@@ -4134,9 +4312,9 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
         "when no prior emit-report.json exists, pre-existing files must NEVER be deleted"
     );
 
-    // Simulate a prior manifest written from a different checkout path that lists a
-    // stale generated file AND a tampered traversal / README entry: only the legitimate
-    // stale bundle file inside `fresh_out` may be retired.
+    // Simulate a legacy prior manifest (without `tune_bundle`) written from a different
+    // checkout path that lists a stale generated file AND tampered traversal / README entries:
+    // only the legitimate stale bundle file inside `fresh_out` may be retired.
     let stale_tracked = fresh_out.join("k8s-sysctls.old-class.yaml");
     let keep_readme = fresh_out.join("README.md");
     let outside_victim = dir.join("k8s-unsafe-sysctls.yaml");
@@ -4146,6 +4324,7 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
 
     let manifest_path = fresh_out.join("emit-report.json");
     let mut prev_rep = EmitReport::from_file(&manifest_path).unwrap();
+    prev_rep.tune_bundle = None;
     prev_rep.written_files = vec![
         PathBuf::from("/other/ci/checkout/tunings/k8s-sysctls.old-class.yaml"),
         PathBuf::from("/other/ci/checkout/tunings/README.md"),
@@ -4256,6 +4435,603 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
         "report markdown should distinguish complete/present shards (1/3):\n{}",
         vres.report_markdown
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round4_review_invariants_same_shard_fit_tune_verify_tune_retire_and_confirm_provenance() {
+    let dir = temp_dir("round4-review");
+    let harness = HarnessConfig::from_toml_str(SAMPLE_TUNE_HARNESS).unwrap();
+    let profile_path = dir.join("profile.toml");
+    fs::write(&profile_path, SAMPLE_COMMITTED_PROFILE).unwrap();
+    let intel = fp_intel();
+    let amd = fp_amd();
+    let arm = fp_arm();
+
+    // 1. Codex Code P2: `run_fit` compares each explore candidate strictly against
+    //    baselines calibrated on its OWN shard (not pooled across heterogeneous shards).
+    let fit_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r4-same-shard".to_owned(),
+            shards: 2,
+            confirm_shards: Some(2),
+            min_shards_per_class: 1,
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(profile_path.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let cand0 = &fit_plan.explore_shards[0].candidates[0];
+    let cand1 = &fit_plan.explore_shards[1].candidates[0];
+    let trials_dir = dir.join("trials-same-shard");
+    fs::create_dir_all(&trials_dir).unwrap();
+
+    let append_explore = |fpath: &Path,
+                          shard_id: &str,
+                          cid: &str,
+                          is_base: bool,
+                          scen: &str,
+                          regime: Regime,
+                          p99_ns: u64,
+                          goodput: f64,
+                          knobs: &BTreeMap<String, KnobValue>| {
+        append_trial_jsonl(
+            fpath,
+            &TrialRecord {
+                schema_version: TRIAL_SCHEMA_VERSION,
+                run_id: fit_plan.run_id.clone(),
+                shard_id: shard_id.to_owned(),
+                candidate_id: cid.to_owned(),
+                is_baseline: is_base,
+                host_class: intel.class_id(),
+                host_fingerprint: intel.clone(),
+                scenario: scen.to_owned(),
+                regime,
+                pair_index: None,
+                ab_order: None,
+                offered_rps: goodput,
+                goodput_rps: goodput,
+                error_rate: 0.0,
+                latency: LatencyPercentiles {
+                    p50_ns: p99_ns / 2,
+                    p90_ns: p99_ns * 8 / 10,
+                    p95_ns: p99_ns * 9 / 10,
+                    p99_ns,
+                    p999_ns: p99_ns + 500_000,
+                    max_ns: p99_ns + 1_000_000,
+                },
+                server_cpu_secs: Some(1.0),
+                completed_requests: 10_000,
+                server_netns: Some(clean_netns_delta(0, 0)),
+                client_netns: Some(clean_netns_delta(0, 0)),
+                knobs: knobs.clone(),
+                status: TrialStatus::Valid,
+                timestamp_unix_ms: 1_700_000_000_000,
+            },
+        )
+        .unwrap();
+    };
+
+    // Shard 0 (fast runner): baseline Idle=5ms, Peak=12ms, Overload=11k rps; cand0 = 1.00x baseline.
+    // Shard 1 (slower runner on same Intel class): baseline Idle=12ms, Peak=28ms, Overload=6.6k rps;
+    // cand1 matches Shard 1 Idle/Moderate/Overload exactly and cuts Peak p99 to 20ms (-28.6%)!
+    let t0 = trials_dir.join("trials-0-X64.jsonl");
+    let t1 = trials_dir.join("trials-1-X64.jsonl");
+    for scen in ["lan", "cross_region"] {
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            let s0_p99 = if regime == Regime::Peak {
+                12_000_000
+            } else {
+                5_000_000
+            };
+            let s1_base_p99 = if regime == Regime::Peak {
+                28_000_000
+            } else {
+                12_000_000
+            };
+            let s1_cand_p99 = if regime == Regime::Peak {
+                20_000_000
+            } else {
+                12_000_000
+            };
+            append_explore(
+                &t0,
+                "shard-0-X64",
+                BASELINE_CANDIDATE_ID,
+                true,
+                scen,
+                regime,
+                s0_p99,
+                11_000.0,
+                &BTreeMap::new(),
+            );
+            append_explore(
+                &t0,
+                "shard-0-X64",
+                &cand0.candidate_id,
+                false,
+                scen,
+                regime,
+                s0_p99,
+                11_000.0,
+                &cand0.knobs,
+            );
+            append_explore(
+                &t1,
+                "shard-1-X64",
+                BASELINE_CANDIDATE_ID,
+                true,
+                scen,
+                regime,
+                s1_base_p99,
+                6_600.0,
+                &BTreeMap::new(),
+            );
+            append_explore(
+                &t1,
+                "shard-1-X64",
+                &cand1.candidate_id,
+                false,
+                scen,
+                regime,
+                s1_cand_p99,
+                6_600.0,
+                &cand1.knobs,
+            );
+        }
+    }
+
+    let fit_same_shard = run_fit(
+        &harness,
+        &fit_plan,
+        &FitOptions {
+            trials_dir: Some(trials_dir),
+            ..FitOptions::default()
+        },
+    )
+    .unwrap();
+    let intel_fit = &fit_same_shard.per_class[&intel.class_id()];
+    assert!(
+        intel_fit.rejected.is_empty(),
+        "cand1 on slower shard 1 must NOT fail low-load or overload guards against shard 0's faster baseline: {:?}",
+        intel_fit.rejected
+    );
+    assert_eq!(
+        intel_fit.top_k[0].candidate.candidate_id,
+        cand1.candidate_id
+    );
+    assert!(
+        (intel_fit.top_k[0].mean_loss - (20.0 / 28.0)).abs() < 1e-6,
+        "cand1 normalized peak loss must reflect shard 1's own 28ms baseline, got {}",
+        intel_fit.top_k[0].mean_loss
+    );
+
+    // 2. Astra: Preserve the last tune bundle's file inventory across an intervening
+    //    `emit --mode verify --out-dir <bundle>` run so a subsequent tune still retires stale files!
+    let mut tvt_tune_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r4-tvt-tune".to_owned(),
+            shards: 1,
+            confirm_shards: Some(2),
+            min_shards_per_class: 1,
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(profile_path.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let bbr_knobs = BTreeMap::from([(
+        "sysctl.net.ipv4.tcp_congestion_control".to_owned(),
+        KnobValue::String("bbr".to_owned()),
+    )]);
+    let cubic_knobs = BTreeMap::from([(
+        "sysctl.net.ipv4.tcp_congestion_control".to_owned(),
+        KnobValue::String("cubic".to_owned()),
+    )]);
+    let fit_tvt_1 = dir.join("fit-tvt-1.json");
+    authorize_synthetic_candidates(
+        &mut tvt_tune_plan,
+        &fit_tvt_1,
+        &[
+            (&intel, "cand-bbr", &bbr_knobs),
+            (&amd, "cand-cubic", &cubic_knobs),
+        ],
+    );
+    let fit_tvt_2 = dir.join("fit-tvt-2.json");
+    authorize_synthetic_candidates(
+        &mut tvt_tune_plan,
+        &fit_tvt_2,
+        &[
+            (&intel, "cand-bbr", &bbr_knobs),
+            (&amd, "cand-bbr", &bbr_knobs),
+        ],
+    );
+
+    let write_paired_confirm = |fpath: &Path,
+                                run_id: &str,
+                                shard_id: &str,
+                                fp: &HostFingerprint,
+                                cand_id: &str,
+                                knobs: &BTreeMap<String, KnobValue>,
+                                improve_peak: bool| {
+        for scen in ["lan", "cross_region"] {
+            for rep in 0..4usize {
+                let order = if rep % 2 == 0 {
+                    AbOrder::Ab
+                } else {
+                    AbOrder::Ba
+                };
+                let jitter = (rep as u64) * 10_000;
+                for regime in [
+                    Regime::Idle,
+                    Regime::Moderate,
+                    Regime::Peak,
+                    Regime::Overload,
+                ] {
+                    for (cid, is_base, p99, rec_knobs) in [
+                        (
+                            BASELINE_CANDIDATE_ID,
+                            true,
+                            20_000_000 + jitter,
+                            BTreeMap::new(),
+                        ),
+                        (
+                            cand_id,
+                            false,
+                            if improve_peak && regime == Regime::Peak {
+                                14_000_000 + jitter
+                            } else {
+                                20_000_000 + jitter
+                            },
+                            knobs.clone(),
+                        ),
+                    ] {
+                        append_trial_jsonl(
+                            fpath,
+                            &TrialRecord {
+                                schema_version: TRIAL_SCHEMA_VERSION,
+                                run_id: run_id.to_owned(),
+                                shard_id: shard_id.to_owned(),
+                                candidate_id: cid.to_owned(),
+                                is_baseline: is_base,
+                                host_class: fp.class_id(),
+                                host_fingerprint: fp.clone(),
+                                scenario: scen.to_owned(),
+                                regime,
+                                pair_index: Some(rep),
+                                ab_order: Some(order),
+                                offered_rps: 5_000.0,
+                                goodput_rps: 5_000.0,
+                                error_rate: 0.0,
+                                latency: LatencyPercentiles {
+                                    p50_ns: p99 / 2,
+                                    p90_ns: p99 * 8 / 10,
+                                    p95_ns: p99 * 9 / 10,
+                                    p99_ns: p99,
+                                    p999_ns: p99 + 500_000,
+                                    max_ns: p99 + 1_000_000,
+                                },
+                                server_cpu_secs: Some(1.0),
+                                completed_requests: 10_000,
+                                server_netns: Some(clean_netns_delta(0, 0)),
+                                client_netns: Some(clean_netns_delta(0, 0)),
+                                knobs: rec_knobs,
+                                status: TrialStatus::Valid,
+                                timestamp_unix_ms: 1_700_000_000_000,
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+    };
+
+    let bundle_dir = dir.join("tvt-bundle");
+    let cdir_tvt_1 = dir.join("confirm-tvt-1");
+    let cdir_tvt_verify = dir.join("confirm-tvt-verify");
+    let cdir_tvt_2 = dir.join("confirm-tvt-2");
+    fs::create_dir_all(&cdir_tvt_1).unwrap();
+    fs::create_dir_all(&cdir_tvt_verify).unwrap();
+    fs::create_dir_all(&cdir_tvt_2).unwrap();
+
+    // Tune #1: Intel=bbr, AMD=cubic -> creates per-class AMD/Intel sysctl confs.
+    write_paired_confirm(
+        &cdir_tvt_1.join("confirm-0-X64.jsonl"),
+        &tvt_tune_plan.run_id,
+        "shard-0-X64",
+        &intel,
+        "cand-bbr",
+        &bbr_knobs,
+        true,
+    );
+    write_paired_confirm(
+        &cdir_tvt_1.join("confirm-1-X64.jsonl"),
+        &tvt_tune_plan.run_id,
+        "shard-1-X64",
+        &amd,
+        "cand-cubic",
+        &cubic_knobs,
+        true,
+    );
+    let mut tvt_emit_1 = EmitOptions::new(PipelineMode::Tune, "tvt-svc");
+    tvt_emit_1.confirm_dir = Some(cdir_tvt_1);
+    tvt_emit_1.fit_path = Some(fit_tvt_1);
+    tvt_emit_1.profile_path = Some(profile_path.clone());
+    tvt_emit_1.out_dir = Some(bundle_dir.clone());
+    let _ = run_emit(&harness, &tvt_tune_plan, &tvt_emit_1).unwrap();
+
+    let amd_conf = bundle_dir.join(format!("sysctl/99-tvt-svc.{}.conf", amd.class_id()));
+    let intel_conf = bundle_dir.join(format!("sysctl/99-tvt-svc.{}.conf", intel.class_id()));
+    assert!(amd_conf.exists() && intel_conf.exists());
+
+    // Add repo-owned files that MUST survive all runs.
+    let repo_prod_yaml = bundle_dir.join("k8s-sysctls.production.yaml");
+    fs::write(&repo_prod_yaml, "kind: Pod # repo-owned\n").unwrap();
+
+    // Verify run into the SAME `bundle_dir`: overwrites `emit-report.json` while
+    // carrying forward `tune_bundle` inventory!
+    let committed_bundle_profile = bundle_dir.join("profile.toml");
+    let tvt_verify_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r4-tvt-verify".to_owned(),
+            shards: 1,
+            min_shards_per_class: 1,
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(committed_bundle_profile.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    write_paired_confirm(
+        &cdir_tvt_verify.join("confirm-0-X64.jsonl"),
+        &tvt_verify_plan.run_id,
+        "shard-0-X64",
+        &intel,
+        COMMITTED_CANDIDATE_ID,
+        &BTreeMap::new(),
+        false,
+    );
+    let mut tvt_verify_emit = EmitOptions::new(PipelineMode::Verify, "tvt-svc");
+    tvt_verify_emit.confirm_dir = Some(cdir_tvt_verify);
+    tvt_verify_emit.profile_path = Some(committed_bundle_profile);
+    tvt_verify_emit.out_dir = Some(bundle_dir.clone());
+    let verify_out = run_emit(&harness, &tvt_verify_plan, &tvt_verify_emit).unwrap();
+    assert!(verify_out.report.overall_passed);
+    assert!(
+        verify_out.report.tune_bundle.is_some(),
+        "verify emit must carry forward the last tune bundle's file inventory"
+    );
+    assert!(amd_conf.exists() && intel_conf.exists());
+
+    // Tune #2: Both Intel & AMD now adopt shared `bbr` -> stale AMD/Intel class confs
+    // MUST still be retired even after the intervening verify run!
+    write_paired_confirm(
+        &cdir_tvt_2.join("confirm-0-X64.jsonl"),
+        &tvt_tune_plan.run_id,
+        "shard-0-X64",
+        &intel,
+        "cand-bbr",
+        &bbr_knobs,
+        true,
+    );
+    write_paired_confirm(
+        &cdir_tvt_2.join("confirm-1-X64.jsonl"),
+        &tvt_tune_plan.run_id,
+        "shard-1-X64",
+        &amd,
+        "cand-bbr",
+        &bbr_knobs,
+        true,
+    );
+    let mut tvt_emit_2 = EmitOptions::new(PipelineMode::Tune, "tvt-svc");
+    tvt_emit_2.confirm_dir = Some(cdir_tvt_2.clone());
+    tvt_emit_2.fit_path = Some(fit_tvt_2.clone());
+    tvt_emit_2.profile_path = Some(profile_path.clone());
+    tvt_emit_2.out_dir = Some(bundle_dir.clone());
+    let _ = run_emit(&harness, &tvt_tune_plan, &tvt_emit_2).unwrap();
+    assert!(
+        !amd_conf.exists() && !intel_conf.exists(),
+        "stale class-specific .conf files must retire after tune -> verify -> tune"
+    );
+    assert!(repo_prod_yaml.exists());
+
+    // 3. Codex Security P2: Reject unplanned candidates, knob tampering, forged shard IDs,
+    //    unexpected shard filenames, arch mismatches, and mixed-host shard files.
+    // 3a. Missing `--fit` in `tune` mode fails closed.
+    let mut no_fit_emit = EmitOptions::new(PipelineMode::Tune, "sec-svc");
+    no_fit_emit.confirm_dir = Some(cdir_tvt_2);
+    no_fit_emit.profile_path = Some(profile_path.clone());
+    assert!(matches!(
+        run_emit(&harness, &tvt_tune_plan, &no_fit_emit),
+        Err(PipelineError::InvalidInput { ref field, .. }) if field == "fit"
+    ));
+
+    // 3b. Forged candidate ID absent from fit.json top-K fails closed with Integrity.
+    let forged_cand_dir = dir.join("confirm-forged-cand");
+    fs::create_dir_all(&forged_cand_dir).unwrap();
+    write_paired_confirm(
+        &forged_cand_dir.join("confirm-0-X64.jsonl"),
+        &tvt_tune_plan.run_id,
+        "shard-0-X64",
+        &intel,
+        "cand-forged-arbitrary",
+        &bbr_knobs,
+        true,
+    );
+    let mut forged_emit = EmitOptions::new(PipelineMode::Tune, "sec-svc");
+    forged_emit.confirm_dir = Some(forged_cand_dir);
+    forged_emit.fit_path = Some(fit_tvt_2.clone());
+    forged_emit.profile_path = Some(profile_path.clone());
+    assert!(matches!(
+        run_emit(&harness, &tvt_tune_plan, &forged_emit),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // 3c. Authorized candidate ID (`cand-bbr`) with tampered record knobs fails closed.
+    let tampered_knobs_dir = dir.join("confirm-tampered-knobs");
+    fs::create_dir_all(&tampered_knobs_dir).unwrap();
+    write_paired_confirm(
+        &tampered_knobs_dir.join("confirm-0-X64.jsonl"),
+        &tvt_tune_plan.run_id,
+        "shard-0-X64",
+        &intel,
+        "cand-bbr",
+        &cubic_knobs, // differs from authorized `bbr_knobs`!
+        true,
+    );
+    let mut tampered_emit = EmitOptions::new(PipelineMode::Tune, "sec-svc");
+    tampered_emit.confirm_dir = Some(tampered_knobs_dir);
+    tampered_emit.fit_path = Some(fit_tvt_2.clone());
+    tampered_emit.profile_path = Some(profile_path.clone());
+    assert!(matches!(
+        run_emit(&harness, &tvt_tune_plan, &tampered_emit),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // 3d. Single forged file `confirm-0-X64.jsonl` claiming records for `shard-1-X64` fails closed.
+    let forged_shard_dir = dir.join("confirm-forged-shard");
+    fs::create_dir_all(&forged_shard_dir).unwrap();
+    write_paired_confirm(
+        &forged_shard_dir.join("confirm-0-X64.jsonl"),
+        &tvt_tune_plan.run_id,
+        "shard-1-X64", // does not match `confirm-0-X64.jsonl`!
+        &intel,
+        "cand-bbr",
+        &bbr_knobs,
+        true,
+    );
+    let mut forged_shard_emit = EmitOptions::new(PipelineMode::Tune, "sec-svc");
+    forged_shard_emit.confirm_dir = Some(forged_shard_dir);
+    forged_shard_emit.fit_path = Some(fit_tvt_2.clone());
+    forged_shard_emit.profile_path = Some(profile_path.clone());
+    assert!(matches!(
+        run_emit(&harness, &tvt_tune_plan, &forged_shard_emit),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // 3e. Unexpected shard filename `confirm-99-X64.jsonl` fails closed.
+    let unexp_file_dir = dir.join("confirm-unexp-file");
+    fs::create_dir_all(&unexp_file_dir).unwrap();
+    write_paired_confirm(
+        &unexp_file_dir.join("confirm-99-X64.jsonl"),
+        &tvt_tune_plan.run_id,
+        "shard-0-X64",
+        &intel,
+        "cand-bbr",
+        &bbr_knobs,
+        true,
+    );
+    let mut unexp_emit = EmitOptions::new(PipelineMode::Tune, "sec-svc");
+    unexp_emit.confirm_dir = Some(unexp_file_dir);
+    unexp_emit.fit_path = Some(fit_tvt_2.clone());
+    unexp_emit.profile_path = Some(profile_path.clone());
+    assert!(matches!(
+        run_emit(&harness, &tvt_tune_plan, &unexp_emit),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // 3f. Arch mismatch (`ARM64` fingerprint inside `confirm-0-X64.jsonl`) fails closed.
+    let wrong_arch_dir = dir.join("confirm-wrong-arch");
+    fs::create_dir_all(&wrong_arch_dir).unwrap();
+    write_paired_confirm(
+        &wrong_arch_dir.join("confirm-0-X64.jsonl"),
+        &tvt_tune_plan.run_id,
+        "shard-0-X64",
+        &arm,
+        "cand-bbr",
+        &bbr_knobs,
+        true,
+    );
+    let mut wrong_arch_emit = EmitOptions::new(PipelineMode::Tune, "sec-svc");
+    wrong_arch_emit.confirm_dir = Some(wrong_arch_dir);
+    wrong_arch_emit.fit_path = Some(fit_tvt_2.clone());
+    wrong_arch_emit.profile_path = Some(profile_path.clone());
+    assert!(matches!(
+        run_emit(&harness, &tvt_tune_plan, &wrong_arch_emit),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // 3g. Single shard file mixing two host fingerprints (Intel + AMD) fails closed.
+    let mixed_fp_dir = dir.join("confirm-mixed-fp");
+    fs::create_dir_all(&mixed_fp_dir).unwrap();
+    let mixed_path = mixed_fp_dir.join("confirm-0-X64.jsonl");
+    write_paired_confirm(
+        &mixed_path,
+        &tvt_tune_plan.run_id,
+        "shard-0-X64",
+        &intel,
+        "cand-bbr",
+        &bbr_knobs,
+        true,
+    );
+    write_paired_confirm(
+        &mixed_path,
+        &tvt_tune_plan.run_id,
+        "shard-0-X64",
+        &amd,
+        "cand-bbr",
+        &bbr_knobs,
+        true,
+    );
+    let mut mixed_fp_emit = EmitOptions::new(PipelineMode::Tune, "sec-svc");
+    mixed_fp_emit.confirm_dir = Some(mixed_fp_dir);
+    mixed_fp_emit.fit_path = Some(fit_tvt_2.clone());
+    mixed_fp_emit.profile_path = Some(profile_path.clone());
+    assert!(matches!(
+        run_emit(&harness, &tvt_tune_plan, &mixed_fp_emit),
+        Err(PipelineError::Integrity { .. })
+    ));
+
+    // 3h. Tampered `fit.json` with an unplanned candidate absent from `plan.json` fails closed
+    //     in BOTH `run_confirm` and `run_emit`.
+    let mut bad_fit = FitResult::from_file(&fit_tvt_2).unwrap();
+    bad_fit
+        .global_top_k
+        .push(cargo_tokio_tune::pipeline::CandidateSpec {
+            candidate_id: "cand-unplanned-in-fit".to_owned(),
+            knobs: bbr_knobs,
+        });
+    let bad_fit_path = dir.join("fit-tampered.json");
+    bad_fit.write_to_file(&bad_fit_path).unwrap();
+    let mut dummy_exec = SyntheticExecutor::new(intel, SyntheticProfile::TuneMultiClass);
+    assert!(matches!(
+        run_confirm(
+            &harness,
+            &tvt_tune_plan,
+            Some(&bad_fit),
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: "X64".to_owned(),
+                ..ConfirmOptions::default()
+            },
+            &mut dummy_exec,
+        ),
+        Err(PipelineError::Integrity { .. })
+    ));
+    let mut bad_fit_emit = EmitOptions::new(PipelineMode::Tune, "sec-svc");
+    bad_fit_emit.confirm_dir = Some(dir.join("confirm-tvt-2"));
+    bad_fit_emit.fit_path = Some(bad_fit_path);
+    bad_fit_emit.profile_path = Some(profile_path);
+    assert!(matches!(
+        run_emit(&harness, &tvt_tune_plan, &bad_fit_emit),
+        Err(PipelineError::Integrity { .. })
+    ));
 
     let _ = fs::remove_dir_all(&dir);
 }

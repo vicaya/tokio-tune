@@ -792,7 +792,7 @@ pub struct EmitArgs {
     #[arg(long = "confirm")]
     pub confirm_files: Vec<PathBuf>,
 
-    /// Optional `fit.json` (`tune` mode only; disallowed in `verify` mode).
+    /// Path to `fit.json` (required in `tune` mode; disallowed in `verify` mode).
     #[arg(long)]
     pub fit: Option<PathBuf>,
 
