@@ -965,14 +965,14 @@ fn load_and_verify_committed_profile(
 /// and Tier-3 baseline sysctls) loaded from a bundle's
 /// `sysctl/99-<svc>[.<host_class>].conf` companion file during `verify` mode
 /// (§7.1, §9.6).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedSearchedSysctls {
     /// Selected companion filename (`99-<svc>.<host_class>.conf` or `99-<svc>.conf`).
     pub source_file: Option<String>,
     /// Committed Tier-1 derived overrides present in the companion `.conf`.
     pub derived_overrides: DerivedOverrides,
     /// Committed Tier-3 baseline sysctls present in the companion `.conf`
-    /// (defaults to [`BaselineSysctls::default()`] when no companion `.conf` exists).
+    /// (defaults to [`BaselineSysctls::none()`] when no companion `.conf` exists).
     pub baseline: BaselineSysctls,
     /// All committed non-qdisc sysctls (`derived` + `baseline` + `searched`)
     /// parsed from the companion `.conf` (excluding `net.core.default_qdisc`).
@@ -982,10 +982,25 @@ pub struct CommittedSearchedSysctls {
     /// Structured searched sysctls for §7.2 coherence verification (`cpu_guard_passed`
     /// is populated from the observed paired idle CPU guard in `run_emit`).
     pub searched: SearchedSysctls,
-    /// `true` when a committed companion `.conf` explicitly contained zero
-    /// sysctl assignments (preserving untouched OS kernel defaults for a
-    /// non-adopting host class).
+    /// `true` when no committed companion `.conf` exists or when the selected
+    /// companion explicitly contained zero sysctl assignments (preserving
+    /// untouched OS kernel defaults instead of synthesizing un-committed
+    /// Tier-1/2/3 sysctls during verification).
     pub keep_kernel_defaults: bool,
+}
+
+impl Default for CommittedSearchedSysctls {
+    fn default() -> Self {
+        Self {
+            source_file: None,
+            derived_overrides: DerivedOverrides::default(),
+            baseline: BaselineSysctls::none(),
+            trial_sysctls: BTreeMap::new(),
+            qdisc: None,
+            searched: SearchedSysctls::default(),
+            keep_kernel_defaults: true,
+        }
+    }
 }
 
 fn bundle_dir_for_profile(profile_path: &Path) -> &Path {
@@ -4468,9 +4483,20 @@ fn evaluate_paired_candidate(
                 .get(&(scen.as_str(), regime))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            min_valid_pairs = min_valid_pairs.min(pairs.len());
+            let pairs_by_shard = group_pairs_by_shard(pairs);
+            let shard_count = pairs_by_shard.len();
+            // When 3+ shards contribute to a cell, require `min_pairs` to hold
+            // even after dropping any single (potentially compromised) shard so
+            // one shard cannot backfill honest shards' discarded pairs.
+            let effective_cell_pairs = if shard_count >= 3 {
+                let max_shard_pairs = pairs_by_shard.values().map(Vec::len).max().unwrap_or(0);
+                pairs.len().saturating_sub(max_shard_pairs)
+            } else {
+                pairs.len()
+            };
+            min_valid_pairs = min_valid_pairs.min(effective_cell_pairs);
             let cell_shards: BTreeSet<String> =
-                pairs.iter().map(|(_, c)| c.shard_id.clone()).collect();
+                pairs_by_shard.keys().map(|&sid| sid.to_owned()).collect();
             complete_shards = Some(match complete_shards.take() {
                 None => cell_shards,
                 Some(existing) => existing.intersection(&cell_shards).cloned().collect(),
@@ -4536,8 +4562,6 @@ fn evaluate_paired_candidate(
             let mut regime_failures = Vec::new();
             let mut tost_p = None;
             let mut cpu_ratio = None;
-            let pairs_by_shard = group_pairs_by_shard(pairs);
-            let shard_count = pairs_by_shard.len();
 
             // Regime-specific §6.2 guards (pooled + per-shard consensus when >= 2 shards).
             if matches!(regime, Regime::Idle | Regime::Moderate) {
@@ -4732,9 +4756,15 @@ fn evaluate_paired_candidate(
             .get(&(scen.as_str(), Regime::Knee))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let knee_by_shard = group_pairs_by_shard(knee_pairs);
+        let effective_knee_pairs = if knee_by_shard.len() >= 3 {
+            let max_shard_pairs = knee_by_shard.values().map(Vec::len).max().unwrap_or(0);
+            knee_pairs.len().saturating_sub(max_shard_pairs)
+        } else {
+            knee_pairs.len()
+        };
         let mut knee_net_health_passed = true;
         if !knee_pairs.is_empty() {
-            let knee_by_shard = group_pairs_by_shard(knee_pairs);
             let (_, _, knee_nh_failure) =
                 check_network_health_with_shard_consensus(scen, is_lan, knee_pairs, &knee_by_shard);
             if let Some(reason) = knee_nh_failure {
@@ -4750,7 +4780,7 @@ fn evaluate_paired_candidate(
             knee_worse,
             rank_base_knee,
             rank_cand_knee,
-        ) = if knee_pairs.len() >= required_pairs {
+        ) = if effective_knee_pairs >= required_pairs {
             match evaluate_paired_metric_with_shard_consensus(
                 knee_pairs,
                 true,
@@ -4771,10 +4801,16 @@ fn evaluate_paired_candidate(
             }
         } else {
             if !knee_pairs.is_empty() {
-                eval_notes.push(format!(
-                    "ignored undersampled knee evidence for `{candidate_id}` in `{scen}` ({} < {required_pairs} required pairs)",
-                    knee_pairs.len()
-                ));
+                if effective_knee_pairs == knee_pairs.len() {
+                    eval_notes.push(format!(
+                        "ignored undersampled knee evidence for `{candidate_id}` in `{scen}` ({effective_knee_pairs} < {required_pairs} required pairs)"
+                    ));
+                } else {
+                    eval_notes.push(format!(
+                        "ignored undersampled knee evidence for `{candidate_id}` in `{scen}` ({effective_knee_pairs} leave-one-shard-out pairs out of {} total < {required_pairs} required pairs)",
+                        knee_pairs.len()
+                    ));
+                }
             }
             (None, None, None, false, false, None, None)
         };
@@ -4894,10 +4930,8 @@ fn check_low_load_shard_consensus(
         return Ok(None);
     }
     let mut in_margin_shards = 0usize;
-    let mut best_p50_shard: Option<(&str, f64)> = None;
-    let mut best_p99_shard: Option<(&str, f64)> = None;
 
-    for (&sid, spairs) in by_shard {
+    for spairs in by_shard.values() {
         let base_p50 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p50_ns as f64));
         let cand_p50 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p50_ns as f64));
         let base_p99 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p99_ns as f64));
@@ -4908,22 +4942,6 @@ fn check_low_load_shard_consensus(
         if (cand_p50 - base_p50).abs() <= m50 && (cand_p99 - base_p99).abs() <= m99 {
             in_margin_shards += 1;
         }
-        let rel50 = if base_p50 > 0.0 {
-            (cand_p50 - base_p50) / base_p50
-        } else {
-            0.0
-        };
-        let rel99 = if base_p99 > 0.0 {
-            (cand_p99 - base_p99) / base_p99
-        } else {
-            0.0
-        };
-        if best_p50_shard.is_none_or(|(_, cur)| rel50 < cur) {
-            best_p50_shard = Some((sid, rel50));
-        }
-        if best_p99_shard.is_none_or(|(_, cur)| rel99 < cur) {
-            best_p99_shard = Some((sid, rel99));
-        }
     }
     if in_margin_shards * 2 <= shard_count {
         return Ok(Some(format!(
@@ -4931,54 +4949,49 @@ fn check_low_load_shard_consensus(
         )));
     }
     if shard_count >= 3 {
-        let mut drop_candidates: Vec<&str> = Vec::new();
-        if let Some((sid, _)) = best_p50_shard {
-            drop_candidates.push(sid);
-        }
-        if let Some((sid, _)) = best_p99_shard
-            && !drop_candidates.contains(&sid)
-        {
-            drop_candidates.push(sid);
-        }
-        for drop_sid in drop_candidates {
+        let required_rem = min_pairs.max(2);
+        for &drop_sid in by_shard.keys() {
             let rem: Vec<TrialPair<'_>> = by_shard
                 .iter()
                 .filter(|&(&sid, _)| sid != drop_sid)
                 .flat_map(|(_, sp)| sp.iter().copied())
                 .collect();
-            if rem.len() >= min_pairs.max(2) {
-                let rem_p50: Vec<PairedSample> = rem
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (b, c))| {
-                        PairedSample::new(
-                            i,
-                            c.ab_order.unwrap_or(AbOrder::Ab),
-                            b.latency.p50_ns as f64,
-                            c.latency.p50_ns as f64,
-                        )
-                    })
-                    .collect();
-                let rem_p99: Vec<PairedSample> = rem
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (b, c))| {
-                        PairedSample::new(
-                            i,
-                            c.ab_order.unwrap_or(AbOrder::Ab),
-                            b.latency.p99_ns as f64,
-                            c.latency.p99_ns as f64,
-                        )
-                    })
-                    .collect();
-                let eq =
-                    evaluate_latency_equivalence(&rem_p50, &rem_p99, margin, alpha, min_pairs)?;
-                if !eq.passed {
-                    return Ok(Some(format!(
-                        "leave-one-shard-out TOST failed after excluding most-favorable shard `{drop_sid}` (p50={:?}, p99={:?})",
-                        eq.p50.verdict, eq.p99.verdict
-                    )));
-                }
+            if rem.len() < required_rem {
+                return Ok(Some(format!(
+                    "leave-one-shard-out TOST has insufficient remaining pairs after excluding shard `{drop_sid}` ({} < {required_rem})",
+                    rem.len()
+                )));
+            }
+            let rem_p50: Vec<PairedSample> = rem
+                .iter()
+                .enumerate()
+                .map(|(i, (b, c))| {
+                    PairedSample::new(
+                        i,
+                        c.ab_order.unwrap_or(AbOrder::Ab),
+                        b.latency.p50_ns as f64,
+                        c.latency.p50_ns as f64,
+                    )
+                })
+                .collect();
+            let rem_p99: Vec<PairedSample> = rem
+                .iter()
+                .enumerate()
+                .map(|(i, (b, c))| {
+                    PairedSample::new(
+                        i,
+                        c.ab_order.unwrap_or(AbOrder::Ab),
+                        b.latency.p99_ns as f64,
+                        c.latency.p99_ns as f64,
+                    )
+                })
+                .collect();
+            let eq = evaluate_latency_equivalence(&rem_p50, &rem_p99, margin, alpha, min_pairs)?;
+            if !eq.passed {
+                return Ok(Some(format!(
+                    "leave-one-shard-out TOST failed after excluding shard `{drop_sid}` (p50={:?}, p99={:?})",
+                    eq.p50.verdict, eq.p99.verdict
+                )));
             }
         }
     }
@@ -4994,10 +5007,8 @@ fn check_idle_cpu_shard_consensus(
         return Ok(None);
     }
     let mut passing_shards = 0usize;
-    let mut lowest_ratio_shard: Option<(&str, f64)> = None;
-    let mut largest_reqs_shard: Option<(&str, u64)> = None;
 
-    for (&sid, spairs) in by_shard {
+    for spairs in by_shard.values() {
         let base_cpu: Vec<CpuRequestSample> = spairs
             .iter()
             .map(|(b, _)| CpuRequestSample {
@@ -5016,17 +5027,6 @@ fn check_idle_cpu_shard_consensus(
         if matches!(rep.verdict, GuardVerdict::Pass) {
             passing_shards += 1;
         }
-        let ratio = rep.ratio.unwrap_or(f64::INFINITY);
-        if lowest_ratio_shard.is_none_or(|(_, cur)| ratio < cur) {
-            lowest_ratio_shard = Some((sid, ratio));
-        }
-        let reqs: u64 = spairs
-            .iter()
-            .map(|(b, c)| b.completed_requests.saturating_add(c.completed_requests))
-            .fold(0u64, u64::saturating_add);
-        if largest_reqs_shard.is_none_or(|(_, cur)| reqs > cur) {
-            largest_reqs_shard = Some((sid, reqs));
-        }
     }
     if passing_shards * 2 <= shard_count {
         return Ok(Some(format!(
@@ -5034,16 +5034,7 @@ fn check_idle_cpu_shard_consensus(
         )));
     }
     if shard_count >= 3 {
-        let mut drop_candidates: Vec<&str> = Vec::new();
-        if let Some((sid, _)) = lowest_ratio_shard {
-            drop_candidates.push(sid);
-        }
-        if let Some((sid, _)) = largest_reqs_shard
-            && !drop_candidates.contains(&sid)
-        {
-            drop_candidates.push(sid);
-        }
-        for drop_sid in drop_candidates {
+        for &drop_sid in by_shard.keys() {
             let rem_base: Vec<CpuRequestSample> = by_shard
                 .iter()
                 .filter(|&(&sid, _)| sid != drop_sid)
@@ -5085,27 +5076,14 @@ fn check_overload_shard_consensus(
         return Ok(None);
     }
     let mut passing_shards = 0usize;
-    let mut best_gp_shard: Option<(&str, f64)> = None;
-    let mut lowest_err_shard: Option<(&str, f64)> = None;
 
-    for (&sid, spairs) in by_shard {
+    for spairs in by_shard.values() {
         let base_gp = mean_f64(spairs.iter().map(|(b, _)| b.goodput_rps));
         let cand_gp = mean_f64(spairs.iter().map(|(_, c)| c.goodput_rps));
         let cand_err = mean_f64(spairs.iter().map(|(_, c)| c.error_rate));
         let ov = evaluate_overload_guard(base_gp, cand_gp, cand_err, max_error_rate)?;
         if matches!(ov.verdict, GuardVerdict::Pass) {
             passing_shards += 1;
-        }
-        let gp_ratio = if base_gp > 0.0 {
-            cand_gp / base_gp
-        } else {
-            cand_gp
-        };
-        if best_gp_shard.is_none_or(|(_, cur)| gp_ratio > cur) {
-            best_gp_shard = Some((sid, gp_ratio));
-        }
-        if lowest_err_shard.is_none_or(|(_, cur)| cand_err < cur) {
-            lowest_err_shard = Some((sid, cand_err));
         }
     }
     if passing_shards * 2 <= shard_count {
@@ -5114,16 +5092,7 @@ fn check_overload_shard_consensus(
         )));
     }
     if shard_count >= 3 {
-        let mut drop_candidates: Vec<&str> = Vec::new();
-        if let Some((sid, _)) = best_gp_shard {
-            drop_candidates.push(sid);
-        }
-        if let Some((sid, _)) = lowest_err_shard
-            && !drop_candidates.contains(&sid)
-        {
-            drop_candidates.push(sid);
-        }
-        for drop_sid in drop_candidates {
+        for &drop_sid in by_shard.keys() {
             let rem: Vec<TrialPair<'_>> = by_shard
                 .iter()
                 .filter(|&(&sid, _)| sid != drop_sid)
@@ -5179,8 +5148,9 @@ fn check_network_health_with_shard_consensus(
         }
     }
 
-    // Per-shard network health consensus prevents a forged shard from inflating
-    // baseline TCP retransmits on LAN to mask honest shards' retransmit regressions.
+    // Per-shard and leave-one-shard-out network health consensus prevents a
+    // forged shard from inflating baseline TCP retransmits on LAN to mask
+    // honest shards' retransmit regressions.
     let shard_count = by_shard.len();
     if shard_count >= 2 {
         let mut passing_shards = 0usize;
@@ -5223,6 +5193,46 @@ fn check_network_health_with_shard_consensus(
                     "shard consensus failed ({passing_shards}/{shard_count} shards passed): {detail}"
                 )),
             );
+        }
+    }
+    if shard_count >= 3 {
+        for &drop_sid in by_shard.keys() {
+            let rem: Vec<TrialPair<'_>> = by_shard
+                .iter()
+                .filter(|&(&sid, _)| sid != drop_sid)
+                .flat_map(|(_, sp)| sp.iter().copied())
+                .collect();
+            let r_cand_srv =
+                aggregate_transport_deltas(rem.iter().map(|(_, c)| c.server_netns.as_ref()));
+            let r_cand_cli =
+                aggregate_transport_deltas(rem.iter().map(|(_, c)| c.client_netns.as_ref()));
+            let r_base_srv =
+                aggregate_transport_deltas(rem.iter().map(|(b, _)| b.server_netns.as_ref()));
+            let r_base_cli =
+                aggregate_transport_deltas(rem.iter().map(|(b, _)| b.client_netns.as_ref()));
+            let r_nh = evaluate_network_health_guard(&NetworkHealthInput {
+                scenario: scen,
+                is_lan,
+                cross_check_policy: CrossCheckPolicy::ProbeOnly,
+                candidate_server: r_cand_srv.as_ref(),
+                candidate_client: r_cand_cli.as_ref(),
+                baseline_server: r_base_srv.as_ref(),
+                baseline_client: r_base_cli.as_ref(),
+                server_cross_check: None,
+                client_cross_check: None,
+            });
+            match r_nh.verdict {
+                GuardVerdict::Pass => {}
+                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                    return (
+                        base_udp_errs,
+                        cand_udp_errs,
+                        Some(format!(
+                            "leave-one-shard-out network health guard failed after excluding shard `{drop_sid}`: {reason}"
+                        )),
+                    );
+                }
+            }
         }
     }
 
@@ -5283,9 +5293,8 @@ where
     let mut improved_shards = 0usize;
     let mut worsened_shards = 0usize;
     let mut sig_worsened_shards = 0usize;
-    let mut most_favorable_shard: Option<(&str, f64)> = None;
 
-    for (&sid, spairs) in &by_shard {
+    for spairs in by_shard.values() {
         let base_s = mean_f64(spairs.iter().map(|(b, _)| extract(b)));
         let cand_s = mean_f64(spairs.iter().map(|(_, c)| extract(c)));
         let rel_s = if base_s > 0.0 {
@@ -5311,19 +5320,6 @@ where
         }
         if is_worse {
             worsened_shards += 1;
-        }
-        let more_favorable = match most_favorable_shard {
-            None => true,
-            Some((_, cur)) => {
-                if higher_is_better {
-                    rel_s > cur
-                } else {
-                    rel_s < cur
-                }
-            }
-        };
-        if more_favorable {
-            most_favorable_shard = Some((sid, rel_s));
         }
 
         if spairs.len() >= 2 {
@@ -5399,7 +5395,9 @@ where
 
     // Improvement gate: requires pooled significance, zero consensus regression,
     // strict-majority shard improvement with improving median effect, AND
-    // (when >= 3 shards) leave-most-favorable-shard-out significance.
+    // (when >= 3 shards) leave-EVERY-shard-out significance with at least
+    // `required_pairs.max(2)` remaining pairs so no single compromised shard
+    // can supply either the statistical significance or the minimum pair count.
     let median_improving = if higher_is_better {
         median_rel > 0.0
     } else {
@@ -5407,22 +5405,22 @@ where
     };
     let mut sig_better =
         pooled_better && !sig_worse && improved_shards * 2 > shard_count && median_improving;
-    if sig_better
-        && shard_count >= 3
-        && let Some((drop_sid, _)) = most_favorable_shard
-    {
-        let rem_samples: Vec<PairedSample> = by_shard
-            .iter()
-            .filter(|&(&sid, _)| sid != drop_sid)
-            .flat_map(|(_, sp)| sp.iter())
-            .enumerate()
-            .map(|(i, (b, c))| {
-                PairedSample::new(i, c.ab_order.unwrap_or(AbOrder::Ab), extract(b), extract(c))
-            })
-            .collect();
-        if rem_samples.len() < 2 {
-            sig_better = false;
-        } else {
+    if sig_better && shard_count >= 3 {
+        let min_rem_pairs = required_pairs.max(2);
+        for &drop_sid in by_shard.keys() {
+            let rem_samples: Vec<PairedSample> = by_shard
+                .iter()
+                .filter(|&(&sid, _)| sid != drop_sid)
+                .flat_map(|(_, sp)| sp.iter())
+                .enumerate()
+                .map(|(i, (b, c))| {
+                    PairedSample::new(i, c.ab_order.unwrap_or(AbOrder::Ab), extract(b), extract(c))
+                })
+                .collect();
+            if rem_samples.len() < min_rem_pairs {
+                sig_better = false;
+                break;
+            }
             let rem_summary = PairedSummary::from_samples(&rem_samples, alpha)?;
             let rem_better = if higher_is_better {
                 rem_summary.significantly_higher()
@@ -5431,6 +5429,7 @@ where
             };
             if !rem_better {
                 sig_better = false;
+                break;
             }
         }
     }

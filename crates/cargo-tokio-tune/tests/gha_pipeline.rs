@@ -5295,12 +5295,14 @@ send_window = "bdp"
         "candidate explore trials must include derived buffer ceilings"
     );
 
-    // Verify-mode confirm must also pass derived ceilings for the committed profile.
-    let verify_plan = build_plan(
+    // Verify-mode confirm on a standalone `profile.toml` (no committed `sysctl/`
+    // companion) MUST preserve untouched OS kernel defaults, whereas a committed
+    // bundle WITH `sysctl/99-<svc>.conf` applies its derived buffer ceilings.
+    let standalone_verify_plan = build_plan(
         &harness,
         &PlanOptions {
             mode: PipelineMode::Verify,
-            run_id: "r5-verify-derived".to_owned(),
+            run_id: "r5-verify-standalone".to_owned(),
             shards: 1,
             min_shards_per_class: 1,
             runners: vec!["ubuntu-24.04".to_owned()],
@@ -5312,7 +5314,7 @@ send_window = "bdp"
     cap_exec.captured.clear();
     let _ = run_confirm(
         &harness,
-        &verify_plan,
+        &standalone_verify_plan,
         None,
         &ConfirmOptions {
             shard: 0,
@@ -5333,9 +5335,60 @@ send_window = "bdp"
             .captured
             .iter()
             .filter(|(cid, _, _)| cid == COMMITTED_CANDIDATE_ID)
+            .all(|(_, _, sys)| sys.is_empty()),
+        "standalone profile without sysctl companion must preserve untouched kernel defaults"
+    );
+
+    let committed_bundle_dir = dir.join("r5-committed-bundle");
+    fs::create_dir_all(committed_bundle_dir.join("sysctl")).unwrap();
+    let committed_bundle_profile = committed_bundle_dir.join("profile.toml");
+    fs::write(&committed_bundle_profile, SAMPLE_COMMITTED_PROFILE).unwrap();
+    fs::write(
+        committed_bundle_dir.join("sysctl/99-api-server.conf"),
+        "net.core.rmem_max = 16777216\nnet.core.wmem_max = 16777216\n",
+    )
+    .unwrap();
+    let verify_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r5-verify-derived".to_owned(),
+            service: Some("api-server".to_owned()),
+            shards: 1,
+            min_shards_per_class: 1,
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(committed_bundle_profile.clone()),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    cap_exec.captured.clear();
+    let _ = run_confirm(
+        &harness,
+        &verify_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 1,
+            profile_path: Some(committed_bundle_profile),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            ..ConfirmOptions::default()
+        },
+        &mut cap_exec,
+    )
+    .unwrap();
+    assert!(
+        cap_exec
+            .captured
+            .iter()
+            .filter(|(cid, _, _)| cid == COMMITTED_CANDIDATE_ID)
             .all(|(_, _, sys)| sys.contains_key("net.core.rmem_max")
                 && sys.contains_key("net.core.wmem_max")),
-        "committed profile confirm trials must apply derived buffer ceilings"
+        "committed bundle confirm trials must apply committed derived buffer ceilings"
     );
 
     // 2. Astra: `fit` MUST reject a peak-only candidate missing Idle/Moderate/Overload
@@ -10730,6 +10783,481 @@ fn round13_review_invariants_keep_defaults_preserves_measured_untuned_kernel_sys
         !all_keep_out
             .join(format!("sysctl/99-api-r13-ak.{arm_class}.conf"))
             .exists()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round14_review_invariants_standalone_verify_defaults_and_shard_independent_confirmation() {
+    use cargo_tokio_tune::pipeline::load_committed_searched_sysctls;
+    use cargo_tokio_tune::sysctl::BaselineSysctls;
+
+    let dir = temp_dir("round14-review");
+    let intel = fp_intel();
+    let intel_class = intel.class_id();
+
+    let cfg_path = dir.join("tokio-tune.toml");
+    fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+
+    // 1. Codex Code P2 (4759372582): Verifying a standalone `profile.toml` with
+    //    NO committed `sysctl/` companion preserves untouched OS kernel defaults
+    //    instead of synthesizing un-committed Tier-1/2/3 sysctls, while live-host
+    //    buffer ceiling coherence checks still fire when violated.
+    let standalone_dir = dir.join("standalone");
+    fs::create_dir_all(&standalone_dir).unwrap();
+    let standalone_profile = standalone_dir.join("profile.toml");
+    fs::write(&standalone_profile, SAMPLE_COMMITTED_PROFILE).unwrap();
+
+    let sv_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r14-standalone-verify".to_owned(),
+            service: Some("api-r14".to_owned()),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(standalone_profile.clone()),
+            min_shards_per_class: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(sv_plan.committed_sysctl_sha256.is_empty());
+
+    let loaded = load_committed_searched_sysctls(
+        &standalone_profile,
+        &intel_class,
+        sv_plan.service.as_deref(),
+        &sv_plan.committed_sysctl_sha256,
+    )
+    .unwrap();
+    assert!(loaded.keep_kernel_defaults);
+    assert_eq!(loaded.baseline, BaselineSysctls::none());
+    assert!(loaded.trial_sysctls.is_empty());
+    assert!(loaded.source_file.is_none());
+
+    struct CaptureVerifySysctls {
+        inner: SyntheticExecutor,
+        committed_sysctls: Vec<BTreeMap<String, String>>,
+    }
+    impl TrialExecutor for CaptureVerifySysctls {
+        fn fingerprint(&self) -> Result<HostFingerprint, PipelineError> {
+            self.inner.fingerprint()
+        }
+        fn page_size_bytes(&self) -> Option<u64> {
+            self.inner.page_size_bytes()
+        }
+        fn execute_trial(
+            &mut self,
+            h: &HarnessConfig,
+            req: &TrialRequest,
+        ) -> Result<TrialRecord, PipelineError> {
+            if !req.is_baseline {
+                self.committed_sysctls.push(req.sysctls.clone());
+            }
+            self.inner.execute_trial(h, req)
+        }
+    }
+
+    let sv_confirm_dir = dir.join("standalone-confirm");
+    fs::create_dir_all(&sv_confirm_dir).unwrap();
+    let mut cap = CaptureVerifySysctls {
+        inner: SyntheticExecutor::new(intel.clone(), SyntheticProfile::VerifyPass)
+            .with_page_size(4096),
+        committed_sysctls: Vec::new(),
+    };
+    run_confirm(
+        &harness,
+        &sv_plan,
+        None,
+        &ConfirmOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            replicates: 4,
+            profile_path: Some(standalone_profile.clone()),
+            fixed_knee_rps: BTreeMap::from([
+                ("lan".to_owned(), 10_000.0),
+                ("cross_region".to_owned(), 6_000.0),
+            ]),
+            out_path: Some(sv_confirm_dir.join("confirm-0-X64.jsonl")),
+            ..ConfirmOptions::default()
+        },
+        &mut cap,
+    )
+    .unwrap();
+    assert!(!cap.committed_sysctls.is_empty());
+    assert!(
+        cap.committed_sysctls.iter().all(BTreeMap::is_empty),
+        "standalone Verify must NOT synthesize Tier-1/2/3 sysctls: {:?}",
+        cap.committed_sysctls.first()
+    );
+
+    let mut sv_emit = EmitOptions::new(PipelineMode::Verify, "api-r14");
+    sv_emit.confirm_dir = Some(sv_confirm_dir.clone());
+    sv_emit.profile_path = Some(standalone_profile.clone());
+    let sv_res = run_emit(&harness, &sv_plan, &sv_emit).unwrap();
+    assert!(sv_res.report.overall_passed);
+    assert_eq!(
+        sv_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::Verified
+    );
+
+    // Live-host buffer limit coherence checks still catch socket recv_buffer > live_rmem_max.
+    let mut sv_emit_low_rmem = EmitOptions::new(PipelineMode::Verify, "api-r14");
+    sv_emit_low_rmem.confirm_dir = Some(sv_confirm_dir);
+    sv_emit_low_rmem.profile_path = Some(standalone_profile);
+    sv_emit_low_rmem.host_caps = HostKernelCaps {
+        live_rmem_max: Some(262_144),
+        enforce_live_buffer_limits: true,
+        ..HostKernelCaps::default()
+    };
+    let sv_coh_res = run_emit(&harness, &sv_plan, &sv_emit_low_rmem).unwrap();
+    assert!(!sv_coh_res.report.overall_passed);
+    assert_eq!(
+        sv_coh_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::CoherenceFailed
+    );
+
+    // Helper to synthesize paired baseline/candidate records with custom peak p99 multipliers.
+    let default_base = cargo_tokio_tune::pipeline::default_base_profile_for_harness(&harness);
+    let cand_knobs = BTreeMap::from([("tokio.main.event_interval".to_owned(), KnobValue::Int(29))]);
+    let mut neutral_exec =
+        SyntheticExecutor::new(intel.clone(), SyntheticProfile::TuneNoImprovement)
+            .with_page_size(4096);
+    let set_monotonic_latency = |lat: &mut LatencyPercentiles, p50: u64, p99: u64| {
+        let hi = p99.max(p50);
+        lat.p50_ns = p50;
+        lat.p90_ns = p50 + (hi - p50) / 2;
+        lat.p95_ns = p50 + ((hi - p50) * 3) / 4;
+        lat.p99_ns = hi;
+        lat.p999_ns = hi;
+        lat.max_ns = hi;
+    };
+
+    let write_custom_shard = |out_file: &Path,
+                              run_id: &str,
+                              shard_id: &str,
+                              candidate_id: &str,
+                              knobs: &BTreeMap<String, KnobValue>,
+                              peak_mults: &[f64],
+                              lan_retrans: Option<(u64, u64)>,
+                              exec: &mut SyntheticExecutor| {
+        for scen in ["lan", "cross_region"] {
+            for (pair_idx, &mult) in peak_mults.iter().enumerate() {
+                let order = if pair_idx.is_multiple_of(2) {
+                    AbOrder::Ab
+                } else {
+                    AbOrder::Ba
+                };
+                for regime in [
+                    Regime::Idle,
+                    Regime::Moderate,
+                    Regime::Peak,
+                    Regime::Overload,
+                ] {
+                    let base_req = TrialRequest {
+                        run_id: run_id.to_owned(),
+                        shard_id: shard_id.to_owned(),
+                        candidate_id: BASELINE_CANDIDATE_ID.to_owned(),
+                        is_baseline: true,
+                        scenario_name: scen.to_owned(),
+                        regime,
+                        offered_rps: 5_000.0,
+                        duration: Duration::from_secs(1),
+                        warmup: Duration::from_millis(100),
+                        pair_index: Some(pair_idx),
+                        ab_order: Some(order),
+                        profile: Some(default_base.clone()),
+                        sysctls: BTreeMap::new(),
+                        qdisc: "fq".to_owned(),
+                        expected_connections: DEFAULT_EXPECTED_CONNECTIONS,
+                        sysctls_materialized: true,
+                        knobs: BTreeMap::new(),
+                    };
+                    let mut b_rec = exec.execute_trial(&harness, &base_req).unwrap();
+                    let cand_req = TrialRequest {
+                        candidate_id: candidate_id.to_owned(),
+                        is_baseline: false,
+                        knobs: knobs.clone(),
+                        ..base_req
+                    };
+                    let mut c_rec = exec.execute_trial(&harness, &cand_req).unwrap();
+                    if regime == Regime::Idle || regime == Regime::Moderate {
+                        // Tightly equivalent low-load latencies so TOST passes on pooled pairs.
+                        let b_p99 = b_rec.latency.p99_ns;
+                        let b_p50 = b_rec.latency.p50_ns;
+                        set_monotonic_latency(&mut c_rec.latency, b_p50, b_p99);
+                    } else if regime == Regime::Peak {
+                        let b_p99 = 10_000_000 + (pair_idx as u64) * 5_000;
+                        let c_p99 = ((b_p99 as f64) * mult).round().max(1_000.0) as u64;
+                        set_monotonic_latency(&mut b_rec.latency, b_p99 / 2, b_p99);
+                        set_monotonic_latency(&mut c_rec.latency, c_p99 / 2, c_p99);
+                    }
+                    if scen == "lan"
+                        && regime == Regime::Peak
+                        && let Some((b_ret, c_ret)) = lan_retrans
+                    {
+                        b_rec.server_netns = Some(clean_netns_delta(b_ret, 0));
+                        c_rec.server_netns = Some(clean_netns_delta(c_ret, 0));
+                    }
+                    append_trial_jsonl(out_file, &b_rec).unwrap();
+                    append_trial_jsonl(out_file, &c_rec).unwrap();
+                }
+            }
+        }
+    };
+
+    // 2a. Codex Security P2 (4759445906) — Exact 4+1+1 attacker scenario (Tune):
+    //     shard-0 (attacker) supplies 4 moderate improving pairs (-15%),
+    //     shard-1 (honest) retains 1 MORE-favorable pair (-30%),
+    //     shard-2 (honest) retains 1 slightly improving pair (-5%).
+    //     Pooled n=6 >= 4 and dropping only largest-effect shard-1 leaves 5
+    //     significant pairs, BUT dropping attacker shard-0 leaves honest n=2 < 4!
+    let mut t411_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r14-sec-411-tune".to_owned(),
+            shards: 1,
+            confirm_shards: Some(3),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            min_shards_per_class: 3,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let t411_fit_path = dir.join("t411-fit.json");
+    authorize_synthetic_candidates(
+        &mut t411_plan,
+        &t411_fit_path,
+        &[(&intel, "cand-411", &cand_knobs)],
+    );
+    let t411_dir = dir.join("t411-confirm");
+    fs::create_dir_all(&t411_dir).unwrap();
+    write_custom_shard(
+        &t411_dir.join("confirm-0-X64.jsonl"),
+        &t411_plan.run_id,
+        "shard-0-X64",
+        "cand-411",
+        &cand_knobs,
+        &[0.85, 0.85, 0.85, 0.85],
+        None,
+        &mut neutral_exec,
+    );
+    write_custom_shard(
+        &t411_dir.join("confirm-1-X64.jsonl"),
+        &t411_plan.run_id,
+        "shard-1-X64",
+        "cand-411",
+        &cand_knobs,
+        &[0.70],
+        None,
+        &mut neutral_exec,
+    );
+    write_custom_shard(
+        &t411_dir.join("confirm-2-X64.jsonl"),
+        &t411_plan.run_id,
+        "shard-2-X64",
+        "cand-411",
+        &cand_knobs,
+        &[0.95],
+        None,
+        &mut neutral_exec,
+    );
+    let mut t411_emit = EmitOptions::new(PipelineMode::Tune, "api-r14-411");
+    t411_emit.confirm_dir = Some(t411_dir);
+    t411_emit.fit_path = Some(t411_fit_path);
+    let t411_res = run_emit(&harness, &t411_plan, &t411_emit).unwrap();
+    let t411_cls = &t411_res.report.per_class[&intel_class];
+    assert_eq!(
+        t411_cls.verdict,
+        ClassVerdict::InsufficientCoverage,
+        "4+1+1 shard split MUST report InsufficientCoverage (not adopt) when honest-only pairs (2) < min_pairs (4)"
+    );
+    assert_eq!(
+        t411_cls.valid_pairs, 2,
+        "min_valid_pairs must reflect leave-one-shard-out effective pairs (2), not pooled (6)"
+    );
+    assert_eq!(
+        t411_res
+            .emitted_profile
+            .as_ref()
+            .unwrap()
+            .resolve(&intel)
+            .unwrap()
+            .runtime["main"]
+            .event_interval,
+        None
+    );
+
+    // 2b. Same 4+1+1 shard split in Verify mode -> fails closed (`InsufficientCoverage`).
+    let v411_profile = dir.join("v411-profile.toml");
+    fs::write(&v411_profile, SAMPLE_COMMITTED_PROFILE).unwrap();
+    let v411_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "r14-sec-411-verify".to_owned(),
+            shards: 1,
+            confirm_shards: Some(3),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            profile_path: Some(v411_profile.clone()),
+            min_shards_per_class: 3,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let v411_dir = dir.join("v411-confirm");
+    fs::create_dir_all(&v411_dir).unwrap();
+    for (shard_idx, mults) in [
+        (0usize, [1.0, 1.0, 1.0, 1.0].as_slice()),
+        (1, [1.0].as_slice()),
+        (2, [1.0].as_slice()),
+    ] {
+        write_custom_shard(
+            &v411_dir.join(format!("confirm-{shard_idx}-X64.jsonl")),
+            &v411_plan.run_id,
+            &format!("shard-{shard_idx}-X64"),
+            COMMITTED_CANDIDATE_ID,
+            &BTreeMap::new(),
+            mults,
+            None,
+            &mut neutral_exec,
+        );
+    }
+    let mut v411_emit = EmitOptions::new(PipelineMode::Verify, "api-r14-v411");
+    v411_emit.confirm_dir = Some(v411_dir);
+    v411_emit.profile_path = Some(v411_profile.clone());
+    let v411_res = run_emit(&harness, &v411_plan, &v411_emit).unwrap();
+    assert!(!v411_res.report.overall_passed);
+    assert_eq!(
+        v411_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::InsufficientCoverage,
+        "Verify mode MUST reject 4+1+1 shard split where honest-only pairs (2) < min_pairs (4)"
+    );
+    assert_eq!(v411_res.report.per_class[&intel_class].valid_pairs, 2);
+
+    // 2c. 4+2+2 shard split (Tune) where honest-only n=4 meets min_pairs, shard-1
+    //     (-20%) is MORE favorable than attacker shard-0 (-15%), yet honest-only
+    //     (shard-1 + shard-2) has wide variance crossing zero (not significant).
+    //     Exhaustive leave-EVERY-shard-out drops shard-0 and blocks adoption!
+    let mut t422_plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "r14-sec-422-tune".to_owned(),
+            shards: 1,
+            confirm_shards: Some(3),
+            points: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            min_shards_per_class: 3,
+            top_k: 1,
+            confirm_replicates: 4,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let t422_fit_path = dir.join("t422-fit.json");
+    authorize_synthetic_candidates(
+        &mut t422_plan,
+        &t422_fit_path,
+        &[(&intel, "cand-422", &cand_knobs)],
+    );
+    let t422_dir = dir.join("t422-confirm");
+    fs::create_dir_all(&t422_dir).unwrap();
+    write_custom_shard(
+        &t422_dir.join("confirm-0-X64.jsonl"),
+        &t422_plan.run_id,
+        "shard-0-X64",
+        "cand-422",
+        &cand_knobs,
+        &[0.85, 0.85, 0.85, 0.85],
+        None,
+        &mut neutral_exec,
+    );
+    write_custom_shard(
+        &t422_dir.join("confirm-1-X64.jsonl"),
+        &t422_plan.run_id,
+        "shard-1-X64",
+        "cand-422",
+        &cand_knobs,
+        &[0.75, 0.85],
+        None,
+        &mut neutral_exec,
+    );
+    write_custom_shard(
+        &t422_dir.join("confirm-2-X64.jsonl"),
+        &t422_plan.run_id,
+        "shard-2-X64",
+        "cand-422",
+        &cand_knobs,
+        &[0.85, 1.13],
+        None,
+        &mut neutral_exec,
+    );
+    let mut t422_emit = EmitOptions::new(PipelineMode::Tune, "api-r14-422");
+    t422_emit.confirm_dir = Some(t422_dir);
+    t422_emit.fit_path = Some(t422_fit_path);
+    let t422_res = run_emit(&harness, &t422_plan, &t422_emit).unwrap();
+    let t422_cls = &t422_res.report.per_class[&intel_class];
+    assert_eq!(
+        t422_cls.verdict,
+        ClassVerdict::KeepDefaults,
+        "exhaustive leave-one-shard-out MUST reject adoption when removing attacker shard-0 eliminates statistical significance"
+    );
+    assert_eq!(t422_cls.valid_pairs, 4);
+    assert!(
+        t422_cls
+            .scenarios
+            .iter()
+            .all(|s| !s.peak_p99_significantly_better)
+    );
+
+    // 2d. 3-shard Verify network-health subsidy: shard-0 (attacker) inflates LAN
+    //     baseline retransmits (100 vs 0) while shard-1 is clean (0 vs 0) and
+    //     shard-2 regresses (0 vs 3). Pooled and 2/3 per-shard both pass, yet
+    //     leave-one-shard-out excluding shard-0 catches honest cand=3 > base=0!
+    let vnh_dir = dir.join("vnh-confirm");
+    fs::create_dir_all(&vnh_dir).unwrap();
+    for (shard_idx, retrans) in [(0usize, (100, 0)), (1, (0, 0)), (2, (0, 3))] {
+        write_custom_shard(
+            &vnh_dir.join(format!("confirm-{shard_idx}-X64.jsonl")),
+            &v411_plan.run_id,
+            &format!("shard-{shard_idx}-X64"),
+            COMMITTED_CANDIDATE_ID,
+            &BTreeMap::new(),
+            &[1.0, 1.0, 1.0, 1.0],
+            Some(retrans),
+            &mut neutral_exec,
+        );
+    }
+    let mut vnh_emit = EmitOptions::new(PipelineMode::Verify, "api-r14-vnh");
+    vnh_emit.confirm_dir = Some(vnh_dir);
+    vnh_emit.profile_path = Some(v411_profile);
+    let vnh_res = run_emit(&harness, &v411_plan, &vnh_emit).unwrap();
+    assert!(!vnh_res.report.overall_passed);
+    assert_eq!(
+        vnh_res.report.per_class[&intel_class].verdict,
+        ClassVerdict::Regressed
+    );
+    let nh_failures: Vec<&str> = vnh_res.report.per_class[&intel_class]
+        .scenarios
+        .iter()
+        .flat_map(|s| s.failure_reasons.iter().map(String::as_str))
+        .collect();
+    assert!(
+        nh_failures
+            .iter()
+            .any(|r| r.contains("leave-one-shard-out network health")),
+        "expected leave-one-shard-out network health failure, got: {nh_failures:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);
