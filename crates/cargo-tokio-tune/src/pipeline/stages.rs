@@ -39,8 +39,9 @@ use crate::stats::{
     rank_candidates, read_trials_jsonl,
 };
 use crate::sysctl::{
-    DEFAULT_EXPECTED_CONNECTIONS, DerivedOverrides, HostKernelCaps, K8sVersion, SearchedSysctls,
-    SysctlEmitOptions, SysctlPlan, SysctlTier, VerifiedQdisc, emit_bundle, plan_sysctls,
+    BaselineSysctls, DEFAULT_EXPECTED_CONNECTIONS, DerivedOverrides, HostKernelCaps, K8sVersion,
+    SearchedSysctls, SysctlEmitOptions, SysctlPlan, SysctlTier, VerifiedQdisc, emit_bundle,
+    plan_sysctls, validate_service_name,
 };
 
 // ============================================================================
@@ -52,6 +53,14 @@ use crate::sysctl::{
 pub struct PlanOptions {
     /// Pipeline operating mode (`tune` or `verify`).
     pub mode: PipelineMode,
+    /// Optional pinned service identity (Kubernetes DNS-1123 label, e.g.
+    /// `"api-server"`).
+    ///
+    /// In `verify` mode, required when `<bundle>/sysctl/` contains companion
+    /// files for multiple services, and automatically pinned when a single
+    /// unique service is present so `confirm` and `emit` evaluate the same
+    /// service bundle.
+    pub service: Option<String>,
     /// Unique run identifier stamped on `plan.json` and all trial records.
     pub run_id: String,
     /// Number of fan-out shards (`explore` shards in `tune` mode, `confirm`
@@ -84,6 +93,7 @@ impl Default for PlanOptions {
     fn default() -> Self {
         Self {
             mode: PipelineMode::Verify,
+            service: None,
             run_id: "local-run".to_owned(),
             shards: 6,
             confirm_shards: None,
@@ -111,6 +121,9 @@ pub fn build_plan(
 ) -> Result<PlanManifest, PipelineError> {
     harness.validate()?;
     validate_safe_identifier("run_id", &opts.run_id)?;
+    if let Some(ref svc) = opts.service {
+        validate_service_name(svc)?;
+    }
     if opts.shards == 0 {
         return Err(PipelineError::InvalidInput {
             field: "shards".to_owned(),
@@ -189,7 +202,8 @@ pub fn build_plan(
                         .to_owned(),
                 });
             };
-            let committed_sysctl_sha256 = collect_committed_sysctl_hashes(committed_path)?;
+            let (pinned_service, committed_sysctl_sha256) =
+                collect_committed_sysctl_hashes(committed_path, opts.service.as_deref())?;
             let confirm_shard_count = opts.confirm_shards.unwrap_or(opts.shards);
             if confirm_shard_count == 0 {
                 return Err(PipelineError::InvalidInput {
@@ -207,6 +221,7 @@ pub fn build_plan(
                 schema_version: PIPELINE_SCHEMA_VERSION,
                 run_id: opts.run_id.clone(),
                 mode: PipelineMode::Verify,
+                service: pinned_service,
                 seed: 0,
                 scenarios,
                 runners,
@@ -271,6 +286,7 @@ pub fn build_plan(
                 schema_version: PIPELINE_SCHEMA_VERSION,
                 run_id: opts.run_id.clone(),
                 mode: PipelineMode::Tune,
+                service: opts.service.clone(),
                 seed: opts.seed,
                 scenarios,
                 runners,
@@ -532,6 +548,7 @@ pub fn run_explore<E: TrialExecutor>(
                 sysctls: BTreeMap::new(),
                 qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
                 expected_connections: plan.expected_connections,
+                sysctls_materialized: true,
                 knobs: BTreeMap::new(),
             };
             let rec = executor.execute_trial(harness, &req)?;
@@ -569,6 +586,7 @@ pub fn run_explore<E: TrialExecutor>(
                     sysctls: effective_sysctls.clone(),
                     qdisc: qdisc.clone(),
                     expected_connections: plan.expected_connections,
+                    sysctls_materialized: true,
                     knobs: cand.knobs.clone(),
                 };
                 let rec = executor.execute_trial(harness, &req)?;
@@ -645,6 +663,7 @@ fn calibrate_or_use_fixed_knee<E: TrialExecutor>(
             sysctls: BTreeMap::new(),
             qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
             expected_connections: plan.expected_connections,
+            sysctls_materialized: true,
             knobs: BTreeMap::new(),
         };
         let rec = executor.execute_trial(harness, &req).map_err(|e| {
@@ -740,14 +759,21 @@ fn load_and_verify_committed_profile(
     Ok((path.to_path_buf(), Profile::from_toml_str(&text)?))
 }
 
-/// Searched sysctls and optional endpoint qdisc loaded from a committed bundle's
+/// Committed sysctls (Tier-1 derived overrides, Tier-2 searched sysctls + qdisc,
+/// and Tier-3 baseline sysctls) loaded from a bundle's
 /// `sysctl/99-<svc>[.<host_class>].conf` companion file during `verify` mode
 /// (§7.1, §9.6).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommittedSearchedSysctls {
     /// Selected companion filename (`99-<svc>.<host_class>.conf` or `99-<svc>.conf`).
     pub source_file: Option<String>,
-    /// Searched sysctls to apply during verification trials (excluding `net.core.default_qdisc`).
+    /// Committed Tier-1 derived overrides present in the companion `.conf`.
+    pub derived_overrides: DerivedOverrides,
+    /// Committed Tier-3 baseline sysctls present in the companion `.conf`
+    /// (defaults to [`BaselineSysctls::default()`] when no companion `.conf` exists).
+    pub baseline: BaselineSysctls,
+    /// All committed non-qdisc sysctls (`derived` + `baseline` + `searched`)
+    /// parsed from the companion `.conf` (excluding `net.core.default_qdisc`).
     pub trial_sysctls: BTreeMap<String, String>,
     /// Optional explicit endpoint qdisc extracted from `net.core.default_qdisc`.
     pub qdisc: Option<String>,
@@ -865,21 +891,81 @@ fn read_committed_sysctl_companions(
     Ok(files)
 }
 
+fn parse_sysctl_companion_filename(name: &str) -> Option<(&str, Option<&str>)> {
+    let stem = name.strip_prefix("99-")?.strip_suffix(".conf")?;
+    // Service names are Kubernetes DNS-1123 labels (`[a-z0-9-]`, never containing `.`),
+    // so splitting the `99-<stem>.conf` stem on the first `.` cleanly separates
+    // base `99-<svc>.conf` from class-specific `99-<svc>.<host_class>.conf`.
+    let (svc, cls) = match stem.split_once('.') {
+        Some((svc, cls)) if !svc.is_empty() && !cls.is_empty() => (svc, Some(cls)),
+        Some(_) => return None,
+        None if !stem.is_empty() => (stem, None),
+        None => return None,
+    };
+    validate_service_name(svc).ok()?;
+    Some((svc, cls))
+}
+
 fn collect_committed_sysctl_hashes(
     profile_path: &Path,
-) -> Result<BTreeMap<String, String>, PipelineError> {
+    explicit_service: Option<&str>,
+) -> Result<(Option<String>, BTreeMap<String, String>), PipelineError> {
     let files = read_committed_sysctl_companions(profile_path)?;
+    let mut all_services: BTreeSet<&str> = BTreeSet::new();
+    for name in files.keys() {
+        if let Some((svc, _)) = parse_sysctl_companion_filename(name) {
+            all_services.insert(svc);
+        }
+    }
+
+    let pinned_service: Option<String> = if let Some(svc) = explicit_service {
+        validate_service_name(svc)?;
+        Some(svc.to_owned())
+    } else {
+        match all_services.len() {
+            0 => None,
+            1 => {
+                let only = *all_services.iter().next().expect("single service");
+                Some(only.to_owned())
+            }
+            _ => {
+                let svcs: Vec<&str> = all_services.into_iter().collect();
+                let names: Vec<&str> = files.keys().map(String::as_str).collect();
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "ambiguous committed sysctl companion files for multiple services ({}) next to `{}` ({}); pass `--service <name>` to `plan` to pin one service identity",
+                        svcs.join(", "),
+                        profile_path.display(),
+                        names.join(", "),
+                    ),
+                });
+            }
+        }
+    };
+
     let mut hashes = BTreeMap::new();
     for (name, bytes) in files {
-        let text = String::from_utf8(bytes.clone()).map_err(|e| PipelineError::InvalidInput {
-            field: "sysctl".to_owned(),
-            reason: format!("committed sysctl companion `{name}` is not valid UTF-8: {e}"),
-        })?;
-        // Validate every companion file upfront so malformed searched sysctls fail fast during `plan`.
-        let _ = parse_searched_sysctl_conf_str(&name, &text)?;
+        let belongs_to_pinned = match (
+            pinned_service.as_deref(),
+            parse_sysctl_companion_filename(&name),
+        ) {
+            (Some(pinned), Some((svc, _))) => svc == pinned,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if belongs_to_pinned {
+            let text =
+                String::from_utf8(bytes.clone()).map_err(|e| PipelineError::InvalidInput {
+                    field: "sysctl".to_owned(),
+                    reason: format!("committed sysctl companion `{name}` is not valid UTF-8: {e}"),
+                })?;
+            // Validate every pinned-service companion upfront so malformed
+            // derived/searched/baseline sysctls fail fast during `plan`.
+            let _ = parse_searched_sysctl_conf_str(&name, &text)?;
+        }
         hashes.insert(name, sha256_hex(&bytes));
     }
-    Ok(hashes)
+    Ok((pinned_service, hashes))
 }
 
 fn verify_and_read_committed_sysctl_files(
@@ -936,66 +1022,51 @@ fn select_committed_searched_sysctls(
         return Ok(CommittedSearchedSysctls::default());
     }
 
-    // Service names are Kubernetes DNS-1123 labels (`[a-z0-9-]`, never containing `.`),
-    // so splitting the `99-<stem>.conf` stem on the first `.` cleanly separates
-    // base `99-<svc>.conf` from class-specific `99-<svc>.<host_class>.conf`.
-    let mut class_matches: Vec<(&str, &str, &[u8])> = Vec::new();
-    let mut base_matches: Vec<(&str, &str, &[u8])> = Vec::new();
+    // Step 1: Select the service identity FIRST so another service's
+    // class-specific companion can never shadow the target service's base file.
+    let mut all_services: BTreeSet<&str> = BTreeSet::new();
+    let mut parsed_files: Vec<(&str, Option<&str>, &str, &[u8])> = Vec::new();
     for (name, bytes) in files {
-        let Some(stem) = name
-            .strip_prefix("99-")
-            .and_then(|s| s.strip_suffix(".conf"))
-        else {
+        let Some((svc, cls)) = parse_sysctl_companion_filename(name) else {
             continue;
         };
-        match stem.split_once('.') {
-            Some((svc, cls)) if cls == host_class => {
-                class_matches.push((svc, name.as_str(), bytes.as_slice()));
-            }
-            Some(_) => {}
-            None => {
-                base_matches.push((stem, name.as_str(), bytes.as_slice()));
-            }
-        }
+        all_services.insert(svc);
+        parsed_files.push((svc, cls, name.as_str(), bytes.as_slice()));
     }
 
-    fn select_unique_companion<'a>(
-        profile_path: &Path,
-        preferred_service: Option<&str>,
-        candidates: &[(&'a str, &'a str, &'a [u8])],
-        kind: &str,
-    ) -> Result<Option<(&'a str, &'a [u8])>, PipelineError> {
-        match candidates {
-            [] => Ok(None),
-            [(_, name, bytes)] => Ok(Some((*name, *bytes))),
-            many => {
-                if let Some(pref) = preferred_service
-                    && let Some((_, name, bytes)) = many.iter().find(|(svc, _, _)| *svc == pref)
-                {
-                    return Ok(Some((*name, *bytes)));
-                }
-                let names: Vec<&str> = many.iter().map(|(_, n, _)| *n).collect();
-                Err(PipelineError::Integrity {
-                    reason: format!(
-                        "ambiguous committed {kind} sysctl companion files next to `{}`: {}",
-                        profile_path.display(),
-                        names.join(", ")
-                    ),
-                })
-            }
-        }
-    }
-
-    let selected = if let Some(hit) = select_unique_companion(
-        profile_path,
-        preferred_service,
-        &class_matches,
-        &format!("class `{host_class}`"),
-    )? {
-        Some(hit)
+    let target_service: &str = if let Some(pref) = preferred_service {
+        pref
     } else {
-        select_unique_companion(profile_path, preferred_service, &base_matches, "base")?
+        match all_services.len() {
+            0 => return Ok(CommittedSearchedSysctls::default()),
+            1 => all_services.iter().next().expect("single service"),
+            _ => {
+                let svcs: Vec<&str> = all_services.into_iter().collect();
+                let names: Vec<&str> = parsed_files.iter().map(|(_, _, n, _)| *n).collect();
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "ambiguous committed sysctl companion files for multiple services ({}) next to `{}` ({}); pin a single `--service` during `plan`",
+                        svcs.join(", "),
+                        profile_path.display(),
+                        names.join(", "),
+                    ),
+                });
+            }
+        }
     };
+
+    // Step 2: Within `target_service` ONLY, look for its class-specific
+    // companion `99-<svc>.<host_class>.conf`, then its base companion
+    // `99-<svc>.conf`. Never select another service's companion files.
+    let selected = parsed_files
+        .iter()
+        .find(|(svc, cls, _, _)| *svc == target_service && *cls == Some(host_class))
+        .or_else(|| {
+            parsed_files
+                .iter()
+                .find(|(svc, cls, _, _)| *svc == target_service && cls.is_none())
+        })
+        .map(|(_, _, name, bytes)| (*name, *bytes));
 
     let Some((name, bytes)) = selected else {
         return Ok(CommittedSearchedSysctls::default());
@@ -1028,9 +1099,124 @@ pub fn load_committed_searched_sysctls(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SysctlConfSection {
     Unspecified,
+    Derived,
     Searched,
     Baseline,
     Other,
+}
+
+fn empty_baseline_sysctls() -> BaselineSysctls {
+    BaselineSysctls {
+        somaxconn: None,
+        tcp_max_syn_backlog: None,
+        ip_local_port_range: None,
+        tcp_fastopen: None,
+        tcp_mtu_probing: None,
+        netdev_max_backlog: None,
+    }
+}
+
+fn parse_conf_positive_u64(
+    key: &str,
+    val: &str,
+    source_name: &str,
+    line_no: usize,
+) -> Result<u64, PipelineError> {
+    let parsed: u64 = val.parse().map_err(|_| PipelineError::InvalidInput {
+        field: format!("sysctl.{key}"),
+        reason: format!(
+            "expected positive u64 integer for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+        ),
+    })?;
+    if parsed == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!("`{key}` in `{source_name}:{line_no}` must be >= 1"),
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_conf_positive_u32(
+    key: &str,
+    val: &str,
+    source_name: &str,
+    line_no: usize,
+) -> Result<u32, PipelineError> {
+    let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
+        field: format!("sysctl.{key}"),
+        reason: format!(
+            "expected positive u32 integer for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+        ),
+    })?;
+    if parsed == 0 {
+        return Err(PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!("`{key}` in `{source_name}:{line_no}` must be >= 1"),
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_conf_u64_triple(
+    key: &str,
+    val: &str,
+    source_name: &str,
+    line_no: usize,
+) -> Result<[u64; 3], PipelineError> {
+    let Some([a, b, c]) = parse_u64_triple(val) else {
+        return Err(PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!(
+                "expected 3 space-separated u64 values for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+            ),
+        });
+    };
+    if a == 0 || !(a <= b && b <= c) {
+        return Err(PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!(
+                "`{key}` in `{source_name}:{line_no}` requires 0 < min <= default/pressure <= max, got `{val}`"
+            ),
+        });
+    }
+    Ok([a, b, c])
+}
+
+fn parse_conf_port_range(
+    key: &str,
+    val: &str,
+    source_name: &str,
+    line_no: usize,
+) -> Result<(u16, u16), PipelineError> {
+    let mut parts = val.split_whitespace();
+    let low = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!(
+                "expected `<low> <high>` u16 port range for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+            ),
+        })?;
+    let high = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!(
+                "expected `<low> <high>` u16 port range for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+            ),
+        })?;
+    if parts.next().is_some() || low < 1024 || low >= high {
+        return Err(PipelineError::InvalidInput {
+            field: format!("sysctl.{key}"),
+            reason: format!(
+                "`{key}` in `{source_name}:{line_no}` requires 1024 <= low < high, got `{val}`"
+            ),
+        });
+    }
+    Ok((low, high))
 }
 
 fn parse_searched_sysctl_conf_str(
@@ -1041,13 +1227,21 @@ fn parse_searched_sysctl_conf_str(
     let mut seen_keys = BTreeSet::new();
     let mut out = CommittedSearchedSysctls {
         source_file: Some(source_name.to_owned()),
-        ..CommittedSearchedSysctls::default()
+        derived_overrides: DerivedOverrides::default(),
+        baseline: empty_baseline_sysctls(),
+        trial_sysctls: BTreeMap::new(),
+        qdisc: None,
+        searched: SearchedSysctls::default(),
     };
 
     for (line_idx, raw_line) in text.lines().enumerate() {
         let line_no = line_idx + 1;
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("# --- derived") && trimmed.ends_with(" ---") {
+            section = SysctlConfSection::Derived;
             continue;
         }
         if trimmed == "# --- searched ---" {
@@ -1076,35 +1270,86 @@ fn parse_searched_sysctl_conf_str(
         let key = raw_key.trim();
         let val = raw_val.trim();
 
-        match section {
-            SysctlConfSection::Baseline | SysctlConfSection::Other => continue,
-            SysctlConfSection::Unspecified => {
-                if !ALLOWED_SEARCHED_SYSCTLS.contains(&key) {
-                    continue;
-                }
-            }
-            SysctlConfSection::Searched => {
-                if !ALLOWED_SEARCHED_SYSCTLS.contains(&key) {
-                    return Err(PipelineError::InvalidInput {
-                        field: format!("sysctl.{key}"),
-                        reason: format!(
-                            "searched sysctl `{key}` in `{source_name}:{line_no}` is not in the searchable networking sysctl allowlist ({})",
-                            ALLOWED_SEARCHED_SYSCTLS.join(", ")
-                        ),
-                    });
-                }
-            }
+        if section == SysctlConfSection::Other {
+            return Err(PipelineError::InvalidInput {
+                field: format!("sysctl.{key}"),
+                reason: format!(
+                    "unexpected sysctl entry `{key}` outside derived/searched/baseline sections in `{source_name}:{line_no}`"
+                ),
+            });
         }
 
         if !seen_keys.insert(key.to_owned()) {
             return Err(PipelineError::InvalidInput {
                 field: format!("sysctl.{key}"),
-                reason: format!("duplicate searched sysctl `{key}` in `{source_name}:{line_no}`"),
+                reason: format!("duplicate sysctl `{key}` in `{source_name}:{line_no}`"),
             });
         }
 
+        let ensure_section = |allowed: &[SysctlConfSection]| -> Result<(), PipelineError> {
+            if allowed.contains(&section) {
+                Ok(())
+            } else {
+                Err(PipelineError::InvalidInput {
+                    field: format!("sysctl.{key}"),
+                    reason: format!(
+                        "sysctl `{key}` in `{source_name}:{line_no}` does not belong in section `{section:?}`"
+                    ),
+                })
+            }
+        };
+
         match key {
+            // ---------------- Tier 1: Derived ----------------
+            "net.core.rmem_max" => {
+                ensure_section(&[SysctlConfSection::Derived, SysctlConfSection::Unspecified])?;
+                let parsed = parse_conf_positive_u64(key, val, source_name, line_no)?;
+                out.derived_overrides.rmem_max = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.core.wmem_max" => {
+                ensure_section(&[SysctlConfSection::Derived, SysctlConfSection::Unspecified])?;
+                let parsed = parse_conf_positive_u64(key, val, source_name, line_no)?;
+                out.derived_overrides.wmem_max = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.core.optmem_max" => {
+                ensure_section(&[SysctlConfSection::Derived, SysctlConfSection::Unspecified])?;
+                let parsed = parse_conf_positive_u64(key, val, source_name, line_no)?;
+                out.derived_overrides.optmem_max = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.ipv4.tcp_rmem" => {
+                ensure_section(&[SysctlConfSection::Derived, SysctlConfSection::Unspecified])?;
+                let triple = parse_conf_u64_triple(key, val, source_name, line_no)?;
+                out.derived_overrides.tcp_rmem = Some(triple);
+                out.trial_sysctls.insert(
+                    key.to_owned(),
+                    format!("{} {} {}", triple[0], triple[1], triple[2]),
+                );
+            }
+            "net.ipv4.tcp_wmem" => {
+                ensure_section(&[SysctlConfSection::Derived, SysctlConfSection::Unspecified])?;
+                let triple = parse_conf_u64_triple(key, val, source_name, line_no)?;
+                out.derived_overrides.tcp_wmem = Some(triple);
+                out.trial_sysctls.insert(
+                    key.to_owned(),
+                    format!("{} {} {}", triple[0], triple[1], triple[2]),
+                );
+            }
+            "net.ipv4.udp_mem" => {
+                ensure_section(&[SysctlConfSection::Derived, SysctlConfSection::Unspecified])?;
+                let triple = parse_conf_u64_triple(key, val, source_name, line_no)?;
+                out.derived_overrides.udp_mem = Some(triple);
+                out.trial_sysctls.insert(
+                    key.to_owned(),
+                    format!("{} {} {}", triple[0], triple[1], triple[2]),
+                );
+            }
+
+            // ---------------- Tier 2: Searched ----------------
             "net.core.default_qdisc" => {
+                ensure_section(&[SysctlConfSection::Searched, SysctlConfSection::Unspecified])?;
                 validate_qdisc_name(val)?;
                 out.qdisc = Some(val.to_owned());
                 out.searched.default_qdisc = Some(VerifiedQdisc {
@@ -1114,6 +1359,7 @@ fn parse_searched_sysctl_conf_str(
                 });
             }
             "net.ipv4.tcp_congestion_control" => {
+                ensure_section(&[SysctlConfSection::Searched, SysctlConfSection::Unspecified])?;
                 if val.is_empty()
                     || val.len() > 32
                     || !val
@@ -1131,6 +1377,7 @@ fn parse_searched_sysctl_conf_str(
                 out.trial_sysctls.insert(key.to_owned(), val.to_owned());
             }
             "net.ipv4.tcp_notsent_lowat" => {
+                ensure_section(&[SysctlConfSection::Searched, SysctlConfSection::Unspecified])?;
                 let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
                     field: format!("sysctl.{key}"),
                     reason: format!(
@@ -1141,16 +1388,19 @@ fn parse_searched_sysctl_conf_str(
                 out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
             }
             "net.ipv4.tcp_slow_start_after_idle" => {
+                ensure_section(&[SysctlConfSection::Searched, SysctlConfSection::Unspecified])?;
                 let parsed = parse_conf_u8_flag(key, val, source_name, line_no)?;
                 out.searched.tcp_slow_start_after_idle = Some(parsed);
                 out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
             }
             "net.ipv4.tcp_autocorking" => {
+                ensure_section(&[SysctlConfSection::Searched, SysctlConfSection::Unspecified])?;
                 let parsed = parse_conf_u8_flag(key, val, source_name, line_no)?;
                 out.searched.tcp_autocorking = Some(parsed);
                 out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
             }
             "net.core.busy_poll" => {
+                ensure_section(&[SysctlConfSection::Searched, SysctlConfSection::Unspecified])?;
                 let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
                     field: format!("sysctl.{key}"),
                     reason: format!(
@@ -1161,6 +1411,7 @@ fn parse_searched_sysctl_conf_str(
                 out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
             }
             "net.core.busy_read" => {
+                ensure_section(&[SysctlConfSection::Searched, SysctlConfSection::Unspecified])?;
                 let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
                     field: format!("sysctl.{key}"),
                     reason: format!(
@@ -1171,42 +1422,82 @@ fn parse_searched_sysctl_conf_str(
                 out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
             }
             "net.core.netdev_max_backlog" => {
-                let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
-                    field: format!("sysctl.{key}"),
-                    reason: format!(
-                        "expected positive u32 integer for `{key}` in `{source_name}:{line_no}`, got `{val}`"
-                    ),
-                })?;
-                if parsed == 0 {
-                    return Err(PipelineError::InvalidInput {
-                        field: format!("sysctl.{key}"),
-                        reason: format!("`{key}` in `{source_name}:{line_no}` must be >= 1"),
-                    });
+                ensure_section(&[
+                    SysctlConfSection::Searched,
+                    SysctlConfSection::Baseline,
+                    SysctlConfSection::Unspecified,
+                ])?;
+                let parsed = parse_conf_positive_u32(key, val, source_name, line_no)?;
+                if section == SysctlConfSection::Baseline {
+                    out.baseline.netdev_max_backlog = Some(parsed);
+                } else {
+                    out.searched.netdev_max_backlog = Some(parsed);
                 }
-                out.searched.netdev_max_backlog = Some(parsed);
                 out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
             }
             "net.core.netdev_budget" => {
+                ensure_section(&[SysctlConfSection::Searched, SysctlConfSection::Unspecified])?;
+                let parsed = parse_conf_positive_u32(key, val, source_name, line_no)?;
+                out.searched.netdev_budget = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+
+            // ---------------- Tier 3: Baseline ----------------
+            "net.core.somaxconn" => {
+                ensure_section(&[SysctlConfSection::Baseline, SysctlConfSection::Unspecified])?;
+                let parsed = parse_conf_positive_u32(key, val, source_name, line_no)?;
+                out.baseline.somaxconn = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.ipv4.tcp_max_syn_backlog" => {
+                ensure_section(&[SysctlConfSection::Baseline, SysctlConfSection::Unspecified])?;
+                let parsed = parse_conf_positive_u32(key, val, source_name, line_no)?;
+                out.baseline.tcp_max_syn_backlog = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.ipv4.ip_local_port_range" => {
+                ensure_section(&[SysctlConfSection::Baseline, SysctlConfSection::Unspecified])?;
+                let (low, high) = parse_conf_port_range(key, val, source_name, line_no)?;
+                out.baseline.ip_local_port_range = Some((low, high));
+                out.trial_sysctls
+                    .insert(key.to_owned(), format!("{low} {high}"));
+            }
+            "net.ipv4.tcp_fastopen" => {
+                ensure_section(&[SysctlConfSection::Baseline, SysctlConfSection::Unspecified])?;
                 let parsed: u32 = val.parse().map_err(|_| PipelineError::InvalidInput {
                     field: format!("sysctl.{key}"),
                     reason: format!(
-                        "expected positive u32 integer for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+                        "expected u32 integer for `{key}` in `{source_name}:{line_no}`, got `{val}`"
                     ),
                 })?;
-                if parsed == 0 {
+                out.baseline.tcp_fastopen = Some(parsed);
+                out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
+            }
+            "net.ipv4.tcp_mtu_probing" => {
+                ensure_section(&[SysctlConfSection::Baseline, SysctlConfSection::Unspecified])?;
+                let parsed: u8 = val.parse().map_err(|_| PipelineError::InvalidInput {
+                    field: format!("sysctl.{key}"),
+                    reason: format!(
+                        "expected 0, 1, or 2 for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+                    ),
+                })?;
+                if parsed > 2 {
                     return Err(PipelineError::InvalidInput {
                         field: format!("sysctl.{key}"),
-                        reason: format!("`{key}` in `{source_name}:{line_no}` must be >= 1"),
+                        reason: format!(
+                            "expected 0, 1, or 2 for `{key}` in `{source_name}:{line_no}`, got `{val}`"
+                        ),
                     });
                 }
-                out.searched.netdev_budget = Some(parsed);
+                out.baseline.tcp_mtu_probing = Some(parsed);
                 out.trial_sysctls.insert(key.to_owned(), parsed.to_string());
             }
             other => {
                 return Err(PipelineError::InvalidInput {
                     field: format!("sysctl.{other}"),
                     reason: format!(
-                        "unsupported searched sysctl `{other}` in `{source_name}:{line_no}`"
+                        "sysctl `{other}` in `{source_name}:{line_no}` is not in the supported tokio-tune networking sysctl allowlist (searched: {})",
+                        ALLOWED_SEARCHED_SYSCTLS.join(", ")
                     ),
                 });
             }
@@ -1951,14 +2242,16 @@ pub fn run_confirm<E: TrialExecutor>(
             let committed_searched = load_committed_searched_sysctls(
                 &committed_path,
                 &host_class,
-                None,
+                plan.service.as_deref(),
                 &plan.committed_sysctl_sha256,
             )?;
-            let committed_sysctls = derive_trial_sysctls_for_profile(
+            let committed_sysctls = derive_trial_sysctls_with_options(
                 &committed,
                 &host_fp,
                 host_page_size,
                 plan.expected_connections,
+                committed_searched.derived_overrides.clone(),
+                committed_searched.baseline.clone(),
                 &committed_searched.trial_sysctls,
             )?;
             let committed_qdisc = committed_searched
@@ -2102,6 +2395,7 @@ pub fn run_confirm<E: TrialExecutor>(
                         sysctls: BTreeMap::new(),
                         qdisc: DEFAULT_ENDPOINT_QDISC.to_owned(),
                         expected_connections: plan.expected_connections,
+                        sysctls_materialized: true,
                         knobs: BTreeMap::new(),
                     };
                     let cand_req = TrialRequest {
@@ -2120,6 +2414,7 @@ pub fn run_confirm<E: TrialExecutor>(
                         sysctls: cand.sysctls.clone(),
                         qdisc: cand.qdisc.clone(),
                         expected_connections: plan.expected_connections,
+                        sysctls_materialized: true,
                         knobs: cand.knobs.clone(),
                     };
                     match ab_order {
@@ -2188,6 +2483,7 @@ pub fn run_confirm<E: TrialExecutor>(
                                         cand.qdisc.clone()
                                     },
                                     expected_connections: plan.expected_connections,
+                                    sysctls_materialized: true,
                                     knobs: if is_base {
                                         BTreeMap::new()
                                     } else {
@@ -2348,6 +2644,7 @@ struct PairedCandidateEvaluation {
     scenarios: Vec<ScenarioEmitSummary>,
     ranking_scores: Vec<CandidateScenarioScore>,
     failure_reasons: Vec<String>,
+    notes: Vec<String>,
 }
 
 /// Execute the `emit` stage:
@@ -2369,6 +2666,17 @@ pub fn run_emit(
     harness.validate()?;
     plan.validate()?;
     validate_safe_identifier("service", &opts.service)?;
+    if let Some(ref pinned_service) = plan.service
+        && opts.service != *pinned_service
+    {
+        return Err(PipelineError::InvalidInput {
+            field: "service".to_owned(),
+            reason: format!(
+                "emit service `{}` does not match plan.json pinned service `{pinned_service}`; confirm and emit must evaluate the same service bundle",
+                opts.service
+            ),
+        });
+    }
     if opts.mode != plan.mode {
         return Err(PipelineError::ModeViolation {
             reason: format!(
@@ -2570,8 +2878,12 @@ pub fn run_emit(
                     committed_recs,
                 )?;
 
-                // Load committed class-specific (or base) searched sysctls and run
-                // §7.2 sysctl coherence checks on the committed profile for this class.
+                for note in &eval.notes {
+                    notes.push(format!("{host_class}: {note}"));
+                }
+
+                // Load committed class-specific (or base) companion sysctls (derived,
+                // searched, baseline) and run §7.2 coherence checks for this class.
                 let (committed_path, sysctl_files) = verified_committed_sysctls
                     .as_ref()
                     .expect("verify mode loads committed sysctl companions");
@@ -2579,7 +2891,7 @@ pub fn run_emit(
                     committed_path,
                     sysctl_files,
                     host_class,
-                    Some(&opts.service),
+                    plan.service.as_deref(),
                 )?;
                 committed_searched.searched.cpu_guard_passed = Some(eval.idle_cpu_guard_passed);
                 let (coh_errors, coh_warnings, _) = check_profile_coherence(
@@ -2587,6 +2899,8 @@ pub fn run_emit(
                     &representative_fp,
                     opts,
                     expected_connections,
+                    committed_searched.derived_overrides,
+                    committed_searched.baseline,
                     committed_searched.searched,
                 )?;
 
@@ -2705,6 +3019,9 @@ pub fn run_emit(
                         &baseline_index,
                         cand_recs,
                     )?;
+                    for note in &eval.notes {
+                        notes.push(format!("{host_class}: {note}"));
+                    }
                     let has_knee_all = eval
                         .ranking_scores
                         .iter()
@@ -2981,6 +3298,8 @@ pub fn run_emit(
                     &cls_report.host_fingerprint,
                     opts,
                     expected_connections,
+                    DerivedOverrides::default(),
+                    BaselineSysctls::default(),
                     cls_searched,
                 )?;
                 merge_derived_max(&mut merged_derived, &cls_plan);
@@ -3442,6 +3761,8 @@ fn evaluate_paired_candidate(
     let mut min_valid_pairs = usize::MAX;
     let mut complete_shards: Option<BTreeSet<String>> = None;
     let mut overall_failures = Vec::new();
+    let mut eval_notes = Vec::new();
+    let required_pairs = harness.objective.min_pairs.max(2);
 
     for scen in required_scenarios {
         let is_lan = scenario_lan_map
@@ -3669,7 +3990,7 @@ fn evaluate_paired_candidate(
             });
         }
 
-        // Peak p99 paired CI evaluation.
+        // Peak p99 paired CI evaluation (statistical significance requires `required_pairs`).
         let peak_pairs = cand_by_sr
             .get(&(scen.as_str(), Regime::Peak))
             .map(Vec::as_slice)
@@ -3688,12 +4009,13 @@ fn evaluate_paired_candidate(
                 })
                 .collect();
             let summary = PairedSummary::from_samples(&samples, harness.objective.alpha)?;
+            let enough_pairs = peak_pairs.len() >= required_pairs;
             (
                 Some(summary.mean_baseline),
                 Some(summary.mean_candidate),
                 Some(summary.relative_change),
-                summary.significantly_lower(),
-                summary.significantly_higher(),
+                enough_pairs && summary.significantly_lower(),
+                enough_pairs && summary.significantly_higher(),
             )
         } else {
             (None, None, None, false, false)
@@ -3712,12 +4034,16 @@ fn evaluate_paired_candidate(
         // Optional paired knee evaluation (`Regime::Knee`), comparing the
         // selected passing probe's offered rate (`offered_rps`, which equals
         // the calibrated sustainable knee) while keeping its authentic measured
-        // `goodput_rps`, latency, error_rate, and counters intact.
+        // `goodput_rps`, latency, error_rate, and counters intact. Requires the
+        // full configured `harness.objective.min_pairs` before using knee
+        // evidence for adoption, ranking, or regression gating.
         let knee_pairs = cand_by_sr
             .get(&(scen.as_str(), Regime::Knee))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (base_knee, cand_knee, knee_rel, knee_better, knee_worse) = if knee_pairs.len() >= 2 {
+        let (base_knee, cand_knee, knee_rel, knee_better, knee_worse) = if knee_pairs.len()
+            >= required_pairs
+        {
             let samples: Vec<PairedSample> = knee_pairs
                 .iter()
                 .enumerate()
@@ -3739,6 +4065,12 @@ fn evaluate_paired_candidate(
                 summary.significantly_lower(),
             )
         } else {
+            if !knee_pairs.is_empty() {
+                eval_notes.push(format!(
+                        "ignored undersampled knee evidence for `{candidate_id}` in `{scen}` ({} < {required_pairs} required pairs)",
+                        knee_pairs.len()
+                    ));
+            }
             (None, None, None, false, false)
         };
         if knee_worse {
@@ -3805,6 +4137,7 @@ fn evaluate_paired_candidate(
         scenarios,
         ranking_scores,
         failure_reasons: overall_failures,
+        notes: eval_notes,
     })
 }
 
@@ -3839,16 +4172,21 @@ fn build_sysctl_emit_options(
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_profile_coherence(
     profile: &Profile,
     fp: &HostFingerprint,
     opts: &EmitOptions,
     expected_connections: u64,
+    derived_overrides: DerivedOverrides,
+    baseline: BaselineSysctls,
     searched: SearchedSysctls,
 ) -> Result<(Vec<String>, Vec<String>, SysctlPlan), PipelineError> {
     let resolved = resolve_profile_for_emit(profile, fp, opts)?;
-    let s_opts =
+    let mut s_opts =
         build_sysctl_emit_options(opts, expected_connections, searched, vec![fp.class_id()]);
+    s_opts.derived_overrides = derived_overrides;
+    s_opts.baseline = baseline;
     let sysctl_plan = plan_sysctls(&resolved, &s_opts)?;
     let errors: Vec<String> = sysctl_plan
         .coherence
@@ -4127,19 +4465,43 @@ fn collect_jsonl_inputs(
 
 /// Derive the Tier-1 kernel buffer sysctl ceilings (`net.core.rmem_max`,
 /// `net.core.wmem_max`, `net.ipv4.tcp_rmem`, `net.ipv4.tcp_wmem`,
-/// `net.ipv4.udp_mem`, `net.core.optmem_max`) required by `profile` on `host_fp`
-/// via [`plan_sysctls`], overlaid with any candidate `searched_sysctls`.
+/// `net.ipv4.udp_mem`, `net.core.optmem_max`) and Tier-3 curated baseline
+/// sysctls (`net.core.somaxconn`, `net.ipv4.tcp_max_syn_backlog`,
+/// `net.ipv4.ip_local_port_range`, `net.ipv4.tcp_fastopen`,
+/// `net.ipv4.tcp_mtu_probing`, `net.core.netdev_max_backlog`) emitted for
+/// `profile` on `host_fp` via [`plan_sysctls`], overlaid with any candidate
+/// `searched_sysctls`.
 ///
-/// Applying these ceilings transactionally before measuring candidate or
-/// committed profiles prevents the kernel from silently clamping requested
-/// socket buffers during tuning/confirmation while `emit` later publishes
-/// larger derived ceilings (§7.1, §8).
+/// Applying these derived and baseline settings transactionally alongside
+/// searched sysctls ensures `explore`, `confirm`, and `verify` measure the
+/// exact kernel configuration that `emit` publishes in `sysctl/99-<svc>.conf`
+/// (§7.1, §8).
 pub fn derive_trial_sysctls_for_profile(
     profile: &Profile,
     host_fp: &HostFingerprint,
     page_size_bytes: Option<u64>,
     expected_connections: u64,
     searched_sysctls: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, PipelineError> {
+    derive_trial_sysctls_with_options(
+        profile,
+        host_fp,
+        page_size_bytes,
+        expected_connections,
+        DerivedOverrides::default(),
+        BaselineSysctls::default(),
+        searched_sysctls,
+    )
+}
+
+fn derive_trial_sysctls_with_options(
+    profile: &Profile,
+    host_fp: &HostFingerprint,
+    page_size_bytes: Option<u64>,
+    expected_connections: u64,
+    derived_overrides: DerivedOverrides,
+    baseline: BaselineSysctls,
+    overlay_sysctls: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, PipelineError> {
     if expected_connections == 0 {
         return Err(PipelineError::InvalidInput {
@@ -4150,6 +4512,8 @@ pub fn derive_trial_sysctls_for_profile(
     let resolved = profile.resolve(host_fp)?;
     let mut sysctl_opts = SysctlEmitOptions::for_service("trial");
     sysctl_opts.expected_connections = expected_connections;
+    sysctl_opts.derived_overrides = derived_overrides;
+    sysctl_opts.baseline = baseline;
     if let Some(ps) = page_size_bytes {
         sysctl_opts.target_page_size_bytes = Some(ps);
     }
@@ -4164,18 +4528,18 @@ pub fn derive_trial_sysctls_for_profile(
         return Err(PipelineError::InvalidInput {
             field: "sysctl.derived".to_owned(),
             reason: format!(
-                "failed to derive coherent kernel buffer ceilings for trial: {}",
+                "failed to derive coherent kernel sysctls for trial: {}",
                 reasons.join("; ")
             ),
         });
     }
     let mut merged = BTreeMap::new();
     for entry in sysctl_plan.entries {
-        if entry.tier == SysctlTier::Derived {
+        if matches!(entry.tier, SysctlTier::Derived | SysctlTier::Baseline) {
             merged.insert(entry.key, entry.value);
         }
     }
-    for (k, v) in searched_sysctls {
+    for (k, v) in overlay_sysctls {
         merged.insert(k.clone(), v.clone());
     }
     Ok(merged)

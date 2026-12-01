@@ -530,6 +530,13 @@ pub struct PlanArgs {
     #[arg(long, value_enum, default_value_t = CliPipelineMode::Verify)]
     pub mode: CliPipelineMode,
 
+    /// Optional service identity (Kubernetes DNS-1123 label, e.g. `"api-server"`)
+    /// pinned into `plan.json` so `confirm` and `emit` evaluate the same
+    /// companion sysctl bundle (auto-discovered in `verify` mode when `sysctl/`
+    /// contains a single unique service).
+    #[arg(short, long)]
+    pub service: Option<String>,
+
     /// Unique run identifier stamped into `plan.json` (defaults to `GITHUB_RUN_ID` or `"local-run"`).
     #[arg(long)]
     pub run_id: Option<String>,
@@ -786,9 +793,11 @@ pub struct EmitArgs {
     #[arg(long, value_enum)]
     pub mode: CliPipelineMode,
 
-    /// Service name used for `tuning/<svc>/`, `99-<svc>.conf`, and Kubernetes metadata.
-    #[arg(short, long, default_value = "service")]
-    pub service: String,
+    /// Service name used for `tuning/<svc>/`, `99-<svc>.conf`, and Kubernetes
+    /// metadata (defaults to `plan.json` pinned `service` if set, otherwise
+    /// `"service"`).
+    #[arg(short, long)]
+    pub service: Option<String>,
 
     /// Directory containing downloaded `confirm-*.jsonl` artifacts.
     #[arg(long)]
@@ -1779,6 +1788,7 @@ fn run_plan_cmd<W: Write>(args: PlanArgs, stdout: &mut W) -> Result<(), CliError
         .unwrap_or_else(|| "local-run".to_owned());
     let opts = PlanOptions {
         mode: args.mode.into(),
+        service: args.service,
         run_id,
         shards: args.shards,
         confirm_shards: args.confirm_shards,
@@ -2131,7 +2141,11 @@ fn run_emit_cmd<W1: Write, W2: Write>(
     let harness = HarnessConfig::from_file(&args.config)?;
     let plan = PlanManifest::from_file(&args.plan)?;
     let mode: PipelineMode = args.mode.into();
-    let mut opts = EmitOptions::new(mode, args.service);
+    let service = args
+        .service
+        .or_else(|| plan.service.clone())
+        .unwrap_or_else(|| "service".to_owned());
+    let mut opts = EmitOptions::new(mode, service);
     opts.confirm_dir = args.confirm_dir;
     opts.confirm_files = args.confirm_files;
     opts.fit_path = args.fit;

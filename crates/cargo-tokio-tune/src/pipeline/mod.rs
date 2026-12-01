@@ -44,7 +44,7 @@ use crate::provider::{
     ProviderError, ProvisionedNodes, SystemCommandRunner, TopologySpec,
 };
 use crate::stats::{AbOrder, Regime, StatsError, TrialRecord, open_regular_file_nofollow};
-use crate::sysctl::{DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError};
+use crate::sysctl::{DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError, validate_service_name};
 
 pub use sobol::{
     MaterializedCandidate, SearchDimension, SobolGenerator, apply_knobs_to_profile,
@@ -335,6 +335,11 @@ pub struct PlanManifest {
     pub run_id: String,
     /// Pipeline operating mode (`tune` or `verify`).
     pub mode: PipelineMode,
+    /// Optional pinned service identity (Kubernetes DNS-1123 label, e.g.
+    /// `"api-server"`), ensuring `confirm` and `emit` evaluate the exact same
+    /// companion sysctl bundle in `verify` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
     /// Deterministic Sobol seed used to generate design points (`0` in `verify` mode).
     pub seed: u64,
     /// Required scenario names copied from `tokio-tune.toml`.
@@ -406,6 +411,9 @@ impl PlanManifest {
             });
         }
         validate_safe_identifier("plan.run_id", &self.run_id)?;
+        if let Some(ref svc) = self.service {
+            validate_service_name(svc)?;
+        }
         if self.scenarios.is_empty() {
             return Err(PipelineError::InvalidInput {
                 field: "plan.scenarios".to_owned(),
@@ -1045,6 +1053,11 @@ pub struct TrialRequest {
     /// Expected concurrent connections from `plan.json` used to derive Tier-1
     /// `net.ipv4.udp_mem` ceilings consistently with `emit`.
     pub expected_connections: u64,
+    /// When `true`, `sysctls` already contains the complete derived, baseline,
+    /// and searched kernel settings prepared by `explore` or `confirm`, so
+    /// [`LocalNetnsExecutor`] applies them verbatim without re-deriving default
+    /// baseline entries.
+    pub sysctls_materialized: bool,
     /// Flat knob values recorded into `TrialRecord::knobs`.
     pub knobs: BTreeMap<String, KnobValue>,
 }
@@ -1196,6 +1209,7 @@ impl TrialExecutor for LocalNetnsExecutor<'_, SystemCommandRunner> {
             None => None,
         };
         let effective_sysctls = if !req.is_baseline
+            && !req.sysctls_materialized
             && let Some(ref profile) = req.profile
         {
             let host_fp = self.fingerprint()?;
@@ -1253,6 +1267,7 @@ mod tests {
             schema_version: PIPELINE_SCHEMA_VERSION,
             run_id: "unit-run-1".to_owned(),
             mode: PipelineMode::Tune,
+            service: None,
             seed: 0,
             scenarios: vec!["lan".to_owned()],
             runners: vec!["ubuntu-24.04".to_owned()],
