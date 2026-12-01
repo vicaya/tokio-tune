@@ -306,7 +306,35 @@ pub struct ProvisionedNodes {
     pub router: Option<NodeHandle>,
 }
 
-/// Explicit-argv command execution request (never passed through a shell).
+/// Minimal trusted `PATH` injected when [`ExecRequest::clear_env`] clears the
+/// ambient controller environment before spawning privileged wrappers or
+/// dropped-privilege workloads.
+pub const TRUSTED_WRAPPER_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Minimal trusted environment allowlist keys preserved when
+/// [`ExecRequest::clear_env`] clears ambient controller secrets.
+const SAFE_AMBIENT_ENV_KEYS: &[&str] = &["LANG", "LC_ALL", "TERM", "TZ"];
+
+/// Apply [`ExecRequest`]'s environment policy to a [`Command`], clearing all
+/// inherited controller variables (leaving only a minimal trusted allowlist)
+/// whenever `req.clear_env` is `true` before applying `req.env`.
+pub(crate) fn apply_exec_env(cmd: &mut Command, req: &ExecRequest) {
+    if req.clear_env {
+        cmd.env_clear();
+        cmd.env("PATH", TRUSTED_WRAPPER_PATH);
+        for key in SAFE_AMBIENT_ENV_KEYS {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+    for (k, v) in &req.env {
+        cmd.env(k, v);
+    }
+}
+
+/// Command invocation specification for [`Provider::exec`] and [`CommandRunner::run`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
     /// Executable program name or path.
@@ -317,6 +345,10 @@ pub struct ExecRequest {
     /// Additional environment variables.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Clear the ambient controller environment before spawning (keeping only
+    /// a minimal trusted `PATH`/locale allowlist plus `env`).
+    #[serde(default)]
+    pub clear_env: bool,
     /// Optional working directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
@@ -336,6 +368,7 @@ impl ExecRequest {
             program: program.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            clear_env: false,
             cwd: None,
             cpus: None,
             timeout: None,
@@ -364,6 +397,13 @@ impl ExecRequest {
     #[must_use]
     pub fn env(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
         self.env.insert(key.into(), val.into());
+        self
+    }
+
+    /// Control whether the ambient controller environment is cleared before spawning.
+    #[must_use]
+    pub const fn clear_env(mut self, clear: bool) -> Self {
+        self.clear_env = clear;
         self
     }
 
@@ -661,9 +701,7 @@ impl SystemCommandRunner {
         if let Some(ref cwd) = req.cwd {
             cmd.current_dir(cwd);
         }
-        for (k, v) in &req.env {
-            cmd.env(k, v);
-        }
+        apply_exec_env(&mut cmd, req);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,

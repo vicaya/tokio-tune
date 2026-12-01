@@ -30,9 +30,9 @@ use crate::harness_config::{
 use crate::provider::{
     CancellableExec, CommandRunner, CostEstimate, DEFAULT_NETNS_PREFIX, ExecOutput, ExecRequest,
     FileTransfer, MAX_LINK_MTU, MIN_LINK_MTU, NodeHandle, NodeRole, Provider, ProviderError,
-    ProvisionedNodes, SystemCommandRunner, TopologySpec, format_cpu_list, invalid_input,
-    split_command_line, terminate_child_process_tree, terminate_detached_process_group,
-    validate_netns_prefix,
+    ProvisionedNodes, SystemCommandRunner, TRUSTED_WRAPPER_PATH, TopologySpec, apply_exec_env,
+    format_cpu_list, invalid_input, split_command_line, terminate_child_process_tree,
+    terminate_detached_process_group, validate_netns_prefix,
 };
 use crate::stats::{
     AbOrder, CrossCheckPolicy, LatencyPercentiles, NetworkHealthInput, Regime,
@@ -1526,14 +1526,13 @@ fn read_proc_start_ticks(pid: u32) -> Option<u64> {
     }
 }
 
-/// Return `true` only when `pid` is provably no longer the live process that
-/// created a lockfile (never misclassifying an unreadable/live process as dead).
+/// Return `true` only when `(pid, expected_start_ticks)` is provably no longer
+/// the live process incarnation that created a lockfile (including when Linux
+/// reused `pid` for a newer process with different `/proc/<pid>/stat` start
+/// ticks, even if that newer process is the current caller).
 fn is_process_provably_dead(pid: u32, expected_start_ticks: Option<u64>) -> bool {
     if pid == 0 {
         return true;
-    }
-    if pid == std::process::id() {
-        return false;
     }
     #[cfg(target_os = "linux")]
     {
@@ -1554,6 +1553,21 @@ fn is_process_provably_dead(pid: u32, expected_start_ticks: Option<u64>) -> bool
         let _ = expected_start_ticks;
         false
     }
+}
+
+/// Return `true` when a saved lock holder `(holder_pid, holder_ticks)` is
+/// provably from a dead process incarnation relative to `(caller_pid, caller_ticks)`,
+/// including when Linux reused `holder_pid == caller_pid` with different start ticks.
+fn is_holder_stale_for_caller(
+    holder_pid: u32,
+    holder_ticks: Option<u64>,
+    caller_pid: u32,
+    caller_ticks: Option<u64>,
+) -> bool {
+    if holder_pid == caller_pid {
+        return matches!((holder_ticks, caller_ticks), (Some(h), Some(c)) if h != c);
+    }
+    is_process_provably_dead(holder_pid, holder_ticks)
 }
 
 fn read_lockfile_nofollow(lock_path: &Path) -> std::io::Result<String> {
@@ -1747,13 +1761,17 @@ pub fn lock_file_acquire_direct(
     }
     let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
     let lock_path = lock_dir.join(format!("{name}.lock"));
+    let caller_ticks = read_proc_start_ticks(holder_pid);
 
     match read_lockfile_nofollow(&lock_path) {
         Ok(text) => {
             if let Ok(existing) = serde_json::from_str::<PrefixLockRecord>(&text) {
-                if !(existing.pid != holder_pid
-                    && is_process_provably_dead(existing.pid, existing.proc_start_ticks))
-                {
+                if !is_holder_stale_for_caller(
+                    existing.pid,
+                    existing.proc_start_ticks,
+                    holder_pid,
+                    caller_ticks,
+                ) {
                     return Err(ProviderError::Conflict {
                         resource: name.to_owned(),
                         reason: format!(
@@ -1787,7 +1805,7 @@ pub fn lock_file_acquire_direct(
         prefix: name.to_owned(),
         run_id: run_id.to_owned(),
         pid: holder_pid,
-        proc_start_ticks: read_proc_start_ticks(holder_pid),
+        proc_start_ticks: caller_ticks,
     };
     let bytes = serde_json::to_vec(&record).map_err(|e| ProviderError::Telemetry {
         reason: format!("serialize lock record: {e}"),
@@ -1798,7 +1816,7 @@ pub fn lock_file_acquire_direct(
 
 /// Directly release `<lock_dir>/<name>.lock` under the kernel-serialized
 /// directory lock if owned by `(holder_pid, expected_run_id)` or by a provably
-/// dead PID.
+/// dead PID incarnation.
 pub fn lock_file_release_direct(
     lock_dir: &Path,
     name: &str,
@@ -1811,13 +1829,19 @@ pub fn lock_file_release_direct(
     }
     let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
     let lock_path = lock_dir.join(format!("{name}.lock"));
+    let caller_ticks = read_proc_start_ticks(holder_pid);
     if let Ok(text) = read_lockfile_nofollow(&lock_path)
         && let Ok(existing) = serde_json::from_str::<PrefixLockRecord>(&text)
     {
-        let owned_by_caller =
-            existing.pid == holder_pid && expected_run_id.is_none_or(|rid| existing.run_id == rid);
-        let stale_dead = existing.pid != holder_pid
-            && is_process_provably_dead(existing.pid, existing.proc_start_ticks);
+        let stale_dead = is_holder_stale_for_caller(
+            existing.pid,
+            existing.proc_start_ticks,
+            holder_pid,
+            caller_ticks,
+        );
+        let owned_by_caller = !stale_dead
+            && existing.pid == holder_pid
+            && expected_run_id.is_none_or(|rid| existing.run_id == rid);
         if owned_by_caller || stale_dead {
             let _ = fs::remove_file(&lock_path);
         }
@@ -1826,8 +1850,8 @@ pub fn lock_file_release_direct(
 }
 
 /// Directly verify under the kernel-serialized directory lock that
-/// `<lock_dir>/<name>.lock` is either absent, held by a provably dead PID, or
-/// held by `(holder_pid, expected_run_id)`.
+/// `<lock_dir>/<name>.lock` is either absent, held by a provably dead PID
+/// incarnation, or held by `(holder_pid, expected_run_id)`.
 pub fn lock_file_verify_direct(
     lock_dir: &Path,
     name: &str,
@@ -1841,6 +1865,7 @@ pub fn lock_file_verify_direct(
     }
     let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
     let lock_path = lock_dir.join(format!("{name}.lock"));
+    let caller_ticks = read_proc_start_ticks(holder_pid);
     let raw = match read_lockfile_nofollow(&lock_path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1860,10 +1885,15 @@ pub fn lock_file_verify_direct(
             ),
         });
     };
+    if is_holder_stale_for_caller(
+        existing.pid,
+        existing.proc_start_ticks,
+        holder_pid,
+        caller_ticks,
+    ) {
+        return Ok(());
+    }
     if existing.pid != holder_pid {
-        if is_process_provably_dead(existing.pid, existing.proc_start_ticks) {
-            return Ok(());
-        }
         return Err(ProviderError::Conflict {
             resource: name.to_owned(),
             reason: format!(
@@ -1947,8 +1977,16 @@ fn save_or_remove_host_sysctl_state(
     state: &HostSysctlLockState,
 ) -> Result<(), ProviderError> {
     if state.holders.is_empty() && state.dirty_host_sysctls.is_empty() {
-        let _ = fs::remove_file(lock_path);
-        return Ok(());
+        match fs::remove_file(lock_path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(ProviderError::Io {
+                    path: lock_path.to_path_buf(),
+                    source,
+                });
+            }
+        }
     }
     let bytes = serde_json::to_vec(state).map_err(|e| ProviderError::Telemetry {
         reason: format!("serialize host sysctl lock state: {e}"),
@@ -1956,15 +1994,22 @@ fn save_or_remove_host_sysctl_state(
     write_lockfile_atomic(lock_dir, lock_path, &bytes)
 }
 
-/// Remove provably dead holders and promote any `pending_host_originals` from
-/// crashed exclusive writers into `dirty_host_sysctls` (preserving earliest
-/// recorded original defaults). Returns `true` if any holder was pruned.
+/// Remove provably dead holders (including same-PID Linux PID-reuse
+/// incarnations whose `proc_start_ticks` differs from the caller's live
+/// `/proc/<pid>/stat` start ticks) and promote any `pending_host_originals`
+/// from crashed exclusive writers into `dirty_host_sysctls` (preserving
+/// earliest recorded original defaults). Returns `true` if any holder was pruned.
 fn prune_dead_host_holders(state: &mut HostSysctlLockState, caller_pid: u32) -> bool {
+    let caller_ticks = read_proc_start_ticks(caller_pid);
     let mut kept = Vec::with_capacity(state.holders.len());
     let mut pruned_any = false;
     for holder in state.holders.drain(..) {
-        if holder.pid != caller_pid && is_process_provably_dead(holder.pid, holder.proc_start_ticks)
-        {
+        if is_holder_stale_for_caller(
+            holder.pid,
+            holder.proc_start_ticks,
+            caller_pid,
+            caller_ticks,
+        ) {
             pruned_any = true;
             for (k, orig) in holder.pending_host_originals {
                 state.dirty_host_sysctls.entry(k).or_insert(orig);
@@ -2205,7 +2250,8 @@ pub fn host_sysctl_lock_begin_recovery_direct(
 
 /// Complete a recovery attempt, clearing ONLY `recovered_keys` from
 /// `dirty_host_sysctls` and releasing the exclusive recovery holder
-/// `(holder_pid, run_id)`.
+/// `(holder_pid, run_id)`. Propagates any I/O or unlink error so callers never
+/// observe false success when final state persistence fails.
 pub fn host_sysctl_lock_finish_recovery_direct(
     lock_dir: &Path,
     run_id: &str,
@@ -2217,9 +2263,7 @@ pub fn host_sysctl_lock_finish_recovery_direct(
     }
     let _dir_guard = acquire_lock_dir_mutex(lock_dir)?;
     let lock_path = lock_dir.join(format!("{HOST_SYSCTL_LOCK_NAME}.lock"));
-    let Ok(mut state) = load_host_sysctl_state(&lock_path) else {
-        return Ok(());
-    };
+    let mut state = load_host_sysctl_state(&lock_path)?;
     for key in recovered_keys {
         state.dirty_host_sysctls.remove(key);
     }
@@ -2233,10 +2277,11 @@ pub fn host_sysctl_lock_finish_recovery_direct(
 /// `lock_dir` back to its preserved original default value.
 ///
 /// - Returns `Ok(0)` immediately if no dirty recovery record is present.
-/// - Returns `Ok(n)` if all `n` dirty keys were restored and cleared.
-/// - Returns `Err(ProviderError::Conflict)` if any dirty key still fails to
-///   restore (retaining the unrecovered keys in `__host_sysctls__.lock` so
-///   subsequent baseline and candidate trials remain blocked).
+/// - Returns `Ok(n)` ONLY after all `n` dirty keys were restored AND the
+///   updated recovery record was persisted/removed cleanly.
+/// - Returns `Err(ProviderError::Conflict)` if any dirty key fails to restore,
+///   or propagates any persistence/unlink error from finalizing the recovery
+///   record.
 pub fn recover_dirty_host_sysctls<R: CommandRunner + ?Sized>(
     runner: &R,
     use_sudo: bool,
@@ -2262,7 +2307,7 @@ pub fn recover_dirty_host_sysctls<R: CommandRunner + ?Sized>(
             Err(err) => still_dirty.push(format!("{key}={orig}: {err}")),
         }
     }
-    let _ = host_sysctl_lock_finish_recovery(
+    let finish_res = host_sysctl_lock_finish_recovery(
         lock_dir,
         &recovery_run_id,
         pid,
@@ -2271,12 +2316,17 @@ pub fn recover_dirty_host_sysctls<R: CommandRunner + ?Sized>(
     );
 
     if still_dirty.is_empty() {
+        finish_res?;
         Ok(recovered.len())
     } else {
+        let finish_note = match finish_res {
+            Ok(()) => String::new(),
+            Err(err) => format!("; additionally failed to persist recovery state: {err}"),
+        };
         Err(ProviderError::Conflict {
             resource: HOST_SYSCTL_LOCK_NAME.to_owned(),
             reason: format!(
-                "prior host-scoped sysctl restoration failed and recovery failed for {} key(s) ({}); refusing subsequent trials until host defaults are restored",
+                "prior host-scoped sysctl restoration failed and recovery failed for {} key(s) ({}){finish_note}; refusing subsequent trials until host defaults are restored",
                 still_dirty.len(),
                 still_dirty.join("; ")
             ),
@@ -3547,23 +3597,30 @@ impl<R: CommandRunner> LocalNetns<R> {
         let mut inner_args: Vec<String> = cmd.args.clone();
 
         // Whenever crossing a namespace or privilege boundary (`ip netns exec`,
-        // `sudo -n`, or `setpriv`), NEVER attach config-controlled `cmd.env`
-        // (e.g., `LD_PRELOAD`, `PATH`) to the outer root wrapper process.
-        // Inject workload environment variables strictly AFTER `setpriv` via
-        // `env -- KEY=VAL ... <program> <args...>`.
-        let forward_env_via_argv =
-            (node.namespace.is_some() || drop_to.is_some()) && !cmd.env.is_empty();
-        if forward_env_via_argv {
+        // `sudo -n`, or `setpriv`):
+        // 1. Clear the ambient controller environment (`wrapped.clear_env = true`)
+        //    so root/controller secrets (tokens, credential paths) never leak
+        //    into either the wrapper or the dropped-privilege workload.
+        // 2. Construct the workload environment explicitly strictly AFTER
+        //    `setpriv` via `env -i -- PATH=... KEY=VAL ... <program> <args...>`
+        //    so config-controlled `cmd.env` (e.g., `LD_PRELOAD`, `PATH`) never
+        //    taints outer privileged wrappers and no inherited variables survive.
+        let crossing_boundary = node.namespace.is_some() || drop_to.is_some();
+        if crossing_boundary {
             if program.contains('=') {
                 return Err(invalid_input(
                     "exec.program",
                     format!(
-                        "program `{program}` must not contain `=` when forwarding env via `env --`"
+                        "program `{program}` must not contain `=` when forwarding env via `env -i --`"
                     ),
                 ));
             }
-            let mut env_args = Vec::with_capacity(cmd.env.len() + inner_args.len() + 2);
+            let mut env_args = Vec::with_capacity(cmd.env.len() + inner_args.len() + 4);
+            env_args.push("-i".to_owned());
             env_args.push("--".to_owned());
+            if !cmd.env.contains_key("PATH") {
+                env_args.push(format!("PATH={TRUSTED_WRAPPER_PATH}"));
+            }
             for (k, v) in &cmd.env {
                 env_args.push(format!("{k}={v}"));
             }
@@ -3630,8 +3687,11 @@ impl<R: CommandRunner> LocalNetns<R> {
         } else {
             ExecRequest::new(program).args(inner_args)
         };
-        if !forward_env_via_argv {
+        if crossing_boundary {
+            wrapped.clear_env = true;
+        } else {
             wrapped.env = cmd.env.clone();
+            wrapped.clear_env = cmd.clear_env;
         }
         wrapped.cwd = cmd.cwd.clone();
         wrapped.timeout = cmd.timeout;
@@ -4684,7 +4744,9 @@ pub fn build_workload_helper_request(
     wrapped_args.push("--".to_owned());
     wrapped_args.push(program.to_owned());
     wrapped_args.extend(args);
-    Ok(ExecRequest::new(wrapper_prog).args(wrapped_args))
+    Ok(ExecRequest::new(wrapper_prog)
+        .args(wrapped_args)
+        .clear_env(true))
 }
 
 /// Safely remove a stale (non-listening) Unix stream socket file at `path`.
@@ -5163,9 +5225,7 @@ impl ProcessTreeGuard {
         if let Some(ref cwd) = req.cwd {
             cmd.current_dir(cwd);
         }
-        for (k, v) in &req.env {
-            cmd.env(k, v);
-        }
+        apply_exec_env(&mut cmd, req);
         let mut child = cmd.spawn().map_err(|source| ProviderError::CommandIo {
             program: req.program.clone(),
             source,

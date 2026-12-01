@@ -772,6 +772,7 @@ fn local_netns_wrap_node_exec_sudo_env_forwarding_and_provider_methods() {
         .env("TOKIO_TUNE_PROFILE", "/tmp/cand.toml");
     let wrapped = provider.wrap_node_exec(&node, &req).unwrap();
     assert_eq!(wrapped.program, "sudo");
+    assert!(wrapped.clear_env);
     assert_eq!(
         wrapped.args,
         vec![
@@ -798,7 +799,9 @@ fn local_netns_wrap_node_exec_sudo_env_forwarding_and_provider_methods() {
             "-c",
             "0,1",
             "env",
+            "-i",
             "--",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "TOKIO_TUNE_PROFILE=/tmp/cand.toml",
             "/opt/bin/api",
             "--port",
@@ -4247,7 +4250,197 @@ fn failed_host_sysctl_restore_blocks_subsequent_baseline_until_recovered() {
     .unwrap();
     assert!(inspect_dirty_host_sysctls(&lock_dir).unwrap().is_empty());
 
+    // 7. Fault injection: if finalizing/removing `__host_sysctls__.lock` fails
+    //    (e.g. lock directory becomes read-only after sysctl write succeeds),
+    //    `recover_dirty_host_sysctls` MUST propagate the I/O error rather than
+    //    falsely returning `Ok(1)`.
+    #[cfg(unix)]
+    if !matches!(
+        cargo_tokio_tune::netns_runner::detect_current_uid_gid(),
+        Some((0, _))
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &host_lock,
+            r#"{"holders":[],"dirty_host_sysctls":{"net.core.rmem_max":"212992"}}"#,
+        )
+        .unwrap();
+        let ro_dir = lock_dir.clone();
+        let (ro_runner, _) = MockRunner::with_responder(move |_| {
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        let finish_err = recover_dirty_host_sysctls(&ro_runner, false, &lock_dir, false);
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(finish_err, Err(ProviderError::Io { .. })),
+            "read-only lock dir during recovery finalization MUST propagate ProviderError::Io, got: {finish_err:?}"
+        );
+        // Clean up the left-behind recovery holder so subsequent steps start clean.
+        let _ = std::fs::remove_file(&host_lock);
+    }
+
+    // 8. Fault injection: Linux PID reuse where a crashed writer saved the
+    //    EXACT SAME numeric PID as the current controller but with an older
+    //    `proc_start_ticks` (`1`). Both `inspect_dirty_host_sysctls` and
+    //    `recover_dirty_host_sysctls` (and prefix lock acquisition) MUST treat
+    //    the mismatched-start-time holder as stale, promote its originals, and
+    //    recover cleanly!
+    #[cfg(target_os = "linux")]
+    {
+        use cargo_tokio_tune::netns_runner::lock_file_acquire_direct;
+        let my_pid = std::process::id();
+        std::fs::write(
+            &host_lock,
+            format!(
+                r#"{{"holders":[{{"run_id":"reused-pid-writer","pid":{my_pid},"proc_start_ticks":1,"exclusive":true,"pending_host_originals":{{"net.core.rmem_max":"212992"}}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let (reuse_runner, reuse_log) = MockRunner::ok_all();
+        assert_eq!(
+            recover_dirty_host_sysctls(&reuse_runner, false, &lock_dir, false).unwrap(),
+            1,
+            "same-PID holder with older proc_start_ticks MUST be promoted and recovered"
+        );
+        assert!(
+            reuse_log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(cmd_str)
+                .any(|c| c == "sysctl -w net.core.rmem_max=212992")
+        );
+        assert!(!host_lock.exists());
+
+        // Same-PID PID reuse for prefix locks is also reclaimed cleanly.
+        let reused_prefix_lock = lock_dir.join("reuse0.lock");
+        std::fs::write(
+            &reused_prefix_lock,
+            format!(
+                r#"{{"prefix":"reuse0","run_id":"old-incarnation","pid":{my_pid},"proc_start_ticks":1}}"#
+            ),
+        )
+        .unwrap();
+        lock_file_acquire_direct(&lock_dir, "reuse0", "new-incarnation", my_pid)
+            .expect("prefix lock from older incarnation of same PID must be reclaimed");
+    }
+
     let _ = std::fs::remove_dir_all(&lock_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn process_tree_guard_and_runner_clear_ambient_secrets_when_clear_env_set() {
+    use cargo_tokio_tune::netns_runner::{ProcessTreeGuard, WorkloadPrivilegePolicy};
+
+    // Confirm the test process actually has ambient vars (e.g. CARGO or HOME/USER)
+    // that would leak without `env_clear()`.
+    let ambient_keys: Vec<String> = std::env::vars()
+        .map(|(k, _)| k)
+        .filter(|k| !matches!(k.as_str(), "PATH" | "LANG" | "LC_ALL" | "TERM" | "TZ"))
+        .collect();
+    assert!(
+        !ambient_keys.is_empty(),
+        "test process should have non-allowlisted ambient env vars to test stripping"
+    );
+
+    // 1. `SystemCommandRunner::run` with `clear_env = true` strips all ambient vars.
+    let req = ExecRequest::new("/usr/bin/env")
+        .clear_env(true)
+        .env("EXPLICIT_WORKLOAD_VAR", "ok");
+    let out = SystemCommandRunner.run(&req).unwrap();
+    assert!(out.is_success());
+    let seen_keys: Vec<&str> = out
+        .stdout
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert!(seen_keys.contains(&"EXPLICIT_WORKLOAD_VAR"));
+    assert!(seen_keys.contains(&"PATH"));
+    for k in &ambient_keys {
+        assert!(
+            !seen_keys.contains(&k.as_str()),
+            "ambient controller variable `{k}` leaked through SystemCommandRunner despite clear_env=true"
+        );
+    }
+
+    // 2. `ProcessTreeGuard::spawn` with `clear_env = true` also strips all ambient vars.
+    //    `/bin/sh` synthesizes `PWD` (and some shells synthesize `SHLVL`/`_`) on
+    //    startup when absent, so filter those shell-synthesized names while
+    //    ensuring non-shell ambient vars (e.g. `HOME`/`CARGO_*`) were tested.
+    let non_shell_ambient: Vec<&str> = ambient_keys
+        .iter()
+        .map(String::as_str)
+        .filter(|k| !matches!(*k, "PWD" | "SHLVL" | "_"))
+        .collect();
+    assert!(
+        !non_shell_ambient.is_empty(),
+        "test process should have non-shell ambient env vars to test stripping"
+    );
+    let guard_req = ExecRequest::new("/bin/sh")
+        .args(["-c", "/usr/bin/env >&2"])
+        .clear_env(true)
+        .env("EXPLICIT_TARGET_VAR", "present");
+    let mut guard = ProcessTreeGuard::spawn(&guard_req, false).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while guard.has_exited().is_none() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    guard.stop();
+    let stderr = guard.captured_stderr();
+    let guard_keys: Vec<&str> = stderr
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert!(guard_keys.contains(&"EXPLICIT_TARGET_VAR"));
+    assert!(guard_keys.contains(&"PATH"));
+    for k in &non_shell_ambient {
+        assert!(
+            !guard_keys.contains(k),
+            "ambient controller variable `{k}` leaked through ProcessTreeGuard despite clear_env=true"
+        );
+    }
+
+    // 3. `wrap_node_exec_with_ids` sets `clear_env = true` and inserts
+    //    post-`setpriv` `env -i -- PATH=...` even when `cmd.env` is empty.
+    let provider = LocalNetns::with_runner(
+        LocalNetnsConfig {
+            use_sudo: false,
+            privilege_policy: WorkloadPrivilegePolicy::DropToInvoker,
+            ..LocalNetnsConfig::default()
+        },
+        MockRunner::ok_all().0,
+    )
+    .unwrap();
+    let ns_node = NodeHandle {
+        id: "tt-server".to_owned(),
+        role: NodeRole::Server,
+        address: DEFAULT_SERVER_IP.to_owned(),
+        namespace: Some("tt-server".to_owned()),
+        interface: Some("tt-s".to_owned()),
+        allowed_cpus: vec![0],
+        metadata: BTreeMap::new(),
+    };
+    let wrapped = provider
+        .wrap_node_exec_with_ids(
+            &ns_node,
+            &ExecRequest::new("/opt/bin/api"),
+            Some((0, 0)),
+            Some((1000, 1000)),
+        )
+        .unwrap();
+    assert!(wrapped.clear_env);
+    assert!(wrapped.env.is_empty());
+    let setpriv_pos = wrapped.args.iter().position(|a| a == "setpriv").unwrap();
+    let env_pos = wrapped.args.iter().position(|a| a == "env").unwrap();
+    assert!(setpriv_pos < env_pos);
+    assert_eq!(wrapped.args[env_pos + 1], "-i");
+    assert_eq!(wrapped.args[env_pos + 2], "--");
 }
 
 #[test]
