@@ -264,7 +264,7 @@ Every implementation PR should satisfy the following before merge:
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
 | **P4.1** | Surrogate model (TPE/GP), successive halving, and sensitivity analysis | `antigravity/surrogate-sensitivity` | P3.1 | 🔄 In Progress | [#18](https://github.com/vicaya/tokio-tune/pull/18) |
-| **P4.2** | Searched kernel sysctls and full-class `[[...when]]` override emission | `antigravity/searched-sysctls-when` | P4.1 | 🔄 In Progress | — |
+| **P4.2** | Searched kernel sysctls and full-class `[[...when]]` override emission | `antigravity/searched-sysctls-when` | P4.1 | 🔄 In Progress | [#19](https://github.com/vicaya/tokio-tune/pull/19) |
 
 #### P4.1 — Surrogate model, successive halving, and sensitivity analysis (`cargo-tokio-tune`)
 - **Deliverables:**
