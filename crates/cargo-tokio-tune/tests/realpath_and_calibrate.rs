@@ -170,6 +170,7 @@ fn make_trial(
         client_netns: Some(clean_counters()),
         server_qdisc: None,
         client_qdisc: None,
+        ebpf_cid_evidence: None,
         status: TrialStatus::Valid,
         timestamp_unix_ms: 1_700_000_000_000,
     }

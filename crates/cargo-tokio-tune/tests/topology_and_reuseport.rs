@@ -16,22 +16,32 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use std::time::Duration;
+
 use cargo_tokio_tune::harness_config::{
     EbpfCidRoutingMode, HarnessConfig, KnobValue, TopologyConfig,
+};
+use cargo_tokio_tune::netns_runner::{
+    ContaminationThresholds, TrialExecutionSpec, capture_server_ebpf_cid_evidence,
 };
 use cargo_tokio_tune::pipeline::{
     COMMITTED_CANDIDATE_ID, ClassVerdict, EmitOptions, FitOptions, PipelineMode, PlanOptions,
     apply_knobs_to_profile, build_plan, run_emit, run_fit, synthesize_emitted_profile_with_matches,
 };
-use cargo_tokio_tune::provider::{CommandRunner, ExecOutput, ExecRequest, ProviderError};
+use cargo_tokio_tune::provider::{
+    CommandRunner, CostEstimate, ExecOutput, ExecRequest, FileTransfer, NodeHandle, NodeRole,
+    Provider, ProviderError, ProvisionedNodes, TopologySpec,
+};
 use cargo_tokio_tune::stats::{
     AbOrder, LatencyPercentiles, Regime, TrialRecord, TrialStatus, write_trials_jsonl,
 };
 use cargo_tokio_tune::topology::{
-    EbpfCidProbeResult, EbpfCidStatus, MIN_EBPF_SK_REUSEPORT_KERNEL,
+    EbpfCidProbeResult, EbpfCidStatus, ListenerReuseportTarget, MIN_EBPF_SK_REUSEPORT_KERNEL,
     default_io_compute_split_candidates, default_worker_thread_ratio_candidates,
-    evaluate_profile_topology_safety, evaluate_topology_scaling, parse_bpftool_reuseport_json,
-    probe_ebpf_cid_steering,
+    evaluate_profile_topology_safety, evaluate_profile_topology_safety_with_required_sockets,
+    evaluate_topology_scaling, listener_addr_matches, parse_bpftool_reuseport_json,
+    parse_bpftool_sockarray_cookies, parse_ss_udp_listeners, probe_ebpf_cid_steering,
+    summarize_ebpf_cid_evidence_samples,
 };
 use semver::Version;
 use tokio_tune::{ByteSize, HostFingerprint, HostMatch, Meta, Profile};
@@ -45,6 +55,26 @@ fn temp_dir(label: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn verified_listener_probe(
+    prog_name: &str,
+    prog_id: u64,
+    listener_addr: &str,
+    group_id: &str,
+    socket_count: usize,
+) -> EbpfCidProbeResult {
+    EbpfCidProbeResult {
+        status: EbpfCidStatus::VerifiedAttached,
+        program_name: Some(prog_name.to_owned()),
+        program_id: Some(prog_id),
+        listener_addr: Some(listener_addr.to_owned()),
+        reuseport_group_id: Some(group_id.to_owned()),
+        listener_socket_count: Some(socket_count),
+        details: format!(
+            "verified BPF_PROG_TYPE_SK_REUSEPORT program `{prog_name}` (id {prog_id}) attached to candidate listener `{listener_addr}` reuseport group `{group_id}` ({socket_count} socket(s))"
+        ),
+    }
 }
 
 fn epyc_fp(cpus: usize) -> HostFingerprint {
@@ -147,6 +177,7 @@ fn make_trial(
         client_netns: Some(clean_counters()),
         server_qdisc: None,
         client_qdisc: None,
+        ebpf_cid_evidence: None,
         status: TrialStatus::Valid,
         timestamp_unix_ms: 1_700_000_000_000,
     }
@@ -441,21 +472,69 @@ endpoints = 4
     assert!(rep_adv.passed);
     assert!(rep_adv.advisory_notes_md.contains("Advisory-only mode"));
 
-    // 2g. Verified eBPF passes without unverified warning; live `NotAttached` probe fails closed!
+    // 2g. Configured `ebpf_cid_routing = "verified"` WITHOUT confirmation evidence (`None`)
+    //     MUST FAIL CLOSED on a fresh host (unless explicit opt-in is enabled)!
     let verified_cfg = TopologyConfig {
         ebpf_cid_routing: EbpfCidRoutingMode::Verified,
         ebpf_cid_program: Some("/sys/fs/bpf/quinn_cid".to_owned()),
         ..TopologyConfig::default()
     };
-    let rep_ver = evaluate_profile_topology_safety(&base_multi, &verified_cfg, &[16], None);
-    assert!(rep_ver.passed);
-    assert!(rep_ver.warnings.is_empty());
-    assert!(rep_ver.advisory_notes_md.contains("Declared verified"));
+    let rep_no_evidence = evaluate_profile_topology_safety(&base_multi, &verified_cfg, &[16], None);
+    assert!(
+        !rep_no_evidence.passed,
+        "configured verified + program name must NOT pass without listener-specific confirmation evidence"
+    );
+    assert!(
+        rep_no_evidence
+            .errors
+            .iter()
+            .any(|e| e.contains("no confirmation evidence was recorded"))
+    );
+
+    // Falling back to explicit opt-in when confirmation evidence is missing passes with a warning.
+    let verified_with_opt_in = TopologyConfig {
+        allow_unsafe_reuseport_migration: true,
+        ..verified_cfg.clone()
+    };
+    let rep_fallback =
+        evaluate_profile_topology_safety(&base_multi, &verified_with_opt_in, &[16], None);
+    assert!(rep_fallback.passed);
+    assert!(
+        rep_fallback
+            .warnings
+            .iter()
+            .any(|w| w
+                .contains("falling back to explicit `allow_unsafe_reuseport_migration = true`"))
+    );
+    assert!(rep_fallback.advisory_notes_md.contains("Unverified"));
+
+    // Host-wide LoadedUnbound (program owned by another service) or NotAttached MUST FAIL CLOSED!
+    let probe_unbound = EbpfCidProbeResult {
+        status: EbpfCidStatus::LoadedUnbound,
+        program_name: Some("quinn_cid_route".to_owned()),
+        program_id: Some(77),
+        listener_addr: Some("10.200.2.2:4433".to_owned()),
+        reuseport_group_id: None,
+        listener_socket_count: Some(4),
+        details: "host-wide program not tied to candidate listener".to_owned(),
+    };
+    let rep_unbound =
+        evaluate_profile_topology_safety(&base_multi, &verified_cfg, &[16], Some(&probe_unbound));
+    assert!(!rep_unbound.passed);
+    assert!(
+        rep_unbound
+            .errors
+            .iter()
+            .any(|e| e.contains("LoadedUnbound"))
+    );
 
     let probe_missing = EbpfCidProbeResult {
         status: EbpfCidStatus::NotAttached,
         program_name: None,
         program_id: None,
+        listener_addr: Some("10.200.2.2:4433".to_owned()),
+        reuseport_group_id: None,
+        listener_socket_count: None,
         details: "no attached sk_reuseport program".to_owned(),
     };
     let rep_mismatch =
@@ -465,28 +544,49 @@ endpoints = 4
         rep_mismatch
             .errors
             .iter()
-            .any(|e| e.contains("live bpftool probe"))
+            .any(|e| e.contains("NotAttached"))
     );
 
-    // 2h. Live `VerifiedAttached` probe satisfies the guard and renders live proof.
-    let probe_ok = EbpfCidProbeResult {
-        status: EbpfCidStatus::VerifiedAttached,
-        program_name: Some("quinn_cid_route".to_owned()),
-        program_id: Some(77),
-        details: "verified attached BPF_PROG_TYPE_SK_REUSEPORT program `quinn_cid_route` (id 77)"
-            .to_owned(),
-    };
+    // 2h. Listener-verified `VerifiedAttached` probe with wrong program name or too few sockets MUST FAIL!
+    let probe_wrong_prog =
+        verified_listener_probe("unrelated_prog", 77, "10.200.2.2:4433", "grp-4433", 4);
+    assert!(
+        !evaluate_profile_topology_safety(
+            &base_multi,
+            &verified_cfg,
+            &[16],
+            Some(&probe_wrong_prog)
+        )
+        .passed
+    );
+    let probe_too_few_sockets =
+        verified_listener_probe("quinn_cid_route", 77, "10.200.2.2:4433", "grp-4433", 2);
+    assert!(
+        !evaluate_profile_topology_safety(
+            &base_multi,
+            &verified_cfg,
+            &[16],
+            Some(&probe_too_few_sockets)
+        )
+        .passed
+    );
+
+    // 2i. Complete listener-verified `VerifiedAttached` probe satisfies the guard and renders proof.
+    let probe_ok = verified_listener_probe("quinn_cid_route", 77, "10.200.2.2:4433", "grp-4433", 4);
     let rep_live =
-        evaluate_profile_topology_safety(&base_multi, &default_cfg, &[16], Some(&probe_ok));
-    assert!(rep_live.passed);
+        evaluate_profile_topology_safety(&base_multi, &verified_cfg, &[16], Some(&probe_ok));
+    assert!(rep_live.passed, "expected pass: {:?}", rep_live.errors);
+    assert!(rep_live.warnings.is_empty());
     assert!(
         rep_live
             .advisory_notes_md
-            .contains("Verified live via bpftool")
+            .contains("Verified on candidate listener `10.200.2.2:4433`")
     );
+    assert!(rep_live.advisory_notes_md.contains("grp-4433"));
 
-    // 2i. Low-vCPU confirmation emits §9.5 transferability warning (< min_confirm_vcpus = 8).
-    let rep_small = evaluate_profile_topology_safety(&base_multi, &verified_cfg, &[2, 4], None);
+    // 2j. Low-vCPU confirmation emits §9.5 transferability warning (< min_confirm_vcpus = 8).
+    let rep_small =
+        evaluate_profile_topology_safety(&base_multi, &verified_cfg, &[2, 4], Some(&probe_ok));
     assert!(rep_small.passed);
     assert!(
         rep_small
@@ -497,23 +597,66 @@ endpoints = 4
 }
 
 // ============================================================================
-// Test 3: bpftool eBPF SK_REUSEPORT parser & probe runner
+// Test 3: bpftool + ss listener-specific eBPF SK_REUSEPORT probe & parser
 // ============================================================================
 
-struct MockBpftoolRunner {
-    outcome: Result<ExecOutput, String>,
+struct MockEbpfCmdRunner {
+    bpftool_prog_out: Result<ExecOutput, String>,
+    ss_out: Result<ExecOutput, String>,
+    map_show: BTreeMap<u64, String>,
+    map_dump: BTreeMap<u64, String>,
 }
 
-impl CommandRunner for MockBpftoolRunner {
+impl CommandRunner for MockEbpfCmdRunner {
     fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
-        assert_eq!(req.program, "bpftool");
-        assert_eq!(req.args, vec!["prog", "list", "--json"]);
-        match &self.outcome {
-            Ok(o) => Ok(o.clone()),
-            Err(msg) => Err(ProviderError::CommandIo {
-                program: "bpftool".to_owned(),
-                source: std::io::Error::new(std::io::ErrorKind::NotFound, msg.clone()),
-            }),
+        match req.program.as_str() {
+            "bpftool" if req.args == vec!["prog", "list", "--json"] => {
+                match &self.bpftool_prog_out {
+                    Ok(o) => Ok(o.clone()),
+                    Err(msg) => Err(ProviderError::CommandIo {
+                        program: "bpftool".to_owned(),
+                        source: std::io::Error::new(std::io::ErrorKind::NotFound, msg.clone()),
+                    }),
+                }
+            }
+            "bpftool" if req.args.len() == 5 && req.args[0] == "map" && req.args[1] == "show" => {
+                let id: u64 = req.args[3].parse().unwrap();
+                match self.map_show.get(&id) {
+                    Some(stdout) => Ok(ExecOutput {
+                        exit_code: 0,
+                        stdout: stdout.clone(),
+                        stderr: String::new(),
+                    }),
+                    None => Ok(ExecOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: "map not found".to_owned(),
+                    }),
+                }
+            }
+            "bpftool" if req.args.len() == 5 && req.args[0] == "map" && req.args[1] == "dump" => {
+                let id: u64 = req.args[3].parse().unwrap();
+                match self.map_dump.get(&id) {
+                    Some(stdout) => Ok(ExecOutput {
+                        exit_code: 0,
+                        stdout: stdout.clone(),
+                        stderr: String::new(),
+                    }),
+                    None => Ok(ExecOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: "map dump failed".to_owned(),
+                    }),
+                }
+            }
+            "ss" => match &self.ss_out {
+                Ok(o) => Ok(o.clone()),
+                Err(msg) => Err(ProviderError::CommandIo {
+                    program: "ss".to_owned(),
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, msg.clone()),
+                }),
+            },
+            other => panic!("unexpected command `{other}` {:?}", req.args),
         }
     }
 }
@@ -522,13 +665,15 @@ impl CommandRunner for MockBpftoolRunner {
 fn bpftool_ebpf_cid_steering_probe_and_parser() {
     let sample_json = r#"[
         {"id": 11, "type": "xdp", "name": "xdp_drop"},
-        {"id": 42, "type": "sk_reuseport", "name": "quinn_cid_route"}
+        {"id": 42, "type": "sk_reuseport", "name": "quinn_cid_route", "map_ids": [99]}
     ]"#;
 
+    // Host-wide `bpftool prog list --json` ALONE MUST NEVER return `VerifiedAttached`!
     let hit = parse_bpftool_reuseport_json(sample_json, Some("/sys/fs/bpf/quinn_cid"));
-    assert_eq!(hit.status, EbpfCidStatus::VerifiedAttached);
+    assert_eq!(hit.status, EbpfCidStatus::LoadedUnbound);
     assert_eq!(hit.program_name.as_deref(), Some("quinn_cid_route"));
     assert_eq!(hit.program_id, Some(42));
+    assert!(!hit.has_listener_verified_proof(Some("quinn_cid")));
 
     let miss_filter = parse_bpftool_reuseport_json(sample_json, Some("other_prog"));
     assert_eq!(miss_filter.status, EbpfCidStatus::NotAttached);
@@ -543,33 +688,204 @@ fn bpftool_ebpf_cid_steering_probe_and_parser() {
     let bad_json = parse_bpftool_reuseport_json("{not json", None);
     assert_eq!(bad_json.status, EbpfCidStatus::Unavailable);
 
-    let runner_ok = MockBpftoolRunner {
-        outcome: Ok(ExecOutput {
+    // Address matching checks (IPv4, wildcard, IPv6, port mismatch, IP mismatch):
+    assert!(listener_addr_matches("10.200.2.2:4433", "10.200.2.2:4433"));
+    assert!(listener_addr_matches("0.0.0.0:4433", "10.200.2.2:4433"));
+    assert!(listener_addr_matches("*:4433", "10.200.2.2:4433"));
+    assert!(listener_addr_matches("[::]:4433", "[2001:db8::1]:4433"));
+    assert!(!listener_addr_matches("10.200.2.2:8443", "10.200.2.2:4433"));
+    assert!(!listener_addr_matches("127.0.0.1:4433", "10.200.2.2:4433"));
+
+    // Parse sockarray cookies (both integer and little-endian byte array formats):
+    let cookies = parse_bpftool_sockarray_cookies(
+        r#"[
+            {"key": 0, "formatted": {"value": 6699}},
+            {"key": 1, "value": ["0x2c", "0x1a", "0x00", "0x00", "0x00", "0x00", "0x00", "0x00"]}
+        ]"#,
+    )
+    .unwrap();
+    assert!(cookies.contains(&0x1a2b)); // 6699 == 0x1a2b
+    assert!(cookies.contains(&0x1a2c));
+
+    let target = ListenerReuseportTarget {
+        bind_addr: "10.200.2.2:4433".to_owned(),
+        server_pid: Some(4242),
+    };
+
+    // Case A: Another service on port 8443 uses prog 42; candidate on 10.200.2.2:4433 has NO attachment!
+    let ss_other_service = "\
+State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+UNCONN 0      0      10.200.2.2:8443    0.0.0.0:*         users:((\"other-svc\",pid=9999,fd=9)) ino:101 sk:5555 <->
+\t bpf_prog_id:42 reuseport_group:other-8443
+UNCONN 0      0      10.200.2.2:4433    0.0.0.0:*         users:((\"ref-server\",pid=4242,fd=12)) ino:201 sk:1a2b <->
+UNCONN 0      0      10.200.2.2:4433    0.0.0.0:*         users:((\"ref-server\",pid=4242,fd=13)) ino:202 sk:1a2c <->
+";
+    let parsed_socks = parse_ss_udp_listeners(ss_other_service);
+    assert_eq!(parsed_socks.len(), 3);
+    let mut other_map_show = BTreeMap::new();
+    other_map_show.insert(
+        99,
+        r#"{"id": 99, "type": "reuseport_sockarray"}"#.to_owned(),
+    );
+    let mut other_map_dump = BTreeMap::new();
+    // Map 99 only holds the other service's cookie 0x5555, NOT 0x1a2b / 0x1a2c!
+    other_map_dump.insert(99, r#"[{"key": 0, "value": 21845}]"#.to_owned());
+    let runner_other_svc = MockEbpfCmdRunner {
+        bpftool_prog_out: Ok(ExecOutput {
             exit_code: 0,
             stdout: sample_json.to_owned(),
             stderr: String::new(),
         }),
+        ss_out: Ok(ExecOutput {
+            exit_code: 0,
+            stdout: ss_other_service.to_owned(),
+            stderr: String::new(),
+        }),
+        map_show: other_map_show.clone(),
+        map_dump: other_map_dump,
     };
-    let probed_ok = probe_ebpf_cid_steering(&runner_ok, Some("quinn_cid"));
-    assert_eq!(probed_ok.status, EbpfCidStatus::VerifiedAttached);
+    let res_other = probe_ebpf_cid_steering(&runner_other_svc, &target, Some("quinn_cid"));
+    assert_eq!(
+        res_other.status,
+        EbpfCidStatus::LoadedUnbound,
+        "program attached only to another service must report LoadedUnbound, got {res_other:?}"
+    );
+    assert!(!res_other.has_listener_verified_proof(Some("quinn_cid")));
 
-    let runner_eperm = MockBpftoolRunner {
-        outcome: Ok(ExecOutput {
+    // Case B: Sockarray map 99 contains the EXACT kernel cookies (0x1a2b, 0x1a2c) of candidate listener's sockets!
+    let mut matching_map_dump = BTreeMap::new();
+    matching_map_dump.insert(
+        99,
+        r#"[
+            {"key": 0, "value": ["0x2b", "0x1a", "0x00", "0x00", "0x00", "0x00", "0x00", "0x00"]},
+            {"key": 1, "value": ["0x2c", "0x1a", "0x00", "0x00", "0x00", "0x00", "0x00", "0x00"]}
+        ]"#
+        .to_owned(),
+    );
+    let runner_sockarray_ok = MockEbpfCmdRunner {
+        bpftool_prog_out: Ok(ExecOutput {
+            exit_code: 0,
+            stdout: sample_json.to_owned(),
+            stderr: String::new(),
+        }),
+        ss_out: Ok(ExecOutput {
+            exit_code: 0,
+            stdout: ss_other_service.to_owned(),
+            stderr: String::new(),
+        }),
+        map_show: other_map_show,
+        map_dump: matching_map_dump,
+    };
+    let res_sockarray = probe_ebpf_cid_steering(&runner_sockarray_ok, &target, Some("quinn_cid"));
+    assert_eq!(res_sockarray.status, EbpfCidStatus::VerifiedAttached);
+    assert_eq!(res_sockarray.program_id, Some(42));
+    assert_eq!(
+        res_sockarray.listener_addr.as_deref(),
+        Some("10.200.2.2:4433")
+    );
+    assert_eq!(
+        res_sockarray.reuseport_group_id.as_deref(),
+        Some("sockarray-map-99")
+    );
+    assert_eq!(res_sockarray.listener_socket_count, Some(2));
+    assert!(res_sockarray.has_listener_verified_proof(Some("quinn_cid")));
+
+    // Case C: Direct `bpf_prog_id:42` + `reuseport_group:quic-4433` on every candidate socket!
+    let ss_direct = "\
+State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+UNCONN 0      0      10.200.2.2:4433    0.0.0.0:*         users:((\"ref-server\",pid=4242,fd=12)) ino:201 sk:1a2b <->
+\t bpf_prog_id:42 reuseport_group:quic-4433
+UNCONN 0      0      10.200.2.2:4433    0.0.0.0:*         users:((\"ref-server\",pid=4242,fd=13)) ino:202 sk:1a2c <->
+\t bpf_prog_id:42 reuseport_group:quic-4433
+";
+    let runner_direct = MockEbpfCmdRunner {
+        bpftool_prog_out: Ok(ExecOutput {
+            exit_code: 0,
+            stdout: sample_json.to_owned(),
+            stderr: String::new(),
+        }),
+        ss_out: Ok(ExecOutput {
+            exit_code: 0,
+            stdout: ss_direct.to_owned(),
+            stderr: String::new(),
+        }),
+        map_show: BTreeMap::new(),
+        map_dump: BTreeMap::new(),
+    };
+    let res_direct = probe_ebpf_cid_steering(&runner_direct, &target, Some("quinn_cid"));
+    assert_eq!(res_direct.status, EbpfCidStatus::VerifiedAttached);
+    assert_eq!(res_direct.reuseport_group_id.as_deref(), Some("quic-4433"));
+    assert_eq!(res_direct.listener_socket_count, Some(2));
+
+    // Case D: Wrong PID target -> LoadedUnbound (different process owns the listener).
+    let wrong_pid_target = ListenerReuseportTarget {
+        bind_addr: "10.200.2.2:4433".to_owned(),
+        server_pid: Some(7777),
+    };
+    assert_eq!(
+        probe_ebpf_cid_steering(&runner_direct, &wrong_pid_target, Some("quinn_cid")).status,
+        EbpfCidStatus::LoadedUnbound
+    );
+
+    // Case E: `bpftool` EPERM / missing and `ss` missing -> Unavailable.
+    let runner_eperm = MockEbpfCmdRunner {
+        bpftool_prog_out: Ok(ExecOutput {
             exit_code: 1,
             stdout: String::new(),
             stderr: "Error: can't get next program: Operation not permitted".to_owned(),
         }),
+        ss_out: Ok(ExecOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        }),
+        map_show: BTreeMap::new(),
+        map_dump: BTreeMap::new(),
     };
-    let probed_eperm = probe_ebpf_cid_steering(&runner_eperm, None);
+    let probed_eperm = probe_ebpf_cid_steering(&runner_eperm, &target, None);
     assert_eq!(probed_eperm.status, EbpfCidStatus::Unavailable);
     assert!(probed_eperm.details.contains("status 1"));
 
-    let runner_missing = MockBpftoolRunner {
-        outcome: Err("No such file or directory".to_owned()),
+    let runner_missing = MockEbpfCmdRunner {
+        bpftool_prog_out: Err("No such file or directory".to_owned()),
+        ss_out: Err("No such file or directory".to_owned()),
+        map_show: BTreeMap::new(),
+        map_dump: BTreeMap::new(),
     };
-    let probed_missing = probe_ebpf_cid_steering(&runner_missing, None);
+    let probed_missing = probe_ebpf_cid_steering(&runner_missing, &target, None);
     assert_eq!(probed_missing.status, EbpfCidStatus::Unavailable);
     assert!(probed_missing.details.contains("bpftool unavailable"));
+
+    let runner_ss_missing = MockEbpfCmdRunner {
+        bpftool_prog_out: Ok(ExecOutput {
+            exit_code: 0,
+            stdout: sample_json.to_owned(),
+            stderr: String::new(),
+        }),
+        ss_out: Err("ss not found".to_owned()),
+        map_show: BTreeMap::new(),
+        map_dump: BTreeMap::new(),
+    };
+    let probed_ss_missing = probe_ebpf_cid_steering(&runner_ss_missing, &target, Some("quinn_cid"));
+    assert_eq!(probed_ss_missing.status, EbpfCidStatus::Unavailable);
+    assert!(probed_ss_missing.details.contains("`ss` unavailable"));
+
+    // Evidence aggregator checks:
+    assert!(summarize_ebpf_cid_evidence_samples(&[None, None], Some("quinn_cid"), 2).is_none());
+    let partial =
+        summarize_ebpf_cid_evidence_samples(&[Some(&res_direct), None], Some("quinn_cid"), 2)
+            .unwrap();
+    assert_eq!(partial.status, EbpfCidStatus::Unavailable);
+    let too_few =
+        summarize_ebpf_cid_evidence_samples(&[Some(&res_direct)], Some("quinn_cid"), 4).unwrap();
+    assert_eq!(too_few.status, EbpfCidStatus::LoadedUnbound);
+    let ok_agg = summarize_ebpf_cid_evidence_samples(
+        &[Some(&res_direct), Some(&res_sockarray)],
+        Some("quinn_cid"),
+        2,
+    )
+    .unwrap();
+    assert_eq!(ok_agg.status, EbpfCidStatus::VerifiedAttached);
 }
 
 // ============================================================================
@@ -753,10 +1069,16 @@ endpoints = 1
         ebpf_cid_program: Some("quinn_cid".to_owned()),
         ..TopologyConfig::default()
     };
-    let guard = evaluate_profile_topology_safety(&emitted, &ver_cfg, &[16], None);
+    assert!(
+        !evaluate_profile_topology_safety(&emitted, &ver_cfg, &[16], None).passed,
+        "missing confirmation eBPF evidence must reject multi-endpoint override"
+    );
+    let verified_probe =
+        verified_listener_probe("quinn_cid_route", 42, "10.200.2.2:4433", "grp-4433", 4);
+    let guard = evaluate_profile_topology_safety(&emitted, &ver_cfg, &[16], Some(&verified_probe));
     assert!(
         guard.passed,
-        "expected coherent class when override: {:?}",
+        "expected coherent class when override with listener proof: {:?}",
         guard.errors
     );
 }
@@ -993,6 +1315,61 @@ endpoints = [1, 2, 4]
                     ));
                 }
             }
+        }
+    }
+    let no_ebpf_dir = dir.join("no-ebpf");
+    fs::create_dir_all(&no_ebpf_dir).unwrap();
+    let confirm_path_no_ebpf = no_ebpf_dir.join("confirm-0-X64.jsonl");
+    write_trials_jsonl(&confirm_path_no_ebpf, &confirm_recs).unwrap();
+
+    // 6a. Fresh host where `[topology].ebpf_cid_routing = "verified"` is configured
+    //     but confirmation trials carry NO eBPF attachment evidence -> MUST FAIL CLOSED!
+    let mut no_ebpf_emit = EmitOptions::new(PipelineMode::Tune, "edge-gw");
+    no_ebpf_emit.confirm_files = vec![confirm_path_no_ebpf.clone()];
+    no_ebpf_emit.fit_path = Some(fit_path.clone());
+    no_ebpf_emit.profile_path = Some(base_profile_path.clone());
+    no_ebpf_emit.out_dir = Some(dir.join("tuning/edge-gw-denied"));
+    let missing_err = run_emit(&harness, &plan, &no_ebpf_emit).unwrap_err();
+    assert!(
+        missing_err.to_string().contains("topology.reuseport")
+            && missing_err
+                .to_string()
+                .contains("no confirmation evidence was recorded"),
+        "Tune mode must reject verified config without confirmation eBPF evidence, got: {missing_err}"
+    );
+
+    // 6b. Missing evidence falls back to explicit `allow_unsafe_reuseport_migration = true` with warning!
+    let mut opt_in_harness = harness.clone();
+    opt_in_harness.topology.allow_unsafe_reuseport_migration = true;
+    let mut opt_in_emit = EmitOptions::new(PipelineMode::Tune, "edge-gw");
+    opt_in_emit.confirm_files = vec![confirm_path_no_ebpf];
+    opt_in_emit.fit_path = Some(fit_path.clone());
+    opt_in_emit.profile_path = Some(base_profile_path.clone());
+    opt_in_emit.out_dir = Some(dir.join("tuning/edge-gw-opt-in"));
+    let opt_in_out = run_emit(&opt_in_harness, &plan, &opt_in_emit).unwrap();
+    assert!(opt_in_out.report.overall_passed);
+    assert!(
+        opt_in_out
+            .report
+            .notes
+            .iter()
+            .any(|n| n
+                .contains("falling back to explicit `allow_unsafe_reuseport_migration = true`")),
+        "expected opt-in fallback warning in notes: {:?}",
+        opt_in_out.report.notes
+    );
+
+    // 6c. Stamp listener-specific verified eBPF CID evidence onto confirmation trials -> SUCCEEDS!
+    let verified_evidence = verified_listener_probe(
+        "quinn_cid_steering",
+        88,
+        "10.200.2.2:4433",
+        "sockarray-map-55",
+        expected_endpoints,
+    );
+    for rec in &mut confirm_recs {
+        if !rec.is_baseline {
+            rec.ebpf_cid_evidence = Some(verified_evidence.clone());
         }
     }
     let confirm_path = dir.join("confirm-0-X64.jsonl");
@@ -1276,13 +1653,96 @@ endpoints = 2
         cls.coherence_errors
     );
 
-    // Re-run Verify with verified eBPF CID steering -> Verified!
+    // Configured `ebpf_cid_routing = "verified"` + program name WITHOUT confirmation evidence
+    // (fresh host) MUST FAIL CLOSED in Verify mode too!
     let verified_harness = HarnessConfig::from_toml_str(&format!(
         "{}\n[topology]\nebpf_cid_routing = \"verified\"\nebpf_cid_program = \"quinn_cid_ebpf\"\n",
         base_harness_prefix()
     ))
     .unwrap();
-    let allowed = run_emit(&verified_harness, &plan, &emit_opts).unwrap();
+    let denied_fresh = run_emit(&verified_harness, &plan, &emit_opts).unwrap();
+    assert!(!denied_fresh.report.overall_passed);
+    assert_eq!(
+        denied_fresh.report.per_class[&fp16.class_id()].verdict,
+        ClassVerdict::CoherenceFailed
+    );
+    assert!(
+        denied_fresh.report.per_class[&fp16.class_id()]
+            .coherence_errors
+            .iter()
+            .any(|e| e.contains("no confirmation evidence was recorded")),
+        "expected missing confirmation evidence error, got: {:?}",
+        denied_fresh.report.per_class[&fp16.class_id()].coherence_errors
+    );
+
+    // Explicit opt-in fallback (`allow_unsafe_reuseport_migration = true`) passes Verify with warning.
+    let mut verify_opt_in_harness = verified_harness.clone();
+    verify_opt_in_harness
+        .topology
+        .allow_unsafe_reuseport_migration = true;
+    let opt_in_verified = run_emit(&verify_opt_in_harness, &plan, &emit_opts).unwrap();
+    assert!(opt_in_verified.report.overall_passed);
+    assert_eq!(
+        opt_in_verified.report.per_class[&fp16.class_id()].verdict,
+        ClassVerdict::Verified
+    );
+    assert!(
+        opt_in_verified.report.per_class[&fp16.class_id()]
+            .coherence_warnings
+            .iter()
+            .any(|w| w.contains("allow_unsafe_reuseport_migration = true"))
+    );
+
+    // Host-wide `LoadedUnbound` evidence (program owned by another service) MUST FAIL CLOSED in Verify!
+    let mut unbound_recs = confirm_recs.clone();
+    let unbound_ev = EbpfCidProbeResult {
+        status: EbpfCidStatus::LoadedUnbound,
+        program_name: Some("quinn_cid_ebpf".to_owned()),
+        program_id: Some(77),
+        listener_addr: Some("10.200.2.2:4433".to_owned()),
+        reuseport_group_id: None,
+        listener_socket_count: Some(2),
+        details: "program loaded host-wide on another service, not candidate listener".to_owned(),
+    };
+    for rec in &mut unbound_recs {
+        if !rec.is_baseline {
+            rec.ebpf_cid_evidence = Some(unbound_ev.clone());
+        }
+    }
+    let unbound_dir = dir.join("unbound");
+    fs::create_dir_all(&unbound_dir).unwrap();
+    let unbound_confirm_path = unbound_dir.join("confirm-0-X64.jsonl");
+    write_trials_jsonl(&unbound_confirm_path, &unbound_recs).unwrap();
+    let mut unbound_emit_opts = emit_opts.clone();
+    unbound_emit_opts.confirm_files = vec![unbound_confirm_path];
+    let denied_unbound = run_emit(&verified_harness, &plan, &unbound_emit_opts).unwrap();
+    assert!(!denied_unbound.report.overall_passed);
+    assert_eq!(
+        denied_unbound.report.per_class[&fp16.class_id()].verdict,
+        ClassVerdict::CoherenceFailed
+    );
+    assert!(
+        denied_unbound.report.per_class[&fp16.class_id()]
+            .coherence_errors
+            .iter()
+            .any(|e| e.contains("LoadedUnbound"))
+    );
+
+    // Carrying listener-specific `VerifiedAttached` confirmation evidence -> Verified!
+    let mut verified_recs = confirm_recs;
+    let ok_ev = verified_listener_probe("quinn_cid_ebpf", 77, "10.200.2.2:4433", "quic-4433", 2);
+    for rec in &mut verified_recs {
+        if !rec.is_baseline {
+            rec.ebpf_cid_evidence = Some(ok_ev.clone());
+        }
+    }
+    let verified_dir = dir.join("verified");
+    fs::create_dir_all(&verified_dir).unwrap();
+    let verified_confirm_path = verified_dir.join("confirm-0-X64.jsonl");
+    write_trials_jsonl(&verified_confirm_path, &verified_recs).unwrap();
+    let mut verified_emit_opts = emit_opts;
+    verified_emit_opts.confirm_files = vec![verified_confirm_path];
+    let allowed = run_emit(&verified_harness, &plan, &verified_emit_opts).unwrap();
     assert!(allowed.report.overall_passed);
     assert_eq!(
         allowed.report.per_class[&fp16.class_id()].verdict,
@@ -1415,4 +1875,405 @@ endpoints = 2
             && tune_err.to_string().contains("SO_REUSEPORT"),
         "Tune mode must fail closed on unopted multi-endpoint profile, got: {tune_err}"
     );
+}
+
+#[test]
+fn listener_addr_matches_url_and_per_class_required_sockets_heterogeneous_profile() {
+    assert!(listener_addr_matches(
+        "10.200.2.2:4433",
+        "https://10.200.2.2:4433/echo"
+    ));
+    assert!(listener_addr_matches(
+        "[::]:4433",
+        "quic://[2001:db8::1]:4433/stream"
+    ));
+    assert!(!listener_addr_matches(
+        "10.200.2.2:4434",
+        "https://10.200.2.2:4433/echo"
+    ));
+
+    let profile = Profile::from_toml_str(
+        r#"
+schema_version = 2
+
+[socket.quic]
+reuse_port = true
+
+[quinn.public]
+socket = "quic"
+endpoints = 2
+
+[[quinn.public.when]]
+match = { cpus = 16 }
+endpoints = 4
+"#,
+    )
+    .unwrap();
+    let topo = TopologyConfig {
+        ebpf_cid_routing: EbpfCidRoutingMode::Verified,
+        ebpf_cid_program: Some("/sys/fs/bpf/quinn_cid_steering".to_owned()),
+        allow_unsafe_reuseport_migration: false,
+        min_confirm_vcpus: 4,
+        ..TopologyConfig::default()
+    };
+    let probe_2_sockets = EbpfCidProbeResult {
+        status: EbpfCidStatus::VerifiedAttached,
+        program_name: Some("quinn_cid_steering".to_owned()),
+        program_id: Some(42),
+        listener_addr: Some("10.200.2.2:4433".to_owned()),
+        reuseport_group_id: Some("sockarray-map-9".to_owned()),
+        listener_socket_count: Some(2),
+        details: "verified 2 sockets".to_owned(),
+    };
+
+    // Global profile check requires max_endpoints = 4, so 2 sockets fail globally:
+    let global_rep =
+        evaluate_profile_topology_safety(&profile, &topo, &[4], Some(&probe_2_sockets));
+    assert!(!global_rep.passed);
+
+    // Per-class check for a 4-vCPU class resolving to `endpoints = 2` passes with 2 verified sockets:
+    let class_rep = evaluate_profile_topology_safety_with_required_sockets(
+        &profile,
+        &topo,
+        &[4],
+        Some(&probe_2_sockets),
+        Some(2),
+    );
+    assert!(
+        class_rep.passed,
+        "4-vCPU class resolving to endpoints=2 must pass with 2 verified reuseport sockets: {:?}",
+        class_rep.errors
+    );
+
+    // While a 16-vCPU class resolving to `endpoints = 4` still rejects only 2 sockets:
+    let big_class_rep = evaluate_profile_topology_safety_with_required_sockets(
+        &profile,
+        &topo,
+        &[16],
+        Some(&probe_2_sockets),
+        Some(4),
+    );
+    assert!(!big_class_rep.passed);
+}
+
+#[test]
+fn capture_server_ebpf_evidence_and_probe_error_paths_fail_closed() {
+    struct MockServerProvider {
+        progs_json: String,
+        ss_out: String,
+        map_show_json: String,
+        map_dump_json: String,
+    }
+    impl Provider for MockServerProvider {
+        fn name(&self) -> &'static str {
+            "mock-ebpf"
+        }
+        fn provision(&self, _: &TopologySpec) -> Result<ProvisionedNodes, ProviderError> {
+            unreachable!()
+        }
+        fn fingerprint(&self, _: &NodeHandle) -> Result<HostFingerprint, ProviderError> {
+            unreachable!()
+        }
+        fn exec(&self, _: &NodeHandle, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+            let stdout = if req.program == "bpftool"
+                && req.args.first().map(String::as_str) == Some("prog")
+            {
+                self.progs_json.clone()
+            } else if req.program == "ss" {
+                self.ss_out.clone()
+            } else if req.program == "bpftool"
+                && req.args.get(1).map(String::as_str) == Some("show")
+            {
+                self.map_show_json.clone()
+            } else {
+                self.map_dump_json.clone()
+            };
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+        fn push(&self, _: &NodeHandle, _: &[FileTransfer]) -> Result<(), ProviderError> {
+            unreachable!()
+        }
+        fn teardown(&self, _: &str) -> Result<(), ProviderError> {
+            unreachable!()
+        }
+        fn estimate_cost(
+            &self,
+            _: &TopologySpec,
+            _: Duration,
+        ) -> Result<CostEstimate, ProviderError> {
+            unreachable!()
+        }
+    }
+
+    let dir = temp_dir("ebpf-capture-edges");
+    let multi_profile_path = dir.join("multi.toml");
+    fs::write(
+        &multi_profile_path,
+        r#"
+schema_version = 2
+[socket.quic]
+reuse_port = true
+[quinn.public]
+socket = "quic"
+endpoints = 2
+"#,
+    )
+    .unwrap();
+
+    let harness_disabled = HarnessConfig::from_toml_str(&format!(
+        "{}\n[topology]\nallow_unsafe_reuseport_migration = true\n",
+        base_harness_prefix()
+    ))
+    .unwrap();
+    let server_node = NodeHandle {
+        id: "srv".to_owned(),
+        role: NodeRole::Server,
+        address: "10.200.2.2".to_owned(),
+        namespace: Some("tt-srv".to_owned()),
+        interface: Some("veth-srv".to_owned()),
+        allowed_cpus: vec![0, 1],
+        metadata: BTreeMap::new(),
+    };
+    let provider = MockServerProvider {
+        progs_json: r#"[{"id":77,"type":"sk_reuseport","name":"quinn_cid_steering","map_ids":[11]}]"#.to_owned(),
+        ss_out: "UNCONN 0 0 10.200.2.2:4433 0.0.0.0:* users:((\"ref-server\",pid=900,fd=7)) ino:101 sk:0x1001 bpf_prog_id:77\nUNCONN 0 0 10.200.2.2:4433 0.0.0.0:* users:((\"ref-server\",pid=900,fd=8)) ino:102 sk:0x1002 bpf_prog_id:77\n".to_owned(),
+        map_show_json: r#"{"id":11,"type":"reuseport_sockarray"}"#.to_owned(),
+        map_dump_json: r#"[]"#.to_owned(),
+    };
+
+    let make_spec = |is_baseline: bool,
+                     profile_path: Option<PathBuf>,
+                     knobs: BTreeMap<String, KnobValue>| TrialExecutionSpec {
+        run_id: "r1".to_owned(),
+        shard_id: "s0".to_owned(),
+        candidate_id: if is_baseline {
+            "baseline".to_owned()
+        } else {
+            "c1".to_owned()
+        },
+        is_baseline,
+        profile_path,
+        scenario_name: "lan".to_owned(),
+        regime: Regime::Peak,
+        offered_rps: 100.0,
+        duration: Duration::from_secs(1),
+        warmup: Duration::from_secs(0),
+        pair_index: Some(0),
+        ab_order: None,
+        qdisc: "fq".to_owned(),
+        sysctls: BTreeMap::new(),
+        knobs,
+        loadgen_bin: None,
+        quinn_ca_cert: None,
+        max_bytes: None,
+        probe_ready_helper: None,
+        contamination: ContaminationThresholds::default(),
+        max_retries: 0,
+    };
+
+    // Baseline and single-endpoint disabled trials skip probing:
+    assert!(
+        capture_server_ebpf_cid_evidence(
+            &provider,
+            &server_node,
+            &harness_disabled,
+            &make_spec(true, None, BTreeMap::new())
+        )
+        .is_none()
+    );
+    assert!(
+        capture_server_ebpf_cid_evidence(
+            &provider,
+            &server_node,
+            &harness_disabled,
+            &make_spec(false, None, BTreeMap::new())
+        )
+        .is_none()
+    );
+
+    // Multi-endpoint knob triggers live capture via provider.exec:
+    let mut knobs = BTreeMap::new();
+    knobs.insert("quinn.public.endpoints".to_owned(), KnobValue::Int(2));
+    let cap_knob = capture_server_ebpf_cid_evidence(
+        &provider,
+        &server_node,
+        &harness_disabled,
+        &make_spec(false, None, knobs),
+    )
+    .expect("multi-endpoint knob must capture eBPF evidence");
+    assert_eq!(cap_knob.status, EbpfCidStatus::VerifiedAttached);
+    assert_eq!(cap_knob.listener_socket_count, Some(2));
+
+    // Multi-endpoint profile_path also triggers capture:
+    let cap_prof = capture_server_ebpf_cid_evidence(
+        &provider,
+        &server_node,
+        &harness_disabled,
+        &make_spec(false, Some(multi_profile_path), BTreeMap::new()),
+    )
+    .expect("multi-endpoint profile must capture eBPF evidence");
+    assert_eq!(cap_prof.status, EbpfCidStatus::VerifiedAttached);
+
+    // Probe error paths: bpftool exit!=0, bpftool Err, invalid JSON, empty progs, ss exit!=0, ss Err, non-sockarray map.
+    struct FnRunner<F>(F);
+    impl<F: Fn(&ExecRequest) -> Result<ExecOutput, ProviderError> + Send + Sync> CommandRunner
+        for FnRunner<F>
+    {
+        fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+            (self.0)(req)
+        }
+    }
+    let target = ListenerReuseportTarget {
+        bind_addr: "10.200.2.2:4433".to_owned(),
+        server_pid: None,
+    };
+    let r_bpftool_fail = probe_ebpf_cid_steering(
+        &FnRunner(|_: &ExecRequest| {
+            Ok(ExecOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "EPERM".to_owned(),
+            })
+        }),
+        &target,
+        None,
+    );
+    assert_eq!(r_bpftool_fail.status, EbpfCidStatus::Unavailable);
+
+    let r_bpftool_err = probe_ebpf_cid_steering(
+        &FnRunner(|_: &ExecRequest| {
+            Err(ProviderError::Telemetry {
+                reason: "spawn bpftool: ENOENT".to_owned(),
+            })
+        }),
+        &target,
+        None,
+    );
+    assert_eq!(r_bpftool_err.status, EbpfCidStatus::Unavailable);
+
+    let r_bad_json = probe_ebpf_cid_steering(
+        &FnRunner(|_: &ExecRequest| {
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "{not json".to_owned(),
+                stderr: String::new(),
+            })
+        }),
+        &target,
+        None,
+    );
+    assert_eq!(r_bad_json.status, EbpfCidStatus::Unavailable);
+
+    let r_empty = probe_ebpf_cid_steering(
+        &FnRunner(|_: &ExecRequest| {
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "[]".to_owned(),
+                stderr: String::new(),
+            })
+        }),
+        &target,
+        Some("quinn_cid"),
+    );
+    assert_eq!(r_empty.status, EbpfCidStatus::NotAttached);
+
+    let r_ss_fail = probe_ebpf_cid_steering(
+        &FnRunner(|req: &ExecRequest| {
+            if req.program == "bpftool" {
+                Ok(ExecOutput {
+                    exit_code: 0,
+                    stdout: r#"[{"id":5,"type":"sk_reuseport","name":"quinn_cid","map_ids":[]}]"#
+                        .to_owned(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ExecOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: "ss error".to_owned(),
+                })
+            }
+        }),
+        &target,
+        None,
+    );
+    assert_eq!(r_ss_fail.status, EbpfCidStatus::Unavailable);
+
+    let r_ss_err = probe_ebpf_cid_steering(
+        &FnRunner(|req: &ExecRequest| {
+            if req.program == "bpftool" {
+                Ok(ExecOutput {
+                    exit_code: 0,
+                    stdout: r#"[{"id":5,"type":"sk_reuseport","name":"quinn_cid","map_ids":[]}]"#
+                        .to_owned(),
+                    stderr: String::new(),
+                })
+            } else {
+                Err(ProviderError::Telemetry {
+                    reason: "ss missing".to_owned(),
+                })
+            }
+        }),
+        &target,
+        None,
+    );
+    assert_eq!(r_ss_err.status, EbpfCidStatus::Unavailable);
+
+    // Non-sockarray map is skipped, leaving loaded program unbound:
+    let r_non_sockarray = probe_ebpf_cid_steering(
+        &FnRunner(|req: &ExecRequest| {
+            if req.program == "bpftool" && req.args.first().map(String::as_str) == Some("prog") {
+                Ok(ExecOutput {
+                    exit_code: 0,
+                    stdout: r#"[{"id":5,"type":"sk_reuseport","name":"quinn_cid","map_ids":[88]}]"#
+                        .to_owned(),
+                    stderr: String::new(),
+                })
+            } else if req.program == "ss" {
+                Ok(ExecOutput { exit_code: 0, stdout: "udp UNCONN 0 0 10.200.2.2:4433 0.0.0.0:* users:((\"srv\",pid=10,fd=3))\n\tino:50 sk:0xaa reuseport_group:grp-1\n".to_owned(), stderr: String::new() })
+            } else {
+                Ok(ExecOutput {
+                    exit_code: 0,
+                    stdout: r#"{"id":88,"type":"hash"}"#.to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }),
+        &target,
+        None,
+    );
+    assert_eq!(r_non_sockarray.status, EbpfCidStatus::LoadedUnbound);
+
+    // Parse byte-array sockarray cookies & continuation lines in `ss`:
+    let cookies = parse_bpftool_sockarray_cookies(
+        r#"[{"key":["0x00","0x00","0x00","0x00"],"value":["0x01","0x10","0x00","0x00","0x00","0x00","0x00","0x00"]}]"#,
+    )
+    .unwrap();
+    assert!(cookies.contains(&0x1001));
+    let parsed_ss = parse_ss_udp_listeners(
+        "Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port\nudp UNCONN 0 0 [::1]:4433 [::]:* users:((\"srv\",pid=42,fd=5))\n\tino:99 sk:0x2002 reuseport_group:rg-9\n",
+    );
+    assert_eq!(parsed_ss.len(), 1);
+    assert_eq!(parsed_ss[0].reuseport_group.as_deref(), Some("rg-9"));
+    assert_eq!(parsed_ss[0].socket_cookie, Some(0x2002));
+
+    // summarize_ebpf_cid_evidence_samples edge cases:
+    assert!(summarize_ebpf_cid_evidence_samples(&[], None, 2).is_none());
+    assert!(summarize_ebpf_cid_evidence_samples(&[None, None], None, 2).is_none());
+    let partial = summarize_ebpf_cid_evidence_samples(&[Some(&cap_knob), None], None, 2).unwrap();
+    assert_eq!(partial.status, EbpfCidStatus::Unavailable);
+    let too_few = summarize_ebpf_cid_evidence_samples(&[Some(&cap_knob)], None, 4).unwrap();
+    assert_eq!(too_few.status, EbpfCidStatus::LoadedUnbound);
+    let wrong_prog =
+        summarize_ebpf_cid_evidence_samples(&[Some(&cap_knob)], Some("other_prog"), 2).unwrap();
+    assert_eq!(
+        wrong_prog.program_name.as_deref(),
+        Some("quinn_cid_steering")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

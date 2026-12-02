@@ -5692,6 +5692,9 @@ pub struct TrialAttemptObservation {
     pub nstat_client_after: Option<BTreeMap<String, u64>>,
     /// Per-workload loadgen JSON reports collected during the trial.
     pub loadgen_reports: Vec<LoadgenSummaryReport>,
+    /// Optional listener-specific eBPF `sk_reuseport` CID-steering evidence
+    /// captured while the candidate server was listening inside `netns: server`.
+    pub ebpf_cid_evidence: Option<crate::topology::EbpfCidProbeResult>,
 }
 
 /// Evaluated single attempt produced by [`evaluate_trial_observation`].
@@ -5960,6 +5963,7 @@ pub fn evaluate_trial_observation(
             verified_active: cli_qdisc_rep.ok,
             observed_packets: cli_qdisc_rep.packets_delta.unwrap_or(0),
         }),
+        ebpf_cid_evidence: obs.ebpf_cid_evidence.clone(),
         knobs: spec.knobs.clone(),
         status,
         timestamp_unix_ms,
@@ -6968,6 +6972,8 @@ pub fn run_local_netns_trial(
         let nstat_client_after = provider.snapshot_nstat(client_ns).ok();
         let proc_stat_after = read_host_proc_stat_cpu().ok();
         let qdisc_after_res = provider.read_endpoint_qdisc_stats(&prefix);
+        let ebpf_cid_evidence =
+            capture_server_ebpf_cid_evidence(provider, &nodes.server, harness, spec);
 
         // 8. Stop server process tree, clean stale probe socket, and restore sysctls.
         target_guard.stop();
@@ -7013,9 +7019,78 @@ pub fn run_local_netns_trial(
             nstat_client_before,
             nstat_client_after,
             loadgen_reports,
+            ebpf_cid_evidence,
         };
         evaluate_trial_observation(spec, &host_fp, &obs)
     })
+}
+
+/// Capture listener-specific `BPF_PROG_TYPE_SK_REUSEPORT` confirmation evidence
+/// from `server_node` when a non-baseline trial enables multi-endpoint QUIC
+/// sharding or `[topology].ebpf_cid_routing = "verified"`.
+pub fn capture_server_ebpf_cid_evidence<P: Provider>(
+    provider: &P,
+    server_node: &NodeHandle,
+    harness: &HarnessConfig,
+    spec: &TrialExecutionSpec,
+) -> Option<crate::topology::EbpfCidProbeResult> {
+    if spec.is_baseline {
+        return None;
+    }
+    let knobs_multi_endpoint = spec.knobs.iter().any(|(k, v)| {
+        k.starts_with("quinn.")
+            && k.ends_with(".endpoints")
+            && matches!(v, KnobValue::Int(n) if *n > 1)
+    });
+    let profile_multi_endpoint = spec
+        .profile_path
+        .as_deref()
+        .and_then(|p| tokio_tune::Profile::from_file(p).ok())
+        .is_some_and(|prof| {
+            prof.quinn.values().any(|q| {
+                q.endpoints.is_some_and(|e| e > 1)
+                    || q.when.iter().any(|w| w.endpoints.is_some_and(|e| e > 1))
+            })
+        });
+    let needs_probe = harness.topology.ebpf_cid_routing
+        == crate::harness_config::EbpfCidRoutingMode::Verified
+        || knobs_multi_endpoint
+        || profile_multi_endpoint;
+    if !needs_probe {
+        return None;
+    }
+    let quinn_wl = harness
+        .workloads
+        .iter()
+        .find(|w| w.driver == WorkloadDriver::Quinn)?;
+    let bind_addr = quinn_wl
+        .target
+        .clone()
+        .unwrap_or_else(|| format!("{}:4433", server_node.address));
+
+    struct ServerNetnsProbeRunner<'a, P: Provider> {
+        provider: &'a P,
+        server_node: &'a NodeHandle,
+    }
+    impl<P: Provider> CommandRunner for ServerNetnsProbeRunner<'_, P> {
+        fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+            self.provider.exec(self.server_node, req)
+        }
+    }
+
+    let runner = ServerNetnsProbeRunner {
+        provider,
+        server_node,
+    };
+    let target = crate::topology::ListenerReuseportTarget {
+        bind_addr,
+        server_pid: None,
+    };
+    Some(crate::topology::probe_ebpf_cid_steering(
+        &runner,
+        &target,
+        harness.topology.ebpf_cid_program.as_deref(),
+    ))
 }
 
 fn check_ready_helper_output(out: &ExecOutput) -> Result<bool, ProviderError> {

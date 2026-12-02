@@ -4730,6 +4730,7 @@ fn run_lightsail_half<A: LightsailApi, R: CommandRunner, C: Fn() -> Duration>(
                 client_netns: None,
                 server_qdisc: None,
                 client_qdisc: None,
+                ebpf_cid_evidence: None,
                 knobs: BTreeMap::new(),
                 status: TrialStatus::Valid,
                 timestamp_unix_ms,
