@@ -150,6 +150,8 @@ struct MockApiState {
     deleted: Vec<(String, String)>,
     fail_create_after: Option<usize>,
     fail_put_ports_on: Option<String>,
+    fail_get_instances_regions: std::collections::BTreeSet<String>,
+    fail_delete_on: std::collections::BTreeSet<String>,
     next_ip_octet: u8,
 }
 
@@ -251,6 +253,11 @@ impl LightsailApi for MockLightsailApi {
 
     fn get_instances(&self, region: &str) -> Result<Vec<LightsailInstanceInfo>, ProviderError> {
         let g = self.state.lock().unwrap();
+        if g.fail_get_instances_regions.contains(region) {
+            return Err(ProviderError::Telemetry {
+                reason: format!("ThrottlingException calling GetInstances in `{region}`"),
+            });
+        }
         Ok(g.instances
             .iter()
             .filter(|((r, _), _)| r == region)
@@ -280,6 +287,11 @@ impl LightsailApi for MockLightsailApi {
 
     fn delete_instance(&self, region: &str, name: &str) -> Result<(), ProviderError> {
         let mut g = self.state.lock().unwrap();
+        if g.fail_delete_on.contains(name) {
+            return Err(ProviderError::Telemetry {
+                reason: format!("simulated DeleteInstance throttling on `{name}`"),
+            });
+        }
         g.instances.remove(&(region.to_owned(), name.to_owned()));
         g.deleted.push((region.to_owned(), name.to_owned()));
         Ok(())
@@ -1622,4 +1634,84 @@ fn lightsail_edge_cases_keygen_ipv6_bundle_validation_posix_quoting_and_errors()
         "IPv6 scp destination must be bracketed: {:?}",
         last_scp.args
     );
+}
+
+#[test]
+fn teardown_accumulates_regional_discovery_and_deletion_failures_after_restart() {
+    let harness = sample_two_topology_harness(40.0, 50.0);
+    let runner_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88));
+    let mut cfg =
+        LightsailProviderConfig::from_harness(&harness, "use1-hub", runner_ip, None).unwrap();
+    cfg.ready_poll_interval = Duration::ZERO;
+
+    // Fresh provider with empty in-memory `tracked` state (simulating process restart):
+    // regional `GetInstances` is the sole source of instance names!
+    let api = MockLightsailApi::new(44.0, 24.0);
+    {
+        let mut st = api.state.lock().unwrap();
+        let mut tags = BTreeMap::new();
+        tags.insert("tokio-tune".to_owned(), "true".to_owned());
+        tags.insert("run_id".to_owned(), "restart-run".to_owned());
+        tags.insert("topology".to_owned(), "use1-hub".to_owned());
+        for (region, name) in [
+            ("us-east-1", "tt-restart-srv"),
+            ("us-east-1", "tt-restart-cli0"),
+            ("eu-west-1", "tt-restart-cli1"),
+        ] {
+            st.instances.insert(
+                (region.to_owned(), name.to_owned()),
+                LightsailInstanceInfo {
+                    name: name.to_owned(),
+                    region: region.to_owned(),
+                    availability_zone: Some(format!("{region}a")),
+                    bundle_id: "medium_3_0".to_owned(),
+                    blueprint_id: "ubuntu_24_04".to_owned(),
+                    state: "running".to_owned(),
+                    public_ip: Some("198.51.100.20".to_owned()),
+                    private_ip: Some("10.10.0.20".to_owned()),
+                    ipv6_addresses: Vec::new(),
+                    created_at_unix_secs: Some(1_700_000_000),
+                    tags: tags.clone(),
+                },
+            );
+        }
+        // Fail discovery in `eu-west-1` while keeping `us-east-1` reachable, AND
+        // also fail deletion of `tt-restart-cli0` in `us-east-1`.
+        st.fail_get_instances_regions.insert("eu-west-1".to_owned());
+        st.fail_delete_on.insert("tt-restart-cli0".to_owned());
+    }
+
+    let prov = LightsailProvider::with_ssh_keys(api, RecordingRunner::new(), cfg, test_ssh_keys())
+        .unwrap();
+    let err = prov.teardown("restart-run").expect_err(
+        "teardown must fail when a region cannot be discovered or an instance fails deletion",
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("eu-west-1") && msg.contains("retry required"),
+        "error must identify unreachable region `eu-west-1` for retry, got: {msg}"
+    );
+    assert!(
+        msg.contains("us-east-1/tt-restart-cli0"),
+        "error must also include DeleteInstance failure in reachable region, got: {msg}"
+    );
+
+    // Reachable `us-east-1/tt-restart-srv` MUST still have been deleted!
+    {
+        let st = prov.api().state.lock().unwrap();
+        assert_eq!(
+            st.deleted,
+            vec![("us-east-1".to_owned(), "tt-restart-srv".to_owned())],
+            "cleanup must still delete reachable instances in non-failing regions"
+        );
+    }
+
+    // Once transient faults clear, retrying teardown cleans up the remaining instances cleanly!
+    {
+        let mut st = prov.api().state.lock().unwrap();
+        st.fail_get_instances_regions.clear();
+        st.fail_delete_on.clear();
+    }
+    prov.teardown("restart-run").unwrap();
+    assert!(prov.api().state.lock().unwrap().instances.is_empty());
 }

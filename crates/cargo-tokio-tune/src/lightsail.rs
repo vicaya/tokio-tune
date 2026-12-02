@@ -2818,33 +2818,48 @@ impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
             }
         }
 
+        let mut errs = Vec::new();
+
         // Also scan topology regions for any matching tagged instances so teardown
         // remains idempotent even across process restarts (always delete, never stop).
-        if let Ok(topo) = self.config.topology() {
-            let mut regions = BTreeSet::new();
-            regions.insert(topo.server.region.clone());
-            for c in &topo.clients {
-                regions.insert(c.region.clone());
-            }
-            for reg in regions {
-                if let Ok(instances) = self.api.get_instances(&reg) {
-                    for inst in instances {
-                        if inst.tags.get("tokio-tune").map(String::as_str) == Some("true")
-                            && inst.tags.get("run_id").map(String::as_str) == Some(run_id)
-                            && inst.tags.get("topology").map(String::as_str)
-                                == Some(topo.name.as_str())
-                        {
-                            to_delete.insert((reg.clone(), inst.name));
+        // Accumulate discovery failures alongside deletion failures so a throttled or
+        // unreachable region never silently reports Ok(()).
+        match self.config.topology() {
+            Ok(topo) => {
+                let mut regions = BTreeSet::new();
+                regions.insert(topo.server.region.clone());
+                for c in &topo.clients {
+                    regions.insert(c.region.clone());
+                }
+                for reg in regions {
+                    match self.api.get_instances(&reg) {
+                        Ok(instances) => {
+                            for inst in instances {
+                                if inst.tags.get("tokio-tune").map(String::as_str) == Some("true")
+                                    && inst.tags.get("run_id").map(String::as_str) == Some(run_id)
+                                    && inst.tags.get("topology").map(String::as_str)
+                                        == Some(topo.name.as_str())
+                                {
+                                    to_delete.insert((reg.clone(), inst.name));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            errs.push(format!(
+                                "region `{reg}` GetInstances discovery failed (retry required): {e}"
+                            ));
                         }
                     }
                 }
             }
+            Err(e) => {
+                errs.push(format!("topology lookup failed (retry required): {e}"));
+            }
         }
 
-        let mut errs = Vec::new();
         for (region, name) in to_delete {
             if let Err(e) = self.api.delete_instance(&region, &name) {
-                errs.push(format!("{region}/{name}: {e}"));
+                errs.push(format!("{region}/{name} DeleteInstance failed: {e}"));
             }
         }
         if errs.is_empty() {
@@ -2852,7 +2867,7 @@ impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
         } else {
             Err(ProviderError::Telemetry {
                 reason: format!(
-                    "Lightsail teardown DeleteInstance failures for run `{run_id}`: {}",
+                    "Lightsail teardown incomplete for run `{run_id}`: {}",
                     errs.join("; ")
                 ),
             })
