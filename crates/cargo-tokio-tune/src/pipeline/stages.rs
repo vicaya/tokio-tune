@@ -6581,9 +6581,9 @@ fn parse_searched_u8_flag(key: &str, val: &KnobValue) -> Result<u8, PipelineErro
 ///
 /// Fails closed (`verified_active: false`, `observed_packets: Some(0)`) if:
 /// - there are zero valid confirmation trials,
-/// - ANY valid trial omits `server_qdisc`,
+/// - ANY valid trial omits `server_qdisc` or `client_qdisc`,
 /// - ANY valid trial reports `verified_active == false`, mismatched `qdisc`, or
-///   `observed_packets == 0` on `server_qdisc` (or on `client_qdisc` when present).
+///   `observed_packets == 0` on either `server_qdisc` or `client_qdisc`.
 fn summarize_verified_qdisc_for_trials(
     expected_qdisc: &str,
     candidate_trials: &[&TrialRecord],
@@ -6615,11 +6615,19 @@ fn summarize_verified_qdisc_for_trials(
                 min_failed_packets = 0;
             }
         }
-        if let Some(cli) = rec.client_qdisc.as_ref()
-            && !(cli.qdisc == expected_qdisc && cli.verified_active && cli.observed_packets > 0)
-        {
-            all_verified = false;
-            min_failed_packets = min_failed_packets.min(cli.observed_packets);
+        match rec.client_qdisc.as_ref() {
+            Some(cli)
+                if cli.qdisc == expected_qdisc
+                    && cli.verified_active
+                    && cli.observed_packets > 0 => {}
+            Some(cli) => {
+                all_verified = false;
+                min_failed_packets = min_failed_packets.min(cli.observed_packets);
+            }
+            None => {
+                all_verified = false;
+                min_failed_packets = 0;
+            }
         }
     }
 

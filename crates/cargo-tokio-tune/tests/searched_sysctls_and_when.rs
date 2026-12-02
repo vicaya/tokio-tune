@@ -149,6 +149,7 @@ enum QdiscProofMode {
     Inactive,
     WrongKind(String),
     MissingServerProof,
+    MissingClientProof,
     BadClientProof,
 }
 
@@ -256,6 +257,14 @@ where
                     }),
                 ),
                 QdiscProofMode::MissingServerProof => (None, None),
+                QdiscProofMode::MissingClientProof => (
+                    Some(TrialQdiscProof {
+                        qdisc: req.qdisc.clone(),
+                        verified_active: true,
+                        observed_packets: 256,
+                    }),
+                    None,
+                ),
                 QdiscProofMode::BadClientProof => (
                     Some(TrialQdiscProof {
                         qdisc: req.qdisc.clone(),
@@ -763,6 +772,7 @@ min_pairs = 4
             QdiscProofMode::WrongKind("noqueue".to_owned()),
         ),
         ("missing-proof", QdiscProofMode::MissingServerProof),
+        ("missing-client-proof", QdiscProofMode::MissingClientProof),
         ("bad-client", QdiscProofMode::BadClientProof),
     ];
     for (label, mode) in bad_modes {
@@ -853,8 +863,8 @@ min_pairs = 4
     assert!(ok_conf.contains("net.core.default_qdisc = fq"));
 
     // Now run VERIFY mode against the committed bundle:
-    //   - With 0-packet qdisc proof -> `CoherenceFailed` and `overall_passed == false`!
-    //   - With verified qdisc proof -> `Verified` and `overall_passed == true`!
+    //   - With 0-packet OR server-only (`client_qdisc: None`) proof -> `CoherenceFailed`!
+    //   - With verified server+client qdisc proof -> `Verified` and `overall_passed == true`!
     let verify_plan = build_plan(
         &harness,
         &PlanOptions {
@@ -874,51 +884,62 @@ min_pairs = 4
     .unwrap();
     let intel_class = fp_intel_4().class_id();
 
-    let v_bad_cf = dir.join("verify-bad/confirm-0-X64.jsonl");
-    fs::create_dir_all(v_bad_cf.parent().unwrap()).unwrap();
-    let mut v_bad_exec = SysctlSimExecutor {
-        fp: fp_intel_4(),
-        qdisc_mode: QdiscProofMode::ZeroPackets {
-            claimed_active: false,
-        },
-        eval: |_: &TrialRequest| (1.0, 7_000_000),
-        seen_qdiscs: Vec::new(),
-        seen_sysctls: Vec::new(),
-    };
-    run_confirm(
-        &harness,
-        &verify_plan,
-        None,
-        &ConfirmOptions {
-            shard: 0,
-            runner_arch: "X64".to_owned(),
-            duration: Duration::from_secs(5),
-            warmup: Duration::from_secs(1),
-            replicates: 4,
-            fixed_knee_rps: fixed_knees.clone(),
-            profile_path: Some(ok_bundle.join("profile.toml")),
-            out_path: Some(v_bad_cf.clone()),
-            ..ConfirmOptions::default()
-        },
-        &mut v_bad_exec,
-    )
-    .unwrap();
-    let mut v_bad_emit = EmitOptions::new(PipelineMode::Verify, "api-qdisc");
-    v_bad_emit.confirm_files = vec![v_bad_cf];
-    v_bad_emit.profile_path = Some(ok_bundle.join("profile.toml"));
-    v_bad_emit.host_caps = caps_with_bbr();
-    let v_bad_res = run_emit(&harness, &verify_plan, &v_bad_emit).unwrap();
-    assert!(!v_bad_res.report.overall_passed);
-    assert_eq!(
-        v_bad_res.report.per_class[&intel_class].verdict,
-        ClassVerdict::CoherenceFailed
-    );
-    assert!(
-        v_bad_res.report.per_class[&intel_class]
-            .coherence_errors
-            .iter()
-            .any(|e| e.contains("net.core.default_qdisc"))
-    );
+    for (label, bad_mode) in [
+        (
+            "verify-bad-zero",
+            QdiscProofMode::ZeroPackets {
+                claimed_active: false,
+            },
+        ),
+        ("verify-bad-server-only", QdiscProofMode::MissingClientProof),
+    ] {
+        let v_bad_cf = dir.join(format!("{label}/confirm-0-X64.jsonl"));
+        fs::create_dir_all(v_bad_cf.parent().unwrap()).unwrap();
+        let mut v_bad_exec = SysctlSimExecutor {
+            fp: fp_intel_4(),
+            qdisc_mode: bad_mode,
+            eval: |_: &TrialRequest| (1.0, 7_000_000),
+            seen_qdiscs: Vec::new(),
+            seen_sysctls: Vec::new(),
+        };
+        run_confirm(
+            &harness,
+            &verify_plan,
+            None,
+            &ConfirmOptions {
+                shard: 0,
+                runner_arch: "X64".to_owned(),
+                duration: Duration::from_secs(5),
+                warmup: Duration::from_secs(1),
+                replicates: 4,
+                fixed_knee_rps: fixed_knees.clone(),
+                profile_path: Some(ok_bundle.join("profile.toml")),
+                out_path: Some(v_bad_cf.clone()),
+                ..ConfirmOptions::default()
+            },
+            &mut v_bad_exec,
+        )
+        .unwrap();
+        let mut v_bad_emit = EmitOptions::new(PipelineMode::Verify, "api-qdisc");
+        v_bad_emit.confirm_files = vec![v_bad_cf];
+        v_bad_emit.profile_path = Some(ok_bundle.join("profile.toml"));
+        v_bad_emit.host_caps = caps_with_bbr();
+        let v_bad_res = run_emit(&harness, &verify_plan, &v_bad_emit).unwrap();
+        assert!(
+            !v_bad_res.report.overall_passed,
+            "verify case `{label}` must fail closed"
+        );
+        assert_eq!(
+            v_bad_res.report.per_class[&intel_class].verdict,
+            ClassVerdict::CoherenceFailed
+        );
+        assert!(
+            v_bad_res.report.per_class[&intel_class]
+                .coherence_errors
+                .iter()
+                .any(|e| e.contains("net.core.default_qdisc"))
+        );
+    }
 
     let v_ok_cf = dir.join("verify-ok/confirm-0-X64.jsonl");
     fs::create_dir_all(v_ok_cf.parent().unwrap()).unwrap();
