@@ -315,7 +315,7 @@ Every implementation PR should satisfy the following before merge:
 
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
-| **P6.1** | Self-hosted / larger-runner / EC2 providers and default-branch confirmation workflow | `*/prod-shaped-providers` | P3.2, P5.1 | ⬜ Planned | — |
+| **P6.1** | Self-hosted / larger-runner / EC2 providers and default-branch confirmation workflow | `antigravity/prod-shaped-providers` | P3.2, P5.1 | 🔄 In Progress | — |
 | **P6.2** | Topology knob search and `SO_REUSEPORT` + eBPF CID-steering evaluation | `*/topology-reuseport` | P6.1, P1.1 | ⬜ Planned | — |
 
 #### P6.1 — Self-hosted / larger-runner / EC2 providers & confirmation workflow

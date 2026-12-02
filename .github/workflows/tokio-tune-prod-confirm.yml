@@ -1,0 +1,250 @@
+name: tokio-tune-prod-confirm
+
+# Separate default-branch-only production-shaped multi-core confirmation workflow
+# (`docs/design.md` §9.5, §10.2; `docs/task-plan.md` P6.1).
+#
+# CRITICAL SECURITY INVARIANTS (§9.5):
+# - NEVER add `pull_request` or `pull_request_target` triggers to this workflow.
+#   Fork PRs touching `tuning/**` run `cargo build` / `build.rs` and would gain
+#   arbitrary code execution on persistent self-hosted runners!
+# - Every job enforces the default-branch ref guard.
+# - The `confirm` job requires the protected `prod-confirm` environment
+#   (default branch only + required reviewers).
+# - On the runner side, restrict the self-hosted runner group strictly to THIS
+#   workflow at the protected default-branch ref (or host the runner in a
+#   separate trusted repository with zero PR workloads; see
+#   `docs/self-hosted-runners.md`).
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Service name under tuning/<svc>/"
+        type: string
+        default: ref-server
+      runner_tier:
+        description: "Production-shaped runner tier (larger-hosted or self-hosted)"
+        type: choice
+        options: [larger-hosted, self-hosted]
+        default: larger-hosted
+      duration:
+        description: "Measurement duration per trial (e.g. 15s)"
+        type: string
+        default: "15s"
+      replicates:
+        description: "Paired A/B/B/A replicates per confirmation run"
+        type: string
+        default: "6"
+  schedule:
+    # Weekly Sunday 05:00 UTC on default branch
+    - cron: "0 5 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build generic binaries for production confirmation
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # Build on an ephemeral GitHub-hosted runner so the persistent self-hosted
+    # confirmation host only ever executes default-branch artifacts built cleanly.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build release binaries with generic target-cpu
+        run: |
+          export RUSTFLAGS="--cfg tokio_unstable"
+          if [ -f Cargo.lock ]; then
+            set -- --locked
+          else
+            set --
+          fi
+          cargo build --release "$@" \
+            -p tokio-tune-ref-server \
+            -p cargo-tokio-tune \
+            -p tokio-tune-loadgen
+
+      - name: Pack flat bin.tar preserving exec bits
+        run: |
+          mkdir -p dist/bin
+          cp target/release/ref-server \
+             target/release/cargo-tokio-tune \
+             target/release/tokio-tune-loadgen \
+             dist/bin/
+          chmod 0755 dist/bin/ref-server \
+                     dist/bin/cargo-tokio-tune \
+                     dist/bin/tokio-tune-loadgen
+          tar -C dist -cf bin.tar bin
+
+      - name: Upload bin tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: prod-confirm-bin-X64
+          path: bin.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  confirm:
+    name: Confirm topology on production-shaped host
+    needs: build
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # Protected environment restricted strictly to the default branch with
+    # required human reviewers before executing on prod-shaped hardware (§9.5).
+    environment: prod-confirm
+    runs-on: >-
+      ${{
+        inputs.runner_tier == 'self-hosted'
+        && fromJson('["self-hosted", "linux", "x64", "tokio-tune-prod-confirm"]')
+        || fromJson('["ubuntu-24.04"]')
+      }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: prod-confirm-bin-X64
+
+      - name: Extract bin.tar
+        run: tar --no-same-owner -xf bin.tar
+
+      - name: Run paired production-shaped confirmation
+        env:
+          INPUT_SERVICE: ${{ inputs.service }}
+          INPUT_DURATION: ${{ inputs.duration }}
+          INPUT_REPLICATES: ${{ inputs.replicates }}
+          RUN_ID: prod-${{ github.run_id }}
+        run: |
+          set -eu
+          SERVICE="${INPUT_SERVICE:-ref-server}"
+          if ! printf '%s' "$SERVICE" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+            echo "invalid service identifier: $SERVICE" >&2
+            exit 1
+          fi
+          DURATION="${INPUT_DURATION:-15s}"
+          if ! printf '%s' "$DURATION" | grep -Eq '^[1-9][0-9]*(ms|s|m)$'; then
+            echo "invalid duration: $DURATION" >&2
+            exit 1
+          fi
+          REPLICATES="${INPUT_REPLICATES:-6}"
+          if ! printf '%s' "$REPLICATES" | grep -Eq '^[1-9][0-9]*$' || [ "$REPLICATES" -gt 16 ]; then
+            echo "invalid replicates: $REPLICATES" >&2
+            exit 1
+          fi
+
+          CONFIG="tuning/${SERVICE}/tokio-tune.toml"
+          PROFILE="tuning/${SERVICE}/profile.toml"
+          test -f "$CONFIG"
+          test -f "$PROFILE"
+
+          ./bin/cargo-tokio-tune plan \
+            --config "$CONFIG" \
+            --mode verify \
+            --service "$SERVICE" \
+            --run-id "$RUN_ID" \
+            --shards 1 \
+            --min-shards-per-class 1 \
+            --confirm-replicates "$REPLICATES" \
+            --runner ubuntu-24.04 \
+            --profile "$PROFILE" \
+            --out plan.json > /dev/null
+
+          ./bin/cargo-tokio-tune confirm \
+            --config "$CONFIG" \
+            --plan plan.json \
+            --shard 0 \
+            --runner-arch X64 \
+            --profile "$PROFILE" \
+            --duration "$DURATION" \
+            --sudo \
+            --provision \
+            --teardown \
+            --out confirm-0-X64.jsonl
+
+      - name: Clean up local netns state on exit
+        if: always()
+        run: |
+          ./bin/cargo-tokio-tune env teardown --sudo || true
+
+      - name: Render shard confirmation summary
+        if: always()
+        run: |
+          ./bin/cargo-tokio-tune summary --shard confirm-0-X64.jsonl --allow-missing >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload confirmation artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: prod-confirm-results
+          path: |
+            plan.json
+            confirm-0-X64.jsonl
+          if-no-files-found: ignore
+          retention-days: 14
+
+  emit:
+    name: Evaluate production confirmation verdict
+    needs: [build, confirm]
+    if: >-
+      always()
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && needs.confirm.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: prod-confirm-bin-X64
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: prod-confirm-results
+
+      - name: Extract bin.tar
+        run: tar --no-same-owner -xf bin.tar
+
+      - name: Gate committed profile against production confirmation
+        env:
+          INPUT_SERVICE: ${{ inputs.service }}
+          GIT_REV: ${{ github.sha }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          SERVICE="${INPUT_SERVICE:-ref-server}"
+          if ! printf '%s' "$SERVICE" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+            echo "invalid service identifier: $SERVICE" >&2
+            exit 1
+          fi
+          mkdir -p prod-report
+          ./bin/cargo-tokio-tune emit \
+            --config "tuning/${SERVICE}/tokio-tune.toml" \
+            --plan plan.json \
+            --mode verify \
+            --service "$SERVICE" \
+            --confirm confirm-0-X64.jsonl \
+            --profile "tuning/${SERVICE}/profile.toml" \
+            --out-dir prod-report \
+            --git-rev "$GIT_REV" \
+            --workflow-run "$WORKFLOW_RUN_URL"
+          ./bin/cargo-tokio-tune summary --report prod-report/emit-report.json >> "$GITHUB_STEP_SUMMARY"

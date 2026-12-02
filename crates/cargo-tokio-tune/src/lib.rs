@@ -9,6 +9,7 @@ pub mod harness_config;
 pub mod lightsail;
 pub mod netns_runner;
 pub mod pipeline;
+pub mod prod_providers;
 pub mod provider;
 pub mod realpath;
 pub mod stats;
