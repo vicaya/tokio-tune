@@ -1905,7 +1905,7 @@ pub fn build_validated_on_entries(summary: &RealpathValidationSummary) -> Vec<Va
                 to: p.to_region.clone(),
                 rtt_p50: DurationSpec::new(Duration::from_micros(rtt_us)),
                 loss,
-                pmtu: p.pmtu_bytes.map_or(1500, |m| m.max(576)),
+                pmtu: p.pmtu_bytes.map(|m| m.max(576)),
                 verdict: p.verdict.as_meta_str().to_owned(),
             });
         }

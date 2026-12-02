@@ -996,7 +996,7 @@ fn realpath_veto_downgrades_free_tier_winner_populates_validated_on_kendall_tau_
     assert!(
         vo.paths
             .iter()
-            .all(|p| p.verdict == "adopt" && p.pmtu == 1500)
+            .all(|p| p.verdict == "adopt" && p.pmtu == Some(1500))
     );
 
     // Verify calibrated scenario proposal written into same output bundle (§10.7):
@@ -1365,4 +1365,140 @@ fn netem_calibration_diffs_and_cli_subcommand() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validated_on_preserves_missing_pmtu_while_calibration_keeps_local_fallback() {
+    use cargo_tokio_tune::realpath::{
+        RealpathPathSummary, RealpathTopologySummary, RealpathValidationSummary, RealpathVerdict,
+        build_validated_on_entries,
+    };
+
+    let summary = RealpathValidationSummary {
+        evaluated_candidate_id: "cand-001".to_owned(),
+        topologies: vec![RealpathTopologySummary {
+            provider: "lightsail".to_owned(),
+            topology: "use1-hub".to_owned(),
+            server_region: "us-east-1".to_owned(),
+            cost_usd: Some(2.50),
+            paths: vec![
+                RealpathPathSummary {
+                    topology: "use1-hub".to_owned(),
+                    provider: "lightsail".to_owned(),
+                    from_region: "us-east-1".to_owned(),
+                    to_region: "eu-west-1".to_owned(),
+                    scenario: "cross_region_far".to_owned(),
+                    same_region: false,
+                    rtt_p50_ms: 68.0,
+                    loss_pct: 0.01,
+                    pmtu_bytes: None,
+                    valid_blocks: 4,
+                    baseline_peak_p99_ns: Some(80_000_000.0),
+                    candidate_peak_p99_ns: Some(72_000_000.0),
+                    peak_p99_rel_change: Some(-0.10),
+                    low_load_equivalent: true,
+                    idle_cpu_guard_passed: true,
+                    network_health_passed: true,
+                    regressed: false,
+                    verdict: RealpathVerdict::Adopt,
+                    reasons: Vec::new(),
+                },
+                RealpathPathSummary {
+                    topology: "use1-hub".to_owned(),
+                    provider: "lightsail".to_owned(),
+                    from_region: "us-east-1".to_owned(),
+                    to_region: "ap-northeast-1".to_owned(),
+                    scenario: "cross_region_far".to_owned(),
+                    same_region: false,
+                    rtt_p50_ms: 147.0,
+                    loss_pct: 0.03,
+                    pmtu_bytes: Some(1500),
+                    valid_blocks: 4,
+                    baseline_peak_p99_ns: Some(160_000_000.0),
+                    candidate_peak_p99_ns: Some(145_000_000.0),
+                    peak_p99_rel_change: Some(-0.09375),
+                    low_load_equivalent: true,
+                    idle_cpu_guard_passed: true,
+                    network_health_passed: true,
+                    regressed: false,
+                    verdict: RealpathVerdict::Adopt,
+                    reasons: Vec::new(),
+                },
+            ],
+        }],
+        kendall_tau: None,
+        vetoed_candidates: Vec::new(),
+        calibration_lines: Vec::new(),
+        total_blocks: 8,
+        voided_blocks: 0,
+        voided_breakdown: BTreeMap::new(),
+    };
+
+    let entries = build_validated_on_entries(&summary);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].paths.len(), 2);
+    // Missing DF probe MUST stay `None` (never fabricated as 1500).
+    assert_eq!(entries[0].paths[0].pmtu, None);
+    // Measured 1500-byte path keeps `Some(1500)`.
+    assert_eq!(entries[0].paths[1].pmtu, Some(1500));
+
+    // Emitting into a Schema v2 profile preserves missing vs measured distinction on round-trip.
+    let mut profile = Profile::from_toml_str("schema_version = 2\n[meta]\n").unwrap();
+    profile.meta.as_mut().unwrap().validated_on = entries;
+    let rendered = toml::to_string_pretty(&profile).unwrap();
+    let reparsed = Profile::from_toml_str(&rendered).unwrap();
+    let re_paths = &reparsed.meta.as_ref().unwrap().validated_on[0].paths;
+    assert_eq!(re_paths[0].pmtu, None);
+    assert_eq!(re_paths[1].pmtu, Some(1500));
+    assert_eq!(rendered.matches("pmtu").count(), 1);
+
+    // Meanwhile, calibration queue sizing still uses the local 1500-byte fallback when all probes lack PMTU.
+    let harness = HarnessConfig::from_toml_str(
+        r#"
+[target]
+run = "./bin/ref-server"
+ready = { http = "http://10.200.2.2:8080/healthz" }
+[[workload]]
+name = "http"
+driver = "http1"
+target = "10.200.2.2:8080"
+path = "/echo"
+weight = 1.0
+[[scenario]]
+name = "cross_region_far"
+netem = { delay = "40ms", jitter = "2ms", loss = "0.05%", rate = "100Mbit" }
+[slo]
+p99 = "200ms"
+"#,
+    )
+    .unwrap();
+    let no_pmtu_probe = PathProbeSnapshot {
+        topology: "use1-hub".to_owned(),
+        from_region: "us-east-1".to_owned(),
+        to_region: "eu-west-1".to_owned(),
+        scenario: "cross_region_far".to_owned(),
+        target_ip: "198.51.100.10".to_owned(),
+        same_region: false,
+        rtt_p50_ms: 68.0,
+        rtt_p95_ms: 72.0,
+        rtt_jitter_ms: 2.0,
+        loss_pct: 0.01,
+        hop_count: Some(12),
+        tcp_throughput_mbps: Some(200.0),
+        udp_throughput_mbps: None,
+        udp_loss_pct: Some(0.0),
+        udp_jitter_ms: None,
+        pmtu_bytes: None,
+        clock_offset_ms: Some(0.2),
+        probed_at_unix_secs: 1_800_000_000,
+    };
+    let mut with_1500_probe = no_pmtu_probe.clone();
+    with_1500_probe.pmtu_bytes = Some(1500);
+
+    let cal_none = calibrate_scenarios_from_probes(&harness, &[no_pmtu_probe]).unwrap();
+    let cal_1500 = calibrate_scenarios_from_probes(&harness, &[with_1500_probe]).unwrap();
+    assert_eq!(
+        cal_none.entries[0].after.limit, cal_1500.entries[0].after.limit,
+        "calibration queue sizing must keep the local 1500-byte fallback when PMTU is None"
+    );
 }
