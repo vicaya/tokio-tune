@@ -54,7 +54,7 @@ use crate::provider::{
 use crate::realpath::{
     BlockExecutionOutput, BlockGuardThresholds, BlockOrder, BlockTelemetry, PathProbeOptions,
     REALPATH_SCHEMA_VERSION, RealpathRunArtifact, execute_interleaved_ab_blocks,
-    extract_burst_capacity_stats, parse_ping_output, probe_real_path,
+    extract_burst_capacity_stats, parse_ping_output, probe_real_path_with_deadline,
 };
 use crate::stats::{
     AbOrder, LatencyPercentiles, Regime, TRIAL_SCHEMA_VERSION, TrialRecord, TrialStatus,
@@ -2362,13 +2362,27 @@ impl<A: LightsailApi, R: CommandRunner> LightsailProvider<A, R> {
         errs
     }
 
-    fn wait_instance_running(
+    fn wait_instance_running_with_deadline(
         &self,
         region: &str,
         name: &str,
+        deadline: Option<(Duration, &dyn Fn() -> Duration)>,
     ) -> Result<LightsailInstanceInfo, ProviderError> {
         let polls = self.config.ready_max_polls.max(1);
         for attempt in 0..polls {
+            if let Some((work_budget, now_elapsed)) = deadline {
+                let elapsed = now_elapsed();
+                if elapsed >= work_budget {
+                    return Err(ProviderError::Timeout {
+                        command: format!(
+                            "lightsail real-path duration budget exhausted while waiting for instance `{name}` ({region}) to become ready (work cutoff {}s, elapsed {}s, reserved for cleanup)",
+                            work_budget.as_secs(),
+                            elapsed.as_secs()
+                        ),
+                        timeout: work_budget,
+                    });
+                }
+            }
             let info = self.api.get_instance(region, name)?;
             let has_ip = if self.config.lightsail.ip_address_type == "ipv6" {
                 !info.ipv6_addresses.is_empty()
@@ -2389,8 +2403,29 @@ impl<A: LightsailApi, R: CommandRunner> LightsailProvider<A, R> {
                     ),
                 });
             }
-            if attempt + 1 < polls && !self.config.ready_poll_interval.is_zero() {
-                std::thread::sleep(self.config.ready_poll_interval);
+            if attempt + 1 < polls {
+                if let Some((work_budget, now_elapsed)) = deadline {
+                    let elapsed = now_elapsed();
+                    if elapsed >= work_budget {
+                        return Err(ProviderError::Timeout {
+                            command: format!(
+                                "lightsail real-path duration budget exhausted while waiting for instance `{name}` ({region}) to become ready (work cutoff {}s, elapsed {}s, reserved for cleanup)",
+                                work_budget.as_secs(),
+                                elapsed.as_secs()
+                            ),
+                            timeout: work_budget,
+                        });
+                    }
+                    let sleep_dur = self
+                        .config
+                        .ready_poll_interval
+                        .min(work_budget.saturating_sub(elapsed));
+                    if !sleep_dur.is_zero() {
+                        std::thread::sleep(sleep_dur);
+                    }
+                } else if !self.config.ready_poll_interval.is_zero() {
+                    std::thread::sleep(self.config.ready_poll_interval);
+                }
             }
         }
         Err(ProviderError::Timeout {
@@ -2499,14 +2534,35 @@ impl<A: LightsailApi, R: CommandRunner> LightsailProvider<A, R> {
         }
         Ok(())
     }
-}
+    /// Provision Lightsail instances while enforcing an optional monotonic
+    /// `work_budget` cutoff across instance creation, readiness polling, and
+    /// firewall port scoping; any timeout or failure deletes every already-created
+    /// instance before returning so cleanup never overruns into the reserve window.
+    pub fn provision_with_deadline<C: Fn() -> Duration>(
+        &self,
+        topology: &TopologySpec,
+        work_budget: Option<Duration>,
+        now_elapsed: C,
+    ) -> Result<ProvisionedNodes, ProviderError> {
+        let deadline: Option<(Duration, &dyn Fn() -> Duration)> =
+            work_budget.map(|b| (b, &now_elapsed as &dyn Fn() -> Duration));
+        let check_deadline = |stage: &str| -> Result<(), ProviderError> {
+            if let Some((budget, clock)) = deadline {
+                let elapsed = clock();
+                if elapsed >= budget {
+                    return Err(ProviderError::Timeout {
+                        command: format!(
+                            "lightsail real-path duration budget exhausted before {stage} (work cutoff {}s, elapsed {}s, reserved for cleanup)",
+                            budget.as_secs(),
+                            elapsed.as_secs()
+                        ),
+                        timeout: budget,
+                    });
+                }
+            }
+            Ok(())
+        };
 
-impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
-    fn name(&self) -> &'static str {
-        "lightsail"
-    }
-
-    fn provision(&self, topology: &TopologySpec) -> Result<ProvisionedNodes, ProviderError> {
         topology.validate()?;
         let ls_topo = self.config.topology()?;
 
@@ -2558,6 +2614,7 @@ impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
         };
 
         let result: Result<ProvisionedNodes, ProviderError> = (|| {
+            check_deadline("create server instance")?;
             self.api.create_instance(&server_req)?;
             let srv_tracked = TrackedInstance {
                 region: server_req.region.clone(),
@@ -2568,6 +2625,7 @@ impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
 
             let mut client_specs = Vec::with_capacity(ls_topo.clients.len());
             for (idx, client) in ls_topo.clients.iter().enumerate() {
+                check_deadline("create client instance")?;
                 let c_name = format!(
                     "tt-{}-{}-c{idx}",
                     sanitize_name_token(&topology.run_id),
@@ -2594,7 +2652,11 @@ impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
             }
 
             // 4. Wait until server + all clients are running with assigned IPs.
-            let srv_info = self.wait_instance_running(&ls_topo.server.region, &server_name)?;
+            let srv_info = self.wait_instance_running_with_deadline(
+                &ls_topo.server.region,
+                &server_name,
+                deadline,
+            )?;
             let srv_pub_ip = if self.config.lightsail.ip_address_type == "ipv6" {
                 srv_info
                     .ipv6_addresses
@@ -2616,7 +2678,11 @@ impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
             let mut client_infos = Vec::with_capacity(client_specs.len());
             let mut client_firewall_ips = Vec::new();
             for (client_spec, c_name) in &client_specs {
-                let c_info = self.wait_instance_running(&client_spec.region, c_name)?;
+                let c_info = self.wait_instance_running_with_deadline(
+                    &client_spec.region,
+                    c_name,
+                    deadline,
+                )?;
                 let c_pub_ip = if self.config.lightsail.ip_address_type == "ipv6" {
                     c_info
                         .ipv6_addresses
@@ -2653,6 +2719,7 @@ impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
 
             // 5. Apply strictly scoped PutInstancePublicPorts rules (SSH to runner IP only;
             //    server app ports to client IPs only; clients SSH only, §10.4).
+            check_deadline("apply firewall rules")?;
             let srv_ports = build_scoped_port_rules(
                 NodeRole::Server,
                 self.config.runner_egress_ip,
@@ -2665,6 +2732,7 @@ impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
             let cli_ports =
                 build_scoped_port_rules(NodeRole::Client, self.config.runner_egress_ip, &[], &[])?;
             for (client_spec, c_info, _) in &client_infos {
+                check_deadline("apply client firewall rules")?;
                 self.api.put_instance_public_ports(
                     &client_spec.region,
                     &c_info.name,
@@ -2746,6 +2814,16 @@ impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
             });
         }
         result
+    }
+}
+
+impl<A: LightsailApi, R: CommandRunner> Provider for LightsailProvider<A, R> {
+    fn name(&self) -> &'static str {
+        "lightsail"
+    }
+
+    fn provision(&self, topology: &TopologySpec) -> Result<ProvisionedNodes, ProviderError> {
+        self.provision_with_deadline(topology, None, || Duration::ZERO)
     }
 
     fn fingerprint(&self, node: &NodeHandle) -> Result<HostFingerprint, ProviderError> {
@@ -3765,6 +3843,45 @@ impl<C: Fn() -> Duration> RealpathDeadline<C> {
     }
 }
 
+/// [`CommandRunner`] wrapper enforcing a shared monotonic work deadline across
+/// every remote `ssh`/`scp` invocation (deploy, fingerprint, path probes, and
+/// loadgen) so no command can overrun into `cleanup_reserve`.
+struct DeadlineCommandRunner<'a, R, C> {
+    inner: R,
+    total_budget: Duration,
+    cleanup_reserve: Duration,
+    work_budget: Duration,
+    now_elapsed: &'a C,
+}
+
+impl<R: CommandRunner, C: Fn() -> Duration + Sync> CommandRunner
+    for DeadlineCommandRunner<'_, R, C>
+{
+    fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+        let elapsed = (self.now_elapsed)();
+        let remaining = self.work_budget.saturating_sub(elapsed);
+        if elapsed >= self.work_budget || remaining.is_zero() {
+            return Err(ProviderError::Timeout {
+                command: format!(
+                    "lightsail real-path duration budget ({}s total, {}s reserved for cleanup, {}s work cutoff) exhausted before executing `{}` (elapsed {}s)",
+                    self.total_budget.as_secs(),
+                    self.cleanup_reserve.as_secs(),
+                    self.work_budget.as_secs(),
+                    req.program,
+                    elapsed.as_secs()
+                ),
+                timeout: self.work_budget,
+            });
+        }
+        let mut clamped = req.clone();
+        clamped.timeout = Some(match req.timeout {
+            Some(t) => t.min(remaining),
+            None => remaining,
+        });
+        self.inner.run(&clamped)
+    }
+}
+
 /// Execute full AWS Lightsail real-path confirmation for one topology matrix
 /// entry (`docs/design.md` §10.6–§10.7), generating ephemeral SSH keys,
 /// enforcing per-job budget, egress caps, and elapsed-time cutoff (reserving
@@ -3812,7 +3929,7 @@ pub fn run_lightsail_realpath_with_ssh_keys<A: LightsailApi, R: CommandRunner>(
 pub fn run_lightsail_realpath_with_ssh_keys_and_clock<
     A: LightsailApi,
     R: CommandRunner,
-    C: Fn() -> Duration,
+    C: Fn() -> Duration + Sync,
 >(
     api: A,
     runner: R,
@@ -3836,7 +3953,17 @@ pub fn run_lightsail_realpath_with_ssh_keys_and_clock<
     cfg.ready_max_polls = opts.ready_max_polls;
     cfg.ready_poll_interval = opts.ready_poll_interval;
 
-    let provider = LightsailProvider::with_ssh_keys(api, runner, cfg, ssh_keys)?;
+    let work_budget = opts
+        .run_duration_budget
+        .saturating_sub(opts.cleanup_reserve);
+    let bounded_runner = DeadlineCommandRunner {
+        inner: runner,
+        total_budget: opts.run_duration_budget,
+        cleanup_reserve: opts.cleanup_reserve,
+        work_budget,
+        now_elapsed: &now_elapsed,
+    };
+    let provider = LightsailProvider::with_ssh_keys(api, bounded_runner, cfg, ssh_keys)?;
     let ls_topo = provider.config.topology()?.clone();
     let scenario = harness
         .scenarios
@@ -3847,9 +3974,9 @@ pub fn run_lightsail_realpath_with_ssh_keys_and_clock<
 
     let live_est = provider.reestimate_live(opts.run_duration_budget)?;
     let deadline =
-        RealpathDeadline::new(opts.run_duration_budget, opts.cleanup_reserve, now_elapsed);
+        RealpathDeadline::new(opts.run_duration_budget, opts.cleanup_reserve, &now_elapsed);
     let _ = deadline.remaining_or_timeout("provision", Duration::from_secs(1))?;
-    let nodes = provider.provision(&topo_spec)?;
+    let nodes = provider.provision_with_deadline(&topo_spec, Some(work_budget), &now_elapsed)?;
 
     let body_res: Result<RealpathRunArtifact, ProviderError> =
         execute_provisioned_lightsail_realpath(
@@ -3992,7 +4119,14 @@ fn execute_provisioned_lightsail_realpath<
             run_pmtu: opts.run_pmtu,
             run_clock_check: opts.run_clock_check,
         };
-        let probe = probe_real_path(provider, client, &target_server_ip, &probe_opts)?;
+        let probe = probe_real_path_with_deadline(
+            provider,
+            client,
+            &target_server_ip,
+            &probe_opts,
+            deadline.work_budget,
+            &deadline.now_elapsed,
+        )?;
 
         let outcome = execute_interleaved_ab_blocks(
             &opts.run_id,

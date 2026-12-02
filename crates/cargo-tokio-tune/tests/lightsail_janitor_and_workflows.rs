@@ -2015,3 +2015,349 @@ clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_regi
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lightsail_realpath_deadline_propagates_through_pending_provision_and_path_probe() {
+    let dir = temp_dir("deadline-provision-probe");
+    let cfg_path = dir.join("tokio-tune.toml");
+    let profile_path = dir.join("profile.toml");
+    let bin_tar = dir.join("bin.tar");
+    fs::write(&bin_tar, b"dummy-tar").unwrap();
+    fs::write(&profile_path, "schema_version = 2\n").unwrap();
+    fs::write(
+        &cfg_path,
+        r#"
+[target]
+run = "./bin/ref-server --http 10.200.2.2:8080"
+ready = { http = "http://10.200.2.2:8080/healthz" }
+[[workload]]
+name = "http"
+driver = "http1"
+target = "10.200.2.2:8080"
+path = "/echo"
+weight = 1.0
+[[scenario]]
+name = "cross_region"
+netem = { delay = "40ms", jitter = "2ms", loss = "0.02%" }
+[slo]
+p99 = "200ms"
+[lightsail]
+enabled = true
+role_arn = "arn:aws:iam::111122223333:role/tokio-tune-lightsail-runner"
+budget_usd = 10.0
+max_egress_gb = 25.0
+ttl = "4h"
+[[lightsail.topology]]
+name = "use1-hub"
+server = { region = "us-east-1", bundle = "large_3_0" }
+clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_region" }]
+"#,
+    )
+    .unwrap();
+
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let ls_cfg = harness.lightsail.as_ref().unwrap();
+    let plan = build_lightsail_plan(
+        &MockRealpathApi::new(),
+        ls_cfg,
+        &LightsailPlanOptions {
+            run_id: "ls-pend".to_owned(),
+            run_duration: Duration::from_secs(120),
+            ..LightsailPlanOptions::default()
+        },
+    )
+    .unwrap();
+    let alloc = plan.allocation_for("use1-hub").unwrap();
+    let dummy_keys = || {
+        EphemeralSshKeys::from_pem_material(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest-client\n-----END OPENSSH PRIVATE KEY-----",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestClientKey test",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest-host\n-----END OPENSSH PRIVATE KEY-----",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey test",
+        )
+        .unwrap()
+    };
+
+    // Case 1: Mock instance stays `pending` across the work deadline (work_budget = 90s inside
+    // 120s total, 30s cleanup reserve). Even with default `ready_max_polls = 60` and 5s interval,
+    // readiness polling MUST stop as soon as elapsed reaches 90s and immediately delete all
+    // created instances with the full 30s cleanup reserve still available!
+    let pend_clock = Arc::new(AtomicU64::new(85)); // 5s left before 90s work cutoff
+    let pend_polls = Arc::new(AtomicU64::new(0));
+    let pend_created = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let pend_deleted = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let pend_delete_at = Arc::new(Mutex::new(None::<u64>));
+
+    struct PendingApi {
+        inner: MockRealpathApi,
+        clock: Arc<AtomicU64>,
+        polls: Arc<AtomicU64>,
+        created: Arc<Mutex<Vec<(String, String)>>>,
+        deleted: Arc<Mutex<Vec<(String, String)>>>,
+        delete_at: Arc<Mutex<Option<u64>>>,
+    }
+    impl LightsailApi for PendingApi {
+        fn get_bundles(&self, r: &str) -> Result<Vec<LightsailBundle>, ProviderError> {
+            self.inner.get_bundles(r)
+        }
+        fn get_regions(&self) -> Result<Vec<String>, ProviderError> {
+            self.inner.get_regions()
+        }
+        fn create_instance(&self, req: &CreateInstanceRequest) -> Result<(), ProviderError> {
+            self.created
+                .lock()
+                .unwrap()
+                .push((req.region.clone(), req.instance_name.clone()));
+            self.inner.create_instance(req)
+        }
+        fn get_instance(&self, r: &str, n: &str) -> Result<LightsailInstanceInfo, ProviderError> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            // Each readiness poll takes 5s on the mock clock and instance remains `pending`.
+            self.clock.fetch_add(5, Ordering::SeqCst);
+            let mut info = self.inner.get_instance(r, n)?;
+            info.state = "pending".to_owned();
+            info.public_ip = None;
+            Ok(info)
+        }
+        fn get_instances(&self, r: &str) -> Result<Vec<LightsailInstanceInfo>, ProviderError> {
+            self.inner.get_instances(r)
+        }
+        fn put_instance_public_ports(
+            &self,
+            r: &str,
+            n: &str,
+            p: &[LightsailPortRule],
+        ) -> Result<(), ProviderError> {
+            self.inner.put_instance_public_ports(r, n, p)
+        }
+        fn delete_instance(&self, r: &str, n: &str) -> Result<(), ProviderError> {
+            let mut slot = self.delete_at.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(self.clock.load(Ordering::SeqCst));
+            }
+            self.deleted
+                .lock()
+                .unwrap()
+                .push((r.to_owned(), n.to_owned()));
+            self.inner.delete_instance(r, n)
+        }
+        fn get_instance_metric_data(
+            &self,
+            r: &str,
+            n: &str,
+            m: &str,
+            p: u32,
+            l: u64,
+        ) -> Result<Vec<MetricDatapoint>, ProviderError> {
+            self.inner.get_instance_metric_data(r, n, m, p, l)
+        }
+        fn get_caller_identity(&self) -> Result<String, ProviderError> {
+            self.inner.get_caller_identity()
+        }
+    }
+
+    let mut pend_opts = LightsailRealpathOptions::new(
+        "ls-pend",
+        "use1-hub",
+        alloc.allocated_budget_usd,
+        alloc.max_egress_gb,
+        "203.0.113.10".parse::<IpAddr>().unwrap(),
+        bin_tar.clone(),
+    );
+    pend_opts.profile_path = Some(profile_path.clone());
+    pend_opts.run_duration_budget = Duration::from_secs(120);
+    pend_opts.cleanup_reserve = Duration::from_secs(30); // work cutoff = 90s
+    pend_opts.ready_max_polls = 60;
+    pend_opts.ready_poll_interval = Duration::from_secs(5); // would take 300s if unbounded!
+
+    let pend_clock_r = Arc::clone(&pend_clock);
+    let pend_err = run_lightsail_realpath_with_ssh_keys_and_clock(
+        PendingApi {
+            inner: MockRealpathApi::new(),
+            clock: Arc::clone(&pend_clock),
+            polls: Arc::clone(&pend_polls),
+            created: Arc::clone(&pend_created),
+            deleted: Arc::clone(&pend_deleted),
+            delete_at: Arc::clone(&pend_delete_at),
+        },
+        MockRealpathRunner::new(false),
+        &harness,
+        &plan,
+        &pend_opts,
+        dummy_keys(),
+        move || Duration::from_secs(pend_clock_r.load(Ordering::SeqCst)),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(pend_err, ProviderError::Timeout { ref command, timeout } if command.contains("ready") && timeout == Duration::from_secs(90)),
+        "pending instance must abort at 90s work cutoff without exhausting 60 polls, got {pend_err:?}"
+    );
+    assert_eq!(
+        pend_polls.load(Ordering::SeqCst),
+        1,
+        "polling must stop immediately after crossing the 90s cutoff (no 5s sleep past deadline)"
+    );
+    assert_eq!(
+        *pend_delete_at.lock().unwrap(),
+        Some(90),
+        "DeleteInstance cleanup must begin right at the 90s work cutoff, preserving all 30s of cleanup_reserve"
+    );
+    let p_created = pend_created.lock().unwrap();
+    let p_deleted = pend_deleted.lock().unwrap();
+    assert_eq!(p_created.len(), 2);
+    for inst in p_created.iter() {
+        assert!(p_deleted.contains(inst));
+    }
+
+    // Case 2: Multi-command path probe (`ping`, `mtr`, `ping -M do`, `chronyc`) receives
+    // clamped command timeouts <= remaining work budget and aborts immediately when the
+    // deadline expires mid-probe (never continuing to PMTU / chronyc / A/B blocks).
+    type ObservedProbeCmds = Arc<Mutex<Vec<(String, Option<Duration>)>>>;
+    let probe_clock = Arc::new(AtomicU64::new(80)); // 10s left before 90s work cutoff
+    let observed_probe_cmds: ObservedProbeCmds = Arc::new(Mutex::new(Vec::new()));
+    let probe_created = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let probe_deleted = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+
+    struct ProbeClockRunner {
+        inner: MockRealpathRunner,
+        clock: Arc<AtomicU64>,
+        observed: ObservedProbeCmds,
+    }
+    impl CommandRunner for ProbeClockRunner {
+        fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+            let remote = req.args.last().map(String::as_str).unwrap_or("");
+            if remote.contains("ping -c")
+                || remote.contains("mtr --report")
+                || remote.contains("ping -M do")
+                || remote.contains("chronyc tracking")
+            {
+                self.observed
+                    .lock()
+                    .unwrap()
+                    .push((remote.to_owned(), req.timeout));
+            }
+            if remote.contains("ping -c") {
+                // `ping -c` advances elapsed from 80s -> 88s (only 2s left!).
+                self.clock.store(88, Ordering::SeqCst);
+            } else if remote.contains("mtr --report") {
+                // `mtr` pushes elapsed to 90s (work deadline reached!).
+                self.clock.store(90, Ordering::SeqCst);
+            }
+            self.inner.run(req)
+        }
+    }
+
+    struct ProbeTrackApi {
+        inner: MockRealpathApi,
+        created: Arc<Mutex<Vec<(String, String)>>>,
+        deleted: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl LightsailApi for ProbeTrackApi {
+        fn get_bundles(&self, r: &str) -> Result<Vec<LightsailBundle>, ProviderError> {
+            self.inner.get_bundles(r)
+        }
+        fn get_regions(&self) -> Result<Vec<String>, ProviderError> {
+            self.inner.get_regions()
+        }
+        fn create_instance(&self, req: &CreateInstanceRequest) -> Result<(), ProviderError> {
+            self.created
+                .lock()
+                .unwrap()
+                .push((req.region.clone(), req.instance_name.clone()));
+            self.inner.create_instance(req)
+        }
+        fn get_instance(&self, r: &str, n: &str) -> Result<LightsailInstanceInfo, ProviderError> {
+            self.inner.get_instance(r, n)
+        }
+        fn get_instances(&self, r: &str) -> Result<Vec<LightsailInstanceInfo>, ProviderError> {
+            self.inner.get_instances(r)
+        }
+        fn put_instance_public_ports(
+            &self,
+            r: &str,
+            n: &str,
+            p: &[LightsailPortRule],
+        ) -> Result<(), ProviderError> {
+            self.inner.put_instance_public_ports(r, n, p)
+        }
+        fn delete_instance(&self, r: &str, n: &str) -> Result<(), ProviderError> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push((r.to_owned(), n.to_owned()));
+            self.inner.delete_instance(r, n)
+        }
+        fn get_instance_metric_data(
+            &self,
+            r: &str,
+            n: &str,
+            m: &str,
+            p: u32,
+            l: u64,
+        ) -> Result<Vec<MetricDatapoint>, ProviderError> {
+            self.inner.get_instance_metric_data(r, n, m, p, l)
+        }
+        fn get_caller_identity(&self) -> Result<String, ProviderError> {
+            self.inner.get_caller_identity()
+        }
+    }
+
+    let mut probe_opts = LightsailRealpathOptions::new(
+        "ls-pend",
+        "use1-hub",
+        alloc.allocated_budget_usd,
+        alloc.max_egress_gb,
+        "203.0.113.10".parse::<IpAddr>().unwrap(),
+        bin_tar,
+    );
+    probe_opts.profile_path = Some(profile_path);
+    probe_opts.run_duration_budget = Duration::from_secs(120);
+    probe_opts.cleanup_reserve = Duration::from_secs(30); // work cutoff = 90s
+    probe_opts.ready_poll_interval = Duration::ZERO;
+
+    let probe_clock_r = Arc::clone(&probe_clock);
+    let probe_err = run_lightsail_realpath_with_ssh_keys_and_clock(
+        ProbeTrackApi {
+            inner: MockRealpathApi::new(),
+            created: Arc::clone(&probe_created),
+            deleted: Arc::clone(&probe_deleted),
+        },
+        ProbeClockRunner {
+            inner: MockRealpathRunner::new(false),
+            clock: Arc::clone(&probe_clock),
+            observed: Arc::clone(&observed_probe_cmds),
+        },
+        &harness,
+        &plan,
+        &probe_opts,
+        dummy_keys(),
+        move || Duration::from_secs(probe_clock_r.load(Ordering::SeqCst)),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(probe_err, ProviderError::Timeout { timeout, .. } if timeout == Duration::from_secs(90)),
+        "mid-probe deadline exhaustion must abort immediately with Timeout(90s), got {probe_err:?}"
+    );
+    let cmds = observed_probe_cmds.lock().unwrap();
+    assert_eq!(
+        cmds.len(),
+        2,
+        "only `ping -c` and `mtr` should have executed before 90s cutoff; PMTU & chronyc must not run: {cmds:?}"
+    );
+    assert!(
+        cmds[0].0.contains("ping -c") && cmds[0].1 == Some(Duration::from_secs(10)),
+        "ping -c timeout must be clamped to remaining 10s (not independent 30s): {:?}",
+        cmds[0]
+    );
+    assert!(
+        cmds[1].0.contains("mtr --report") && cmds[1].1 == Some(Duration::from_secs(2)),
+        "mtr timeout must be clamped to remaining 2s (not independent 30s): {:?}",
+        cmds[1]
+    );
+    assert_eq!(probe_created.lock().unwrap().len(), 2);
+    assert_eq!(probe_deleted.lock().unwrap().len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
