@@ -20,7 +20,8 @@ use crate::harness_config::{
 };
 use crate::lightsail::{
     AwsCliLightsailClient, DEFAULT_CRON_DELAY_MARGIN, DEFAULT_EGRESS_OVERAGE_USD_PER_GB,
-    LightsailPlanOptions, MIN_JANITOR_SWEEP_INTERVAL, StaticBundleCatalogApi, build_lightsail_plan,
+    JanitorOptions, LightsailPlanOptions, MIN_JANITOR_SWEEP_INTERVAL, StaticBundleCatalogApi,
+    build_lightsail_plan, run_lightsail_janitor,
 };
 #[cfg(unix)]
 use crate::netns_runner::fetch_probe_snapshot_unix;
@@ -176,6 +177,11 @@ pub enum Command {
     /// the approval summary (`docs/design.md` §10.5, §10.7).
     #[command(name = "lightsail-plan")]
     LightsailPlan(LightsailPlanArgs),
+    /// Sweep orphaned AWS Lightsail instances using Lightsail `createdAt + ttl < now`
+    /// (`tokio-tune=true` only in shared-account default; age-only strictly after
+    /// verifying `dedicated_account_id` via `sts:GetCallerIdentity`, §10.5).
+    #[command(name = "lightsail-janitor")]
+    LightsailJanitor(LightsailJanitorArgs),
     /// Compare measured real-path probe statistics against `[[scenario]]` netem
     /// settings and propose calibrated scenario updates (`docs/design.md` §10.7, §10.8).
     Calibrate(CalibrateArgs),
@@ -1018,6 +1024,46 @@ pub struct LightsailPlanArgs {
     pub skip_over_budget: bool,
 }
 
+/// Arguments for `cargo tokio-tune lightsail-janitor` (`docs/design.md` §10.5).
+#[derive(Debug, Args)]
+pub struct LightsailJanitorArgs {
+    /// Optional `tokio-tune.toml` harness configuration (reads `[lightsail].ttl`
+    /// and `[lightsail].dedicated_account_id` when present).
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Instance age threshold measured from Lightsail `createdAt` (defaults to
+    /// `[lightsail].ttl` or `4h`; must be `>= 1h`).
+    #[arg(long)]
+    pub ttl: Option<DurationSpec>,
+
+    /// Opt-in 12-digit AWS account ID enabling age-only deletion AFTER verifying
+    /// `sts:GetCallerIdentity` matches this exact account (default: shared mode
+    /// deleting only `tokio-tune=true` instances).
+    #[arg(long)]
+    pub dedicated_account_id: Option<String>,
+
+    /// Specific AWS regions to sweep (repeatable; defaults to all regions from `GetRegions`).
+    #[arg(long = "region")]
+    pub regions: Vec<String>,
+
+    /// Report eligible deletions without calling `DeleteInstance`.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Optional JSON report output path.
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Optional Markdown summary output path (e.g. `$GITHUB_STEP_SUMMARY`).
+    #[arg(long)]
+    pub summary_out: Option<PathBuf>,
+
+    /// Emit machine-readable JSON (`JanitorReport`) to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Arguments for `cargo tokio-tune calibrate` (`docs/design.md` §10.7, §10.8).
 #[derive(Debug, Args)]
 pub struct CalibrateArgs {
@@ -1208,6 +1254,7 @@ where
         Command::Emit(args) => run_emit_cmd(args, stdout, stderr),
         Command::Summary(args) => run_summary_cmd(args, stdout),
         Command::LightsailPlan(args) => run_lightsail_plan_cmd(args, stdout, stderr),
+        Command::LightsailJanitor(args) => run_lightsail_janitor_cmd(args, stdout, stderr),
         Command::Calibrate(args) => run_calibrate_cmd(args, stdout),
         Command::InternalProbeReady(args) => run_internal_probe_ready(args),
         Command::InternalProbeSnapshot(args) => run_internal_probe_snapshot(args, stdout),
@@ -2688,6 +2735,76 @@ fn run_calibrate_cmd<W: Write>(args: CalibrateArgs, stdout: &mut W) -> Result<()
             "all {} probed scenario(s) within calibration tolerance",
             report.entries.len()
         )?;
+    }
+    Ok(())
+}
+
+fn run_lightsail_janitor_cmd<W1: Write, W2: Write>(
+    args: LightsailJanitorArgs,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<(), CliError> {
+    let mut ttl = Duration::from_secs(4 * 3600);
+    let mut cfg_dedicated: Option<String> = None;
+
+    if let Some(ref cfg_path) = args.config {
+        let harness = HarnessConfig::from_file(cfg_path)?;
+        if let Some(ref ls) = harness.lightsail {
+            ttl = ls.ttl.as_duration();
+            cfg_dedicated = ls.dedicated_account_id.clone();
+        }
+    }
+    if let Some(explicit_ttl) = args.ttl {
+        ttl = explicit_ttl.as_duration();
+    }
+
+    let dedicated_account_id = match (cfg_dedicated, args.dedicated_account_id) {
+        (Some(c), Some(a)) if c != a => {
+            return Err(CliError::Provider(ProviderError::InvalidInput {
+                field: "lightsail.dedicated_account_id".to_owned(),
+                reason: format!(
+                    "CLI `--dedicated-account-id {a}` disagrees with config `[lightsail].dedicated_account_id = {c}`; refusing to sweep"
+                ),
+            }));
+        }
+        (Some(c), _) => Some(c),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+
+    let opts = JanitorOptions {
+        ttl,
+        dedicated_account_id,
+        regions: args.regions,
+        now_unix_secs: None,
+        dry_run: args.dry_run,
+    };
+    let api = AwsCliLightsailClient::new();
+    let report = run_lightsail_janitor(&api, &opts)?;
+
+    if let Some(ref out_path) = args.out {
+        let json = serde_json::to_string_pretty(&report)?;
+        write_regular_file_nofollow(out_path, format!("{json}\n").as_bytes())?;
+    }
+    let summary_md = report.render_summary_md();
+    if let Some(ref summary_path) = args.summary_out {
+        write_regular_file_nofollow(summary_path, summary_md.as_bytes())?;
+    }
+    if args.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        write!(stdout, "{summary_md}")?;
+    }
+    if !report.errors.is_empty() {
+        for err in &report.errors {
+            writeln!(stderr, "lightsail-janitor error: {err}")?;
+        }
+        return Err(CliError::Provider(ProviderError::Telemetry {
+            reason: format!(
+                "lightsail-janitor encountered {} error(s) during sweep",
+                report.errors.len()
+            ),
+        }));
     }
     Ok(())
 }

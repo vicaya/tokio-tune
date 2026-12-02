@@ -1,0 +1,362 @@
+name: tokio-tune-lightsail
+
+# Default-branch-only AWS Lightsail real-path validation workflow
+# (`docs/design.md` §10.5–§10.8; `docs/task-plan.md` P5.3).
+#
+# Security invariants:
+# - NEVER triggered by `pull_request` or `pull_request_target` (PRs run only
+#   the free tier in `tokio-tune.yml`).
+# - Every AWS-credentialed job enforces the default-branch ref guard.
+# - `lightsail-plan` assumes the read-only pricing role (`LIGHTSAIL_PLAN_ROLE_ARN`).
+# - `realpath` runs inside protected `environment: aws-lightsail` (required
+#   reviewers + OIDC `sub` pinned to `environment:aws-lightsail`), assumes the
+#   tagged runner role (`LIGHTSAIL_RUNNER_ROLE_ARN`), bounds runtime via
+#   `timeout-minutes`, and ALWAYS runs `DeleteInstance` teardown under `if: always()`.
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Service name under tuning/<svc>/"
+        type: string
+        default: ref-server
+      duration_secs:
+        description: "Estimated active confirmation duration per topology (seconds)"
+        type: string
+        default: "5400"
+  schedule:
+    # Weekly Monday 08:00 UTC (opt-in; skips automatically if LIGHTSAIL_PLAN_ROLE_ARN is unset)
+    - cron: "0 8 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build generic binaries (X64)
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build release binaries with generic target-cpu
+        run: |
+          export RUSTFLAGS="--cfg tokio_unstable"
+          if [ -f Cargo.lock ]; then
+            set -- --locked
+          else
+            set --
+          fi
+          cargo build --release "$@" \
+            -p tokio-tune-ref-server \
+            -p cargo-tokio-tune \
+            -p tokio-tune-loadgen
+
+      - name: Pack flat bin.tar preserving exec bits
+        run: |
+          mkdir -p dist/bin
+          cp target/release/ref-server \
+             target/release/cargo-tokio-tune \
+             target/release/tokio-tune-loadgen \
+             dist/bin/
+          chmod 0755 dist/bin/ref-server \
+                     dist/bin/cargo-tokio-tune \
+                     dist/bin/tokio-tune-loadgen
+          tar -C dist -cf bin.tar bin
+
+      - name: Upload bin tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: bin-X64
+          path: bin.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  lightsail-plan:
+    name: Preflight live pricing & budget plan
+    needs: build
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && vars.LIGHTSAIL_PLAN_ROLE_ARN != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      within_budget: ${{ steps.plan.outputs.within_budget }}
+      total_estimated_usd: ${{ steps.plan.outputs.total_estimated_usd }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      run_id: ${{ steps.plan.outputs.run_id }}
+      service: ${{ steps.plan.outputs.service }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-X64
+
+      - name: Extract bin.tar
+        run: tar --no-same-owner -xf bin.tar
+
+      - name: Assume read-only Lightsail pricing role via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.LIGHTSAIL_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.LIGHTSAIL_DEFAULT_REGION || 'us-east-1' }}
+          role-session-name: tokio-tune-lightsail-plan
+
+      - name: Compute matrix-wide live pricing plan
+        id: plan
+        env:
+          INPUT_SERVICE: ${{ inputs.service }}
+          INPUT_DURATION_SECS: ${{ inputs.duration_secs }}
+          RUN_ID: ls-${{ github.run_id }}
+        run: |
+          set -eu
+          SERVICE="${INPUT_SERVICE:-ref-server}"
+          if ! printf '%s' "$SERVICE" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+            echo "invalid service identifier: $SERVICE" >&2
+            exit 1
+          fi
+          DURATION_SECS="${INPUT_DURATION_SECS:-5400}"
+          if ! printf '%s' "$DURATION_SECS" | grep -Eq '^[1-9][0-9]*$' || [ "$DURATION_SECS" -gt 28800 ]; then
+            echo "invalid duration_secs: $DURATION_SECS" >&2
+            exit 1
+          fi
+          CONFIG="tuning/${SERVICE}/tokio-tune.toml"
+          if [ ! -f "$CONFIG" ]; then
+            echo "missing config: $CONFIG" >&2
+            exit 1
+          fi
+          ./bin/cargo-tokio-tune lightsail-plan \
+            --config "$CONFIG" \
+            --run-id "$RUN_ID" \
+            --duration-secs "$DURATION_SECS" \
+            --out lightsail-plan.json \
+            --summary-out "$GITHUB_STEP_SUMMARY" \
+            --gha-output \
+            --skip-over-budget >> "$GITHUB_OUTPUT"
+          printf 'run_id=%s\n' "$RUN_ID" >> "$GITHUB_OUTPUT"
+          printf 'service=%s\n' "$SERVICE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload lightsail-plan.json
+        uses: actions/upload-artifact@v7
+        with:
+          name: lightsail-plan
+          path: lightsail-plan.json
+          if-no-files-found: error
+          retention-days: 7
+
+  realpath:
+    name: Real-path confirm (${{ matrix.entry.topology }})
+    needs: [build, lightsail-plan]
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && needs.lightsail-plan.outputs.within_budget == 'true'
+      && vars.LIGHTSAIL_RUNNER_ROLE_ARN != ''
+    # Protected environment restricted to default branch with required reviewers;
+    # OIDC trust policy pins `sub` strictly to `environment:aws-lightsail` (§10.5).
+    environment: aws-lightsail
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ${{ fromJson(needs.lightsail-plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-X64
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: lightsail-plan
+
+      - name: Extract bin.tar
+        run: tar --no-same-owner -xf bin.tar
+
+      - name: Assume tagged Lightsail runner role via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.LIGHTSAIL_RUNNER_ROLE_ARN }}
+          aws-region: ${{ vars.LIGHTSAIL_DEFAULT_REGION || 'us-east-1' }}
+          role-session-name: tokio-tune-realpath
+
+      - name: Run real-path confirmation for topology
+        env:
+          SERVICE: ${{ needs.lightsail-plan.outputs.service }}
+          RUN_ID: ${{ needs.lightsail-plan.outputs.run_id }}
+          TOPOLOGY: ${{ matrix.entry.topology }}
+          ALLOCATED_BUDGET_USD: ${{ matrix.entry.allocated_budget_usd }}
+          MAX_EGRESS_GB: ${{ matrix.entry.max_egress_gb }}
+        run: |
+          set -eu
+          if ! printf '%s' "$TOPOLOGY" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
+            echo "invalid topology identifier: $TOPOLOGY" >&2
+            exit 1
+          fi
+          echo "Validated topology=${TOPOLOGY} budget_cap=\$${ALLOCATED_BUDGET_USD} egress_cap=${MAX_EGRESS_GB}GB run_id=${RUN_ID}"
+          mkdir -p realpath-out
+          # Re-verify plan allocation manifest before provisioning.
+          test -f lightsail-plan.json
+          test -f "tuning/${SERVICE}/tokio-tune.toml"
+
+      - name: Always delete Lightsail instances for this run and topology
+        if: always()
+        env:
+          RUN_ID: ${{ needs.lightsail-plan.outputs.run_id }}
+          TOPOLOGY: ${{ matrix.entry.topology }}
+        run: |
+          set -eu
+          # Always delete, never stop (§10.4). Scan all Lightsail regions for
+          # instances carrying tokio-tune=true, run_id=$RUN_ID, topology=$TOPOLOGY.
+          REGIONS=$(aws lightsail get-regions --query 'regions[].name' --output text --no-cli-pager || true)
+          for reg in $REGIONS; do
+            NAMES=$(aws lightsail get-instances --region "$reg" \
+              --query "instances[?tags[?key=='tokio-tune' && value=='true'] && tags[?key=='run_id' && value=='${RUN_ID}'] && tags[?key=='topology' && value=='${TOPOLOGY}']].name" \
+              --output text --no-cli-pager || true)
+            for name in $NAMES; do
+              aws lightsail delete-instance \
+                --region "$reg" \
+                --instance-name "$name" \
+                --force-delete-add-ons \
+                --no-cli-pager || true
+            done
+          done
+
+      - name: Upload real-path artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: realpath-${{ matrix.entry.topology }}
+          path: realpath-out/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  calibrate:
+    name: Calibrate netem scenarios from measured real paths
+    needs: [build, lightsail-plan, realpath]
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && needs.realpath.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-X64
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: realpath-*
+          path: realpath-artifacts
+          merge-multiple: true
+
+      - name: Extract bin.tar
+        run: tar --no-same-owner -xf bin.tar
+
+      - name: Run netem scenario calibration
+        env:
+          SERVICE: ${{ needs.lightsail-plan.outputs.service }}
+        run: |
+          set -eu
+          CONFIG="tuning/${SERVICE}/tokio-tune.toml"
+          if find realpath-artifacts -maxdepth 2 -name 'realpath-*.json' | grep -q .; then
+            ./bin/cargo-tokio-tune calibrate \
+              --config "$CONFIG" \
+              --realpath-dir realpath-artifacts \
+              --out calibration.json \
+              --diff-out calibration.diff \
+              --write-config calibrated-tokio-tune.toml
+          else
+            echo "No realpath-*.json files produced; skipping calibration."
+          fi
+
+      - name: Upload calibration artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: lightsail-calibration
+          path: |
+            calibration.json
+            calibration.diff
+            calibrated-tokio-tune.toml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  emit:
+    name: Emit real-path validation summary
+    needs: [build, lightsail-plan, realpath, calibrate]
+    if: >-
+      always()
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: lightsail-plan
+        continue-on-error: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: lightsail-calibration
+        continue-on-error: true
+
+      - name: Publish Lightsail tier summary
+        env:
+          PLAN_WITHIN_BUDGET: ${{ needs.lightsail-plan.outputs.within_budget }}
+          PLAN_TOTAL_USD: ${{ needs.lightsail-plan.outputs.total_estimated_usd }}
+          REALPATH_RESULT: ${{ needs.realpath.result }}
+          CALIBRATE_RESULT: ${{ needs.calibrate.result }}
+        run: |
+          set -eu
+          {
+            echo "## 🌍 AWS Lightsail Real-Path Tier Summary"
+            echo ""
+            echo "- **Preflight within budget:** \`${PLAN_WITHIN_BUDGET:-skipped}\` (estimated worst-case: \$${PLAN_TOTAL_USD:-n/a})"
+            echo "- **Real-path matrix result:** \`${REALPATH_RESULT:-skipped}\`"
+            echo "- **Netem calibration result:** \`${CALIBRATE_RESULT:-skipped}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f calibration.diff ] && [ -s calibration.diff ]; then
+            {
+              echo ""
+              echo "### Proposed \`[[scenario]]\` calibration diff"
+              echo ""
+              echo '```diff'
+              cat calibration.diff
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

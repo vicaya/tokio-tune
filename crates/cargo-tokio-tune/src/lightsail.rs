@@ -3143,3 +3143,323 @@ impl LightsailApi for StaticBundleCatalogApi {
         })
     }
 }
+
+// ============================================================================
+// §10.5 Hourly Lightsail Janitor (`cargo tokio-tune lightsail-janitor`, P5.3)
+// ============================================================================
+
+/// Janitor sweep scope determined by whether `dedicated_account_id` is configured
+/// and verified against live `sts:GetCallerIdentity` (§10.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JanitorSweepMode {
+    /// Default shared-account mode: deletes ONLY instances carrying
+    /// `tokio-tune=true` with `createdAt + ttl < now` (also IAM-enforced).
+    SharedTagged,
+    /// Opt-in dedicated-account mode: deletes ANY instance with
+    /// `createdAt + ttl < now` (ignoring tags), enabled ONLY after
+    /// `sts:GetCallerIdentity` matches `dedicated_account_id`.
+    DedicatedVerified,
+}
+
+/// Configuration for [`run_lightsail_janitor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JanitorOptions {
+    /// Instance age threshold measured strictly from Lightsail's `createdAt`
+    /// (must be `>= 1h`; creator-supplied `expires_at` tags are always ignored).
+    pub ttl: Duration,
+    /// Optional 12-digit AWS account ID enabling opt-in age-only sweep ONLY
+    /// after verifying live `sts:GetCallerIdentity` returns this exact account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedicated_account_id: Option<String>,
+    /// Specific AWS regions to sweep (when empty, sweeps all regions from `GetRegions`).
+    #[serde(default)]
+    pub regions: Vec<String>,
+    /// Optional explicit current Unix epoch seconds (defaults to wall clock when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_unix_secs: Option<i64>,
+    /// If `true`, report eligible deletions without invoking `DeleteInstance`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl Default for JanitorOptions {
+    fn default() -> Self {
+        Self {
+            ttl: Duration::from_secs(4 * 3600),
+            dedicated_account_id: None,
+            regions: Vec::new(),
+            now_unix_secs: None,
+            dry_run: false,
+        }
+    }
+}
+
+impl JanitorOptions {
+    /// Validate janitor sweep parameters before making any AWS calls.
+    pub fn validate(&self) -> Result<(), ProviderError> {
+        if self.ttl < MIN_LIGHTSAIL_TTL {
+            return Err(ls_invalid(
+                "lightsail.janitor.ttl",
+                format!(
+                    "janitor ttl ({}s) must be >= 3600s (1h) to avoid racing active runs",
+                    self.ttl.as_secs()
+                ),
+            ));
+        }
+        if let Some(ref acct) = self.dedicated_account_id
+            && (acct.len() != 12 || !acct.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(ls_invalid(
+                "lightsail.dedicated_account_id",
+                format!("dedicated_account_id `{acct}` must be exactly 12 ASCII digits"),
+            ));
+        }
+        for reg in &self.regions {
+            validate_safe_identifier("region", reg)
+                .map_err(|e| ls_invalid("lightsail.janitor.region", e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+/// One instance deleted (or targeted in `--dry-run`) by [`run_lightsail_janitor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JanitorInstanceAction {
+    /// AWS region.
+    pub region: String,
+    /// Lightsail instance name.
+    pub name: String,
+    /// Authoritative Lightsail `createdAt` Unix epoch seconds.
+    pub created_at_unix_secs: i64,
+    /// Instance age in seconds (`now - createdAt`).
+    pub age_secs: i64,
+    /// `true` iff the instance carried `tokio-tune=true`.
+    pub tagged_owned: bool,
+}
+
+/// One instance inspected and intentionally left intact by [`run_lightsail_janitor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JanitorSkippedInstance {
+    /// AWS region.
+    pub region: String,
+    /// Lightsail instance name.
+    pub name: String,
+    /// Explanation of why the instance was not deleted.
+    pub reason: String,
+}
+
+/// Complete audit report returned by [`run_lightsail_janitor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JanitorReport {
+    /// Active sweep mode (`shared_tagged` or `dedicated_verified`).
+    pub mode: JanitorSweepMode,
+    /// Verified AWS account ID when running in `dedicated_verified` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_account_id: Option<String>,
+    /// Configured TTL threshold in seconds.
+    pub ttl_secs: u64,
+    /// Evaluation timestamp in Unix seconds.
+    pub now_unix_secs: i64,
+    /// Whether `--dry-run` prevented actual `DeleteInstance` calls.
+    pub dry_run: bool,
+    /// Regions scanned.
+    pub scanned_regions: Vec<String>,
+    /// Total Lightsail instances inspected across all scanned regions.
+    pub scanned_instances: usize,
+    /// Instances deleted (or slated for deletion under `dry_run == true`).
+    pub deleted: Vec<JanitorInstanceAction>,
+    /// Instances skipped with reasons.
+    pub skipped: Vec<JanitorSkippedInstance>,
+    /// Non-fatal per-region or per-instance API errors encountered during sweep.
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+impl JanitorReport {
+    /// Render a compact Markdown summary for `$GITHUB_STEP_SUMMARY`.
+    #[must_use]
+    pub fn render_summary_md(&self) -> String {
+        let mut out = String::new();
+        let mode_label = match self.mode {
+            JanitorSweepMode::SharedTagged => "shared account (`tokio-tune=true` only)",
+            JanitorSweepMode::DedicatedVerified => "verified dedicated account (age-only)",
+        };
+        let dry_suffix = if self.dry_run { " [DRY RUN]" } else { "" };
+        let _ = writeln!(out, "## 🧹 AWS Lightsail Janitor Sweep{dry_suffix}\n");
+        let _ = writeln!(out, "- **Mode:** {mode_label}");
+        if let Some(ref acct) = self.verified_account_id {
+            let _ = writeln!(out, "- **Verified AWS account:** `{acct}`");
+        }
+        let _ = writeln!(
+            out,
+            "- **TTL (`createdAt + ttl < now`, ignoring `expires_at` tag):** {}s ({:.1}h)",
+            self.ttl_secs,
+            (self.ttl_secs as f64) / 3600.0
+        );
+        let _ = writeln!(
+            out,
+            "- **Scanned:** {} instance(s) across {} region(s) · **Deleted:** {} · **Skipped:** {} · **Errors:** {}\n",
+            self.scanned_instances,
+            self.scanned_regions.len(),
+            self.deleted.len(),
+            self.skipped.len(),
+            self.errors.len()
+        );
+        if !self.deleted.is_empty() {
+            let _ = writeln!(
+                out,
+                "| Region | Instance | Age (s) | Tagged `tokio-tune=true` |"
+            );
+            let _ = writeln!(out, "|---|---|---:|---|");
+            for d in &self.deleted {
+                let _ = writeln!(
+                    out,
+                    "| `{}` | `{}` | {} | {} |",
+                    d.region,
+                    d.name,
+                    d.age_secs,
+                    if d.tagged_owned { "yes" } else { "no" }
+                );
+            }
+            out.push('\n');
+        }
+        if !self.errors.is_empty() {
+            let _ = writeln!(out, "### Errors\n");
+            for err in &self.errors {
+                let _ = writeln!(out, "- {err}");
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Sweep orphaned Lightsail instances across regions per `docs/design.md` §10.5:
+///
+/// - **Shared-account default (`dedicated_account_id == None`):** deletes ONLY
+///   instances tagged `tokio-tune=true` with `createdAt + ttl < now`.
+/// - **Opt-in dedicated-account mode (`dedicated_account_id == Some(id)`):**
+///   verifies `sts:GetCallerIdentity` matches `id` BEFORE listing or deleting
+///   any instances (aborting on any mismatch), then sweeps all instances with
+///   `createdAt + ttl < now` regardless of tags.
+/// - Always measures age strictly from Lightsail's `createdAt` timestamp and
+///   **never** trusts creator-supplied `expires_at` tags.
+pub fn run_lightsail_janitor<A: LightsailApi + ?Sized>(
+    api: &A,
+    opts: &JanitorOptions,
+) -> Result<JanitorReport, ProviderError> {
+    opts.validate()?;
+
+    let (mode, verified_account_id) = match opts.dedicated_account_id {
+        Some(ref expected_acct) => {
+            let actual_acct = api.get_caller_identity()?;
+            if actual_acct != *expected_acct {
+                return Err(ls_invalid(
+                    "lightsail.dedicated_account_id",
+                    format!(
+                        "sts:GetCallerIdentity returned account `{actual_acct}` which does not match configured dedicated_account_id `{expected_acct}`; aborting janitor sweep before deleting any instances"
+                    ),
+                ));
+            }
+            (JanitorSweepMode::DedicatedVerified, Some(actual_acct))
+        }
+        None => (JanitorSweepMode::SharedTagged, None),
+    };
+
+    let now_unix_secs = opts.now_unix_secs.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    });
+    let ttl_secs = opts.ttl.as_secs();
+
+    let scanned_regions = if opts.regions.is_empty() {
+        api.get_regions()?
+    } else {
+        opts.regions.clone()
+    };
+
+    let mut scanned_instances = 0usize;
+    let mut deleted = Vec::new();
+    let mut skipped = Vec::new();
+    let mut errors = Vec::new();
+
+    for region in &scanned_regions {
+        let instances = match api.get_instances(region) {
+            Ok(list) => list,
+            Err(e) => {
+                errors.push(format!("{region}: get_instances failed: {e}"));
+                continue;
+            }
+        };
+        for inst in instances {
+            scanned_instances += 1;
+            let tagged_owned = inst.tags.get("tokio-tune").map(String::as_str) == Some("true");
+
+            if mode == JanitorSweepMode::SharedTagged && !tagged_owned {
+                skipped.push(JanitorSkippedInstance {
+                    region: region.clone(),
+                    name: inst.name,
+                    reason: "missing `tokio-tune=true` tag in shared-account mode".to_owned(),
+                });
+                continue;
+            }
+
+            // Strictly use Lightsail's authoritative `createdAt`; NEVER consult `expires_at` tag!
+            let Some(created_at) = inst.created_at_unix_secs else {
+                skipped.push(JanitorSkippedInstance {
+                    region: region.clone(),
+                    name: inst.name,
+                    reason: "missing authoritative Lightsail `createdAt` timestamp".to_owned(),
+                });
+                continue;
+            };
+
+            let deadline = created_at.saturating_add(ttl_secs as i64);
+            let age_secs = now_unix_secs.saturating_sub(created_at);
+            if deadline >= now_unix_secs {
+                skipped.push(JanitorSkippedInstance {
+                    region: region.clone(),
+                    name: inst.name,
+                    reason: format!(
+                        "within ttl by Lightsail createdAt (age {age_secs}s <= ttl {ttl_secs}s)"
+                    ),
+                });
+                continue;
+            }
+
+            if !opts.dry_run
+                && let Err(e) = api.delete_instance(region, &inst.name)
+            {
+                errors.push(format!(
+                    "{region}/{}: DeleteInstance failed: {e}",
+                    inst.name
+                ));
+                continue;
+            }
+
+            deleted.push(JanitorInstanceAction {
+                region: region.clone(),
+                name: inst.name,
+                created_at_unix_secs: created_at,
+                age_secs,
+                tagged_owned,
+            });
+        }
+    }
+
+    Ok(JanitorReport {
+        mode,
+        verified_account_id,
+        ttl_secs,
+        now_unix_secs,
+        dry_run: opts.dry_run,
+        scanned_regions,
+        scanned_instances,
+        deleted,
+        skipped,
+        errors,
+    })
+}

@@ -286,7 +286,7 @@ Every implementation PR should satisfy the following before merge:
 |---|---|---|---|---|---|
 | **P5.1** | `LightsailProvider`, `lightsail-plan` budget/egress caps, ephemeral SSH, IAM docs | `antigravity/lightsail-provider` | P3.1 | 🔄 In Progress | [#20](https://github.com/vicaya/tokio-tune/pull/20) |
 | **P5.2** | Real-path probing, drift/credit guards, veto rule, calibration, Kendall τ report | `antigravity/lightsail-realpath-calibrate` | P5.1, P3.2 | 🔄 In Progress | [#21](https://github.com/vicaya/tokio-tune/pull/21) |
-| **P5.3** | Default-branch Lightsail & hourly janitor workflows + `lightsail-janitor` | `*/lightsail-workflows-janitor` | P5.2 | ⬜ Planned | — |
+| **P5.3** | Default-branch Lightsail & hourly janitor workflows + `lightsail-janitor` | `antigravity/lightsail-workflows-janitor` | P5.2 | 🔄 In Progress | — |
 
 #### P5.1 — Lightsail provider, pricing planner, ephemeral SSH, and IAM templates
 - **Deliverables:**
