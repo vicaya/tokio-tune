@@ -466,6 +466,30 @@ pub fn apply_knobs_to_profile(
         }
     }
 
+    // §5 auto-coherence: when a searched candidate sets `quinn.<sec>.endpoints > 1`
+    // without explicitly specifying `socket.<sock>.reuse_port`, automatically
+    // enable `reuse_port = true` on the referenced socket so multi-endpoint QUIC
+    // sharding materializes cleanly.
+    let sockets_needing_reuseport: Vec<String> = profile
+        .quinn
+        .iter()
+        .filter(|(sec, q)| {
+            knobs.contains_key(&format!("quinn.{sec}.endpoints"))
+                && q.endpoints.is_some_and(|e| e > 1)
+        })
+        .filter_map(|(_, q)| q.socket.clone())
+        .filter(|sock| !knobs.contains_key(&format!("socket.{sock}.reuse_port")))
+        .collect();
+    for sock_name in sockets_needing_reuseport {
+        if let Some(sock) = profile.socket.get_mut(&sock_name) {
+            sock.reuse_port = Some(true);
+            for ov in &mut sock.when {
+                ov.reuse_port = None;
+            }
+            sock.when.retain(|ov| !is_socket_override_empty(ov));
+        }
+    }
+
     profile.validate()?;
     let (qdisc, sysctls) = split_qdisc_and_sysctls(&raw_sysctls)?;
     Ok(MaterializedCandidate {
@@ -1800,6 +1824,7 @@ fn append_when_overrides(
         ));
     }
 
+    let mut auto_reuseport_sockets: Vec<String> = Vec::new();
     for ((family, section), items) in by_section {
         match family {
             "tokio" => {
@@ -1842,6 +1867,12 @@ fn append_when_overrides(
                     apply_quinn_knob(&mut tmp, flat, knob, val)?;
                 }
                 let q = profile.quinn.entry(section.to_owned()).or_default();
+                if tmp.endpoints.is_some_and(|e| e > 1)
+                    && let Some(sock_name) = tmp.socket.as_deref().or(q.socket.as_deref())
+                    && !knobs.contains_key(&format!("socket.{sock_name}.reuse_port"))
+                {
+                    auto_reuseport_sockets.push(sock_name.to_owned());
+                }
                 q.when.push(QuinnOverride {
                     host_match: host_match.clone(),
                     socket: tmp.socket,
@@ -1903,6 +1934,37 @@ fn append_when_overrides(
                 });
             }
             _ => {}
+        }
+    }
+
+    for sock_name in auto_reuseport_sockets {
+        if let Some(sock) = profile.socket.get_mut(&sock_name) {
+            let mut eff_rp = sock.reuse_port.unwrap_or(false);
+            for ov in &sock.when {
+                if ov.host_match.matches(host_fp)?
+                    && let Some(rp) = ov.reuse_port
+                {
+                    eff_rp = rp;
+                }
+            }
+            if !eff_rp {
+                if let Some(existing) = sock
+                    .when
+                    .iter_mut()
+                    .rev()
+                    .find(|ov| ov.host_match == *host_match)
+                {
+                    existing.reuse_port = Some(true);
+                } else {
+                    sock.when.push(SocketOverride {
+                        host_match: host_match.clone(),
+                        recv_buffer: None,
+                        send_buffer: None,
+                        reuse_port: Some(true),
+                        tcp_nodelay: None,
+                    });
+                }
+            }
         }
     }
     Ok(())

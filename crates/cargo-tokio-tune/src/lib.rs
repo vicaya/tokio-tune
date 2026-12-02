@@ -14,3 +14,4 @@ pub mod provider;
 pub mod realpath;
 pub mod stats;
 pub mod sysctl;
+pub mod topology;

@@ -4065,7 +4065,7 @@ pub fn run_emit(
                 if let Some(ref mut vq) = committed_searched.searched.default_qdisc {
                     *vq = summarize_verified_qdisc_for_trials(&vq.qdisc, committed_recs);
                 }
-                let (coh_errors, coh_warnings, _) = check_profile_coherence(
+                let (mut coh_errors, mut coh_warnings, _) = check_profile_coherence(
                     &committed_or_base,
                     &representative_fp,
                     opts,
@@ -4076,6 +4076,14 @@ pub fn run_emit(
                     committed_searched.searched,
                     committed_searched.keep_kernel_defaults,
                 )?;
+                let topo_guard = crate::topology::evaluate_profile_topology_safety(
+                    &committed_or_base,
+                    &harness.topology,
+                    &[representative_fp.cpus],
+                    None,
+                );
+                coh_errors.extend(topo_guard.errors);
+                coh_warnings.extend(topo_guard.warnings);
 
                 let complete_shards = eval.complete_shards;
                 let shard_gap_reason =
@@ -4796,6 +4804,23 @@ pub fn run_emit(
                 promote_shared_profile,
                 meta,
             )?;
+            let observed_vcpus: Vec<usize> = per_class_reports
+                .values()
+                .map(|r| r.host_fingerprint.cpus)
+                .collect();
+            let topo_guard = crate::topology::evaluate_profile_topology_safety(
+                &emitted_profile,
+                &harness.topology,
+                &observed_vcpus,
+                None,
+            );
+            if !topo_guard.passed {
+                return Err(PipelineError::InvalidInput {
+                    field: "topology.reuseport".to_owned(),
+                    reason: topo_guard.errors.join("; "),
+                });
+            }
+            notes.extend(topo_guard.warnings.iter().cloned());
 
             // Choose the base bundle's target page size from observed worker
             // page sizes (preferring 4 KiB when mixed with larger page sizes so
@@ -5048,8 +5073,11 @@ pub fn run_emit(
                 // and live qdisc replacement instructions whenever class
                 // companions are emitted), and any class-specific companions
                 // using symlink-safe `write_regular_file_nofollow`.
-                let host_notes_md =
+                let mut host_notes_md =
                     render_bundle_host_notes_md(&bundle, &opts.service, &class_bundles);
+                if !topo_guard.advisory_notes_md.is_empty() {
+                    host_notes_md.push_str(&topo_guard.advisory_notes_md);
+                }
                 let mut sysctl_files: Vec<(PathBuf, &[u8])> = vec![
                     (
                         out_dir.join(format!("sysctl/99-{}.conf", opts.service)),

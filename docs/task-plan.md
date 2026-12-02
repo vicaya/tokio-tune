@@ -26,7 +26,7 @@
 | **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | 🔄 PRs #16–#17 ready |
 | **Phase 4 – Smarter search** | Surrogate model + successive halving, sensitivity, searched sysctls, per-class `when` | 0 / 2 | 🔄 PRs #18–#19 ready |
 | **Phase 5 – Lightsail tier** | `LightsailProvider`, OIDC/IAM/budget caps, drift/credit guards, janitor, calibration | 0 / 3 | 🔄 PRs #20–#22 ready |
-| **Phase 6 – Prod-shaped** | Self-hosted/EC2 providers, separate default-branch workflow, topology & REUSEPORT | 0 / 2 | ⬜ Planned |
+| **Phase 6 – Prod-shaped** | Self-hosted/EC2 providers, separate default-branch workflow, topology & REUSEPORT | 0 / 2 | 🔄 PRs #23–#24 ready |
 
 ---
 
@@ -316,7 +316,7 @@ Every implementation PR should satisfy the following before merge:
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
 | **P6.1** | Self-hosted / larger-runner / EC2 providers and default-branch confirmation workflow | `antigravity/prod-shaped-providers` | P3.2, P5.1 | 🔄 In Progress | [#23](https://github.com/vicaya/tokio-tune/pull/23) |
-| **P6.2** | Topology knob search and `SO_REUSEPORT` + eBPF CID-steering evaluation | `*/topology-reuseport` | P6.1, P1.1 | ⬜ Planned | — |
+| **P6.2** | Topology knob search and `SO_REUSEPORT` + eBPF CID-steering evaluation | `antigravity/topology-reuseport` | P6.1, P1.1 | 🔄 In Progress | — |
 
 #### P6.1 — Self-hosted / larger-runner / EC2 providers & confirmation workflow
 - **Deliverables:**

@@ -174,6 +174,10 @@ pub struct HarnessConfig {
     /// Optional AWS Lightsail multi-region real-path configuration (`[lightsail]`, §10.3).
     #[serde(default)]
     pub lightsail: Option<LightsailConfig>,
+    /// Multi-core topology search and `SO_REUSEPORT` / eBPF CID-steering safety
+    /// policy (`[topology]`, §5, §9.5).
+    #[serde(default)]
+    pub topology: TopologyConfig,
 }
 
 impl HarnessConfig {
@@ -244,6 +248,23 @@ impl HarnessConfig {
         self.space.validate()?;
         if let Some(ref ls) = self.lightsail {
             ls.validate()?;
+        }
+        self.topology.validate()?;
+
+        // §5 fail-closed SO_REUSEPORT connection-migration guard: searching
+        // `quinn.<sec>.endpoints > 1` is refused by default unless the operator
+        // configures verified eBPF CID-steering OR explicitly acknowledges
+        // connection-migration risk via `[topology].allow_unsafe_reuseport_migration = true`.
+        for (sec, knobs) in &self.space.quinn {
+            if let Some(dom) = knobs.get("endpoints")
+                && domain_allows_value_above_one(dom)
+                && !self.topology.permits_multi_endpoint_reuseport()
+            {
+                return Err(validation_err(
+                    format!("space.quinn.{sec}.endpoints"),
+                    "searching `quinn.*.endpoints > 1` enables SO_REUSEPORT sharding, which breaks QUIC connection migration unless packets are steered by CID via eBPF (§5); configure `[topology].ebpf_cid_routing = \"verified\"` (with `ebpf_cid_program`) or explicitly opt in with `[topology].allow_unsafe_reuseport_migration = true`",
+                ));
+            }
         }
         Ok(())
     }
@@ -1734,5 +1755,121 @@ impl LightsailClientSpec {
         validate_identifier(&format!("{prefix}.bundle"), &self.bundle)?;
         validate_identifier(&format!("{prefix}.scenario"), &self.scenario)?;
         Ok(())
+    }
+}
+
+/// eBPF `BPF_PROG_TYPE_SK_REUSEPORT` QUIC Connection-ID (CID) steering posture
+/// (`[topology].ebpf_cid_routing`, §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EbpfCidRoutingMode {
+    /// No eBPF CID-steering configured (default; `quinn.*.endpoints > 1` is unsafe
+    /// for QUIC connection migration and refused unless explicitly opted in).
+    #[default]
+    None,
+    /// Emit eBPF CID-steering advisory notes in `host-notes.md` and `report.md`;
+    /// still requires `allow_unsafe_reuseport_migration = true` to permit `endpoints > 1`.
+    AdvisoryOnly,
+    /// Operator verified a `BPF_PROG_TYPE_SK_REUSEPORT` CID-routing program is
+    /// attached on target hosts (`ebpf_cid_program` must be specified).
+    Verified,
+}
+
+/// Multi-core topology search & `SO_REUSEPORT` connection-migration safety
+/// configuration (`[topology]`, `docs/design.md` §5, §9.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopologyConfig {
+    /// Explicit opt-in acknowledging that `quinn.*.endpoints > 1` (`SO_REUSEPORT`)
+    /// breaks QUIC connection migration without eBPF CID steering (default `false`).
+    #[serde(default)]
+    pub allow_unsafe_reuseport_migration: bool,
+    /// eBPF CID-steering verification posture (default `none`).
+    #[serde(default)]
+    pub ebpf_cid_routing: EbpfCidRoutingMode,
+    /// Optional eBPF program name or bpffs pin path (required when
+    /// `ebpf_cid_routing = "verified"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ebpf_cid_program: Option<String>,
+    /// Minimum host vCPU count recommended before confirming multi-core topology
+    /// knobs (`worker_threads` ratios, separate I/O+compute runtimes, `endpoints > 1`;
+    /// default `8` per §9.5).
+    #[serde(default = "default_min_confirm_vcpus")]
+    pub min_confirm_vcpus: usize,
+    /// Whether separate Tokio runtimes (e.g. `io` + `compute`) may sum to more
+    /// than `cgroup` vCPUs without triggering an overcommit warning (default `false`).
+    #[serde(default)]
+    pub allow_overcommit_runtimes: bool,
+}
+
+const fn default_min_confirm_vcpus() -> usize {
+    8
+}
+
+impl Default for TopologyConfig {
+    fn default() -> Self {
+        Self {
+            allow_unsafe_reuseport_migration: false,
+            ebpf_cid_routing: EbpfCidRoutingMode::None,
+            ebpf_cid_program: None,
+            min_confirm_vcpus: default_min_confirm_vcpus(),
+            allow_overcommit_runtimes: false,
+        }
+    }
+}
+
+impl TopologyConfig {
+    /// Validate `[topology]` fields and eBPF CID-routing metadata.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.min_confirm_vcpus == 0 {
+            return Err(validation_err(
+                "topology.min_confirm_vcpus",
+                "min_confirm_vcpus must be >= 1",
+            ));
+        }
+        if let Some(ref prog) = self.ebpf_cid_program
+            && (prog.trim().is_empty() || has_forbidden_control(prog))
+        {
+            return Err(validation_err(
+                "topology.ebpf_cid_program",
+                "ebpf_cid_program must be non-empty without control characters",
+            ));
+        }
+        if self.ebpf_cid_routing == EbpfCidRoutingMode::Verified
+            && self
+                .ebpf_cid_program
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(validation_err(
+                "topology.ebpf_cid_program",
+                "`ebpf_cid_routing = \"verified\"` requires a non-empty `ebpf_cid_program` name or bpffs pin path",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Return `true` iff `[topology]` explicitly authorizes `quinn.*.endpoints > 1`
+    /// (either via verified eBPF CID-steering with a non-empty `ebpf_cid_program`
+    /// or explicit migration-risk opt-in).
+    #[must_use]
+    pub fn permits_multi_endpoint_reuseport(&self) -> bool {
+        self.allow_unsafe_reuseport_migration
+            || (matches!(self.ebpf_cid_routing, EbpfCidRoutingMode::Verified)
+                && self
+                    .ebpf_cid_program
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()))
+    }
+}
+
+fn domain_allows_value_above_one(dom: &KnobDomain) -> bool {
+    match dom {
+        KnobDomain::Range(r) => r.range[1] > 1.0,
+        KnobDomain::Categorical(vals) => vals.iter().any(|v| match v {
+            KnobValue::Int(i) => *i > 1,
+            KnobValue::Float(f) => *f > 1.0,
+            _ => false,
+        }),
     }
 }

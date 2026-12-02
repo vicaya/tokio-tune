@@ -8308,7 +8308,10 @@ fn round9_review_invariants_legacy_plan_hash_filter_and_explored_unconfirmed_cla
 #[test]
 fn round10_review_invariants_baseline_defaults_profile_and_per_shard_replicate_caps() {
     let dir = temp_dir("round10-invariants");
-    let harness = HarnessConfig::from_toml_str(SAMPLE_TUNE_HARNESS).unwrap();
+    let mut harness = HarnessConfig::from_toml_str(SAMPLE_TUNE_HARNESS).unwrap();
+    // `tuned_multi_section` below intentionally configures `quinn.public.endpoints = 4`
+    // with `reuse_port = true` to verify multi-section baseline stripping & emit.
+    harness.topology.allow_unsafe_reuseport_migration = true;
     let cfg_path = dir.join("tokio-tune.toml");
     fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
     let intel = fp_intel();
