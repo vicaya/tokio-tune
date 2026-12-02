@@ -104,10 +104,34 @@ for jname, job in jobs.items():
             errors.append(
                 f"{prod_path}: `build` job should run on ephemeral GitHub-hosted runner, not self-hosted"
             )
+        build_text = json.dumps(job)
+        if "PROD_CONFIRM_LARGER_RUNNER_LABEL" not in build_text:
+            errors.append(
+                f"{prod_path}: `build` job must resolve larger-hosted runners via `PROD_CONFIRM_LARGER_RUNNER_LABEL`"
+            )
     if jname == "confirm":
         if job.get("environment") != "prod-confirm":
             errors.append(
                 f"{prod_path}: `confirm` job MUST bind protected `environment: prod-confirm` (§9.5)"
+            )
+        confirm_runs_on = json.dumps(job.get("runs-on") or "")
+        for std_runner in ("ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-22.04", "ubuntu-latest"):
+            if std_runner in confirm_runs_on:
+                errors.append(
+                    f"{prod_path}: `confirm` job `runs-on` must NEVER fall back to standard runner `{std_runner}`"
+                )
+        confirm_text = json.dumps(job.get("steps") or [])
+        if "--ca-cert ./.tokio-tune-work/ca.pem" not in confirm_text:
+            errors.append(
+                f"{prod_path}: `confirm` job must pass `--ca-cert ./.tokio-tune-work/ca.pem` so Quinn workloads can verify the generated CA"
+            )
+        if "--loadgen-bin ./bin/tokio-tune-loadgen" not in confirm_text:
+            errors.append(
+                f"{prod_path}: `confirm` job must pass `--loadgen-bin ./bin/tokio-tune-loadgen`"
+            )
+        if "./.tokio-tune-work" not in confirm_text or "65534" not in confirm_text:
+            errors.append(
+                f"{prod_path}: `confirm` job must prepare `./.tokio-tune-work` owned by UID 65534 before running confirm"
             )
     jperms = job.get("permissions")
     if isinstance(jperms, dict):

@@ -26,6 +26,10 @@ on:
         type: choice
         options: [larger-hosted, self-hosted]
         default: larger-hosted
+      larger_runner_label:
+        description: "Optional override for configured GitHub larger runner label (defaults to vars.PROD_CONFIRM_LARGER_RUNNER_LABEL)"
+        type: string
+        default: ""
       duration:
         description: "Measurement duration per trial (e.g. 15s)"
         type: string
@@ -56,7 +60,55 @@ jobs:
     # confirmation host only ever executes default-branch artifacts built cleanly.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      confirm_runner_labels: ${{ steps.runner.outputs.confirm_runner_labels }}
+      plan_runner_label: ${{ steps.runner.outputs.plan_runner_label }}
     steps:
+      - name: Resolve production confirmation runner
+        id: runner
+        env:
+          INPUT_RUNNER_TIER: ${{ inputs.runner_tier }}
+          INPUT_LARGER_RUNNER_LABEL: ${{ inputs.larger_runner_label }}
+          CONFIGURED_LARGER_RUNNER_LABEL: ${{ vars.PROD_CONFIRM_LARGER_RUNNER_LABEL }}
+        run: |
+          set -eu
+          TIER="${INPUT_RUNNER_TIER:-larger-hosted}"
+          case "$TIER" in
+            self-hosted)
+              LABELS_JSON='["self-hosted","linux","x64","tokio-tune-prod-confirm"]'
+              PLAN_RUNNER='tokio-tune-prod-confirm'
+              ;;
+            larger-hosted)
+              LARGER_LABEL="${INPUT_LARGER_RUNNER_LABEL:-${CONFIGURED_LARGER_RUNNER_LABEL:-}}"
+              if [ -z "$LARGER_LABEL" ]; then
+                echo "error: larger-hosted confirmation requires repository variable PROD_CONFIRM_LARGER_RUNNER_LABEL (or workflow_dispatch input larger_runner_label) set to your configured GitHub larger runner label (e.g. ubuntu-24.04-16core)." >&2
+                exit 1
+              fi
+              if ! printf '%s' "$LARGER_LABEL" | grep -Eq '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$'; then
+                echo "error: invalid larger runner label: $LARGER_LABEL" >&2
+                exit 1
+              fi
+              case "$LARGER_LABEL" in
+                ubuntu-latest|ubuntu-24.04|ubuntu-24.04-arm|ubuntu-22.04|ubuntu-22.04-arm|ubuntu-20.04)
+                  echo "error: larger runner label '$LARGER_LABEL' is a standard GitHub-hosted runner; configure a production-shaped larger runner label (e.g. ubuntu-24.04-16core)." >&2
+                  exit 1
+                  ;;
+                self-hosted)
+                  echo "error: use runner_tier=self-hosted instead of passing 'self-hosted' as larger_runner_label." >&2
+                  exit 1
+                  ;;
+              esac
+              LABELS_JSON=$(python3 -c 'import json, sys; print(json.dumps([sys.argv[1]]))' "$LARGER_LABEL")
+              PLAN_RUNNER="$LARGER_LABEL"
+              ;;
+            *)
+              echo "error: unsupported runner_tier: $TIER" >&2
+              exit 1
+              ;;
+          esac
+          printf 'confirm_runner_labels=%s\n' "$LABELS_JSON" >> "$GITHUB_OUTPUT"
+          printf 'plan_runner_label=%s\n' "$PLAN_RUNNER" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -106,12 +158,7 @@ jobs:
     # Protected environment restricted strictly to the default branch with
     # required human reviewers before executing on prod-shaped hardware (§9.5).
     environment: prod-confirm
-    runs-on: >-
-      ${{
-        inputs.runner_tier == 'self-hosted'
-        && fromJson('["self-hosted", "linux", "x64", "tokio-tune-prod-confirm"]')
-        || fromJson('["ubuntu-24.04"]')
-      }}
+    runs-on: ${{ fromJson(needs.build.outputs.confirm_runner_labels) }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
@@ -125,11 +172,27 @@ jobs:
       - name: Extract bin.tar
         run: tar --no-same-owner -xf bin.tar
 
+      - name: Prepare local 3-netns environment and scratch directory
+        run: |
+          set -eu
+          if ! sudo modprobe sch_netem 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          fi
+          sudo rm -rf ./.tokio-tune-work
+          # Non-root `--sudo` drops trial workloads (ref-server, loadgen, probe
+          # helpers) to UID/GID 65534:65534; own the scratch dir by 65534 and
+          # grant the runner's primary group read/traverse (0750) for inode checks.
+          sudo install -d -o 65534 -g "$(id -g)" -m 0750 ./.tokio-tune-work
+
       - name: Run paired production-shaped confirmation
         env:
           INPUT_SERVICE: ${{ inputs.service }}
           INPUT_DURATION: ${{ inputs.duration }}
           INPUT_REPLICATES: ${{ inputs.replicates }}
+          PLAN_RUNNER_LABEL: ${{ needs.build.outputs.plan_runner_label }}
+          RUNNER_ARCH_TOKEN: ${{ runner.arch }}
           RUN_ID: prod-${{ github.run_id }}
         run: |
           set -eu
@@ -154,6 +217,9 @@ jobs:
           test -f "$CONFIG"
           test -f "$PROFILE"
 
+          CONFIRM="confirm-0-${RUNNER_ARCH_TOKEN}.jsonl"
+          printf 'CONFIRM=%s\n' "$CONFIRM" >> "$GITHUB_ENV"
+
           ./bin/cargo-tokio-tune plan \
             --config "$CONFIG" \
             --mode verify \
@@ -162,7 +228,7 @@ jobs:
             --shards 1 \
             --min-shards-per-class 1 \
             --confirm-replicates "$REPLICATES" \
-            --runner ubuntu-24.04 \
+            --runner "$PLAN_RUNNER_LABEL" \
             --profile "$PROFILE" \
             --out plan.json > /dev/null
 
@@ -170,23 +236,31 @@ jobs:
             --config "$CONFIG" \
             --plan plan.json \
             --shard 0 \
-            --runner-arch X64 \
+            --runner-arch "$RUNNER_ARCH_TOKEN" \
             --profile "$PROFILE" \
             --duration "$DURATION" \
             --sudo \
+            --loadgen-bin ./bin/tokio-tune-loadgen \
+            --ca-cert ./.tokio-tune-work/ca.pem \
             --provision \
             --teardown \
-            --out confirm-0-X64.jsonl
+            --out "$CONFIRM"
 
       - name: Clean up local netns state on exit
         if: always()
         run: |
-          ./bin/cargo-tokio-tune env teardown --sudo || true
+          if [ -x ./bin/cargo-tokio-tune ]; then
+            ./bin/cargo-tokio-tune env teardown --sudo || true
+          fi
+          sudo rm -rf ./.tokio-tune-work || true
 
       - name: Render shard confirmation summary
         if: always()
+        env:
+          RUNNER_ARCH_TOKEN: ${{ runner.arch }}
         run: |
-          ./bin/cargo-tokio-tune summary --shard confirm-0-X64.jsonl --allow-missing >> "$GITHUB_STEP_SUMMARY"
+          CONFIRM="${CONFIRM:-confirm-0-${RUNNER_ARCH_TOKEN}.jsonl}"
+          ./bin/cargo-tokio-tune summary --shard "$CONFIRM" --allow-missing >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload confirmation artifacts
         if: always()
@@ -195,7 +269,7 @@ jobs:
           name: prod-confirm-results
           path: |
             plan.json
-            confirm-0-X64.jsonl
+            confirm-0-*.jsonl
           if-no-files-found: ignore
           retention-days: 14
 
@@ -220,6 +294,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: prod-confirm-results
+          path: prod-confirm-results
 
       - name: Extract bin.tar
         run: tar --no-same-owner -xf bin.tar
@@ -239,10 +314,10 @@ jobs:
           mkdir -p prod-report
           ./bin/cargo-tokio-tune emit \
             --config "tuning/${SERVICE}/tokio-tune.toml" \
-            --plan plan.json \
+            --plan prod-confirm-results/plan.json \
             --mode verify \
             --service "$SERVICE" \
-            --confirm confirm-0-X64.jsonl \
+            --confirm-dir prod-confirm-results \
             --profile "tuning/${SERVICE}/profile.toml" \
             --out-dir prod-report \
             --git-rev "$GIT_REV" \

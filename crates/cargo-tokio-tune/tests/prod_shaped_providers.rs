@@ -693,5 +693,163 @@ fn static_security_check_confirms_zero_pull_request_triggers_on_prod_confirm_wor
         "checker must reject self-hosted runner labels on PR-triggered tokio-tune.yml"
     );
 
+    // D. Falling back `confirm.runs-on` to standard `ubuntu-24.04` -> MUST FAIL!
+    let bad_std_runner = dir.join("bad-prod-std-runner.yml");
+    fs::write(
+        &bad_std_runner,
+        prod_raw.replacen(
+            "runs-on: ${{ fromJson(needs.build.outputs.confirm_runner_labels) }}",
+            "runs-on: ubuntu-24.04",
+            1,
+        ),
+    )
+    .unwrap();
+    assert!(
+        !Command::new("sh")
+            .arg(&script)
+            .arg(&bad_std_runner)
+            .arg(&pr_wf)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "checker must reject falling back confirm runs-on to standard ubuntu-24.04"
+    );
+
+    // E. Dropping `--ca-cert ./.tokio-tune-work/ca.pem` from `confirm` -> MUST FAIL!
+    let bad_no_ca = dir.join("bad-prod-no-ca.yml");
+    fs::write(
+        &bad_no_ca,
+        prod_raw.replace("--ca-cert ./.tokio-tune-work/ca.pem", ""),
+    )
+    .unwrap();
+    assert!(
+        !Command::new("sh")
+            .arg(&script)
+            .arg(&bad_no_ca)
+            .arg(&pr_wf)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "checker must reject missing --ca-cert in prod-confirm confirm step"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prod_confirm_workflow_resolve_runner_step_rejects_missing_or_standard_labels() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let prod_wf = repo_root.join(".github/workflows/tokio-tune-prod-confirm.yml");
+
+    // Extract the exact `run:` script from `Resolve production confirmation runner`.
+    let extract = Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import json, subprocess, sys
+wf = sys.argv[1]
+try:
+    import yaml
+    with open(wf, encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh)
+except ImportError:
+    raw = subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))", wf],
+        text=True,
+    )
+    doc = json.loads(raw)
+for step in doc["jobs"]["build"]["steps"]:
+    if isinstance(step, dict) and step.get("name") == "Resolve production confirmation runner":
+        sys.stdout.write(step["run"])
+        sys.exit(0)
+sys.exit(1)
+"#,
+        )
+        .arg(&prod_wf)
+        .output()
+        .expect("extract resolve runner step from tokio-tune-prod-confirm.yml");
+    assert!(
+        extract.status.success(),
+        "failed to extract runner resolution step: {}",
+        String::from_utf8_lossy(&extract.stderr)
+    );
+    let script = String::from_utf8(extract.stdout).unwrap();
+    let dir = temp_dir("prod-resolve-runner");
+
+    let run_case = |tier: &str, input_label: &str, var_label: &str| -> (bool, String, String) {
+        let gh_out = dir.join("github_output");
+        let _ = fs::remove_file(&gh_out);
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("INPUT_RUNNER_TIER", tier)
+            .env("INPUT_LARGER_RUNNER_LABEL", input_label)
+            .env("CONFIGURED_LARGER_RUNNER_LABEL", var_label)
+            .env("GITHUB_OUTPUT", &gh_out)
+            .output()
+            .unwrap();
+        let outputs = fs::read_to_string(&gh_out).unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), outputs, stderr)
+    };
+
+    // 1. Missing PROD_CONFIRM_LARGER_RUNNER_LABEL on larger-hosted -> MUST FAIL clearly.
+    let (ok, _, err) = run_case("larger-hosted", "", "");
+    assert!(!ok, "missing larger runner label must fail");
+    assert!(
+        err.contains("PROD_CONFIRM_LARGER_RUNNER_LABEL"),
+        "error should name PROD_CONFIRM_LARGER_RUNNER_LABEL, got: {err}"
+    );
+
+    // 2. Scheduled run (empty INPUT_RUNNER_TIER) without PROD_CONFIRM_LARGER_RUNNER_LABEL -> MUST FAIL!
+    let (ok, _, err) = run_case("", "", "");
+    assert!(!ok, "scheduled run without larger runner label must fail");
+    assert!(err.contains("PROD_CONFIRM_LARGER_RUNNER_LABEL"));
+
+    // 3. Standard GitHub-hosted runner label (`ubuntu-24.04`, `ubuntu-latest`) -> MUST FAIL!
+    for std_lbl in ["ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-latest"] {
+        let (ok, _, err) = run_case("larger-hosted", "", std_lbl);
+        assert!(
+            !ok,
+            "standard runner label `{std_lbl}` must be rejected for larger-hosted tier"
+        );
+        assert!(
+            err.contains("standard GitHub-hosted runner"),
+            "unexpected error for `{std_lbl}`: {err}"
+        );
+    }
+
+    // 4. Configured larger runner label on scheduled run (empty INPUT_RUNNER_TIER) -> SUCCEEDS!
+    let (ok, outputs, err) = run_case("", "", "ubuntu-24.04-16core");
+    assert!(ok, "configured larger runner label should succeed: {err}");
+    assert!(outputs.contains(r#"confirm_runner_labels=["ubuntu-24.04-16core"]"#));
+    assert!(outputs.contains("plan_runner_label=ubuntu-24.04-16core"));
+
+    // 5. Explicit workflow_dispatch larger_runner_label overrides repo var -> SUCCEEDS!
+    let (ok, outputs, err) = run_case(
+        "larger-hosted",
+        "ubuntu-24.04-32core",
+        "ubuntu-24.04-16core",
+    );
+    assert!(
+        ok,
+        "dispatch larger_runner_label override should succeed: {err}"
+    );
+    assert!(outputs.contains(r#"confirm_runner_labels=["ubuntu-24.04-32core"]"#));
+    assert!(outputs.contains("plan_runner_label=ubuntu-24.04-32core"));
+
+    // 6. Self-hosted tier -> resolves to pinned self-hosted label set!
+    let (ok, outputs, err) = run_case("self-hosted", "", "");
+    assert!(ok, "self-hosted tier should succeed: {err}");
+    assert!(
+        outputs.contains(
+            r#"confirm_runner_labels=["self-hosted","linux","x64","tokio-tune-prod-confirm"]"#
+        ),
+        "unexpected self-hosted outputs: {outputs}"
+    );
+    assert!(outputs.contains("plan_runner_label=tokio-tune-prod-confirm"));
+
     let _ = fs::remove_dir_all(&dir);
 }

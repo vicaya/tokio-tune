@@ -34,6 +34,12 @@ default-branch-only workflow** (`.github/workflows/tokio-tune-prod-confirm.yml`)
 - The `build` job runs on an **ephemeral GitHub-hosted runner** (`ubuntu-24.04`)
   so the self-hosted confirmation host only executes pre-built default-branch
   binaries from `bin.tar`.
+- For `runner_tier: larger-hosted` (and weekly `schedule` runs), configure the
+  repository variable **`PROD_CONFIRM_LARGER_RUNNER_LABEL`** (for example,
+  `ubuntu-24.04-16core`) or pass the `larger_runner_label` dispatch input. The
+  workflow fails fast if that label is unset or points at a standard 2–4 vCPU
+  image (`ubuntu-24.04`, `ubuntu-latest`, etc.) so an ordinary runner can never
+  produce the production confirmation artifact.
 
 ## Runner-Side Enforcement (Defense in Depth)
 
