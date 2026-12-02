@@ -1209,3 +1209,164 @@ receive_window = ["bdp", "bdp * 2", "bdp * 4"]
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn successive_halving_runner_up_keeps_observed_loss_in_surrogate_without_relaxing_top_k() {
+    let dir = temp_dir("halving-runnerup-surrogate");
+    let harness_toml = r#"
+[target]
+run = "./ref-server"
+ready = { tcp = "127.0.0.1:8080" }
+
+[[workload]]
+name = "h2"
+driver = "grpc"
+target = "10.200.2.2:50051"
+method = "echo.Echo/Say"
+weight = 1.0
+
+[[scenario]]
+name = "lan"
+netem = {}
+
+[slo]
+p99 = "250ms"
+
+[objective]
+cpu_guard_idle = 1.08
+
+[space.tokio.main]
+event_interval = [15, 31, 61, 127, 255]
+max_io_events_per_tick = [256, 512, 1024, 2048]
+"#;
+    let harness = HarnessConfig::from_toml_str(harness_toml).unwrap();
+    let plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            service: Some("ref-server".to_owned()),
+            run_id: "halving-runnerup-1".to_owned(),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            points: Some(6),
+            seed: 42,
+            profile_path: None,
+            expected_connections: 1_000,
+            min_shards_per_class: 1,
+            top_k: 3,
+            confirm_replicates: 4,
+        },
+    )
+    .unwrap();
+    let cands = &plan.explore_shards[0].candidates;
+    assert_eq!(cands.len(), 6);
+
+    // 1 winner (promoted to Overload, 6.0ms), 4 guard-passing runner-ups (NOT promoted
+    // to Overload due to halving budget: 6.4ms, 7.2ms, 9.5ms, 10.8ms), and 1 actual
+    // guard-failing candidate (idle CPU 1.40x > 1.08x).
+    let mut profiles = BTreeMap::new();
+    let specs = [
+        (1.00, 2_000_000, 2_500_000, 6_000_000), // c0: winner (promoted)
+        (1.00, 2_000_000, 2_500_000, 6_400_000), // c1: strong guard-passing runner-up (unpromoted)
+        (1.00, 2_000_000, 2_500_000, 7_200_000), // c2: guard-passing runner-up (unpromoted)
+        (1.00, 2_000_000, 2_500_000, 9_500_000), // c3: guard-passing runner-up (unpromoted)
+        (1.00, 2_000_000, 2_500_000, 10_800_000), // c4: guard-passing runner-up (unpromoted)
+        (1.40, 2_000_000, 2_500_000, 12_000_000), // c5: ACTUAL idle CPU guard failure
+    ];
+    for (cand, spec) in cands.iter().zip(specs) {
+        profiles.insert(cand.candidate_id.clone(), spec);
+    }
+
+    let trials_path = dir.join("trials-0-X64.jsonl");
+    let mut exec = PruningSimExecutor {
+        fp: fp_amd(),
+        executed: Vec::new(),
+        profiles,
+    };
+    let halving = SuccessiveHalvingConfig {
+        early_prune_guards: true,
+        halving_rungs: 2,
+        halving_eta: 6,
+        min_survivors: 1,
+        ..SuccessiveHalvingConfig::default()
+    };
+    run_explore_with_pruning(
+        &harness,
+        &plan,
+        &ExploreOptions {
+            shard: 0,
+            runner_arch: "X64".to_owned(),
+            duration: Duration::from_secs(8),
+            warmup: Duration::from_secs(2),
+            fixed_knee_rps: BTreeMap::from([("lan".to_owned(), 1000.0)]),
+            out_path: Some(trials_path.clone()),
+            ..ExploreOptions::default()
+        },
+        &halving,
+        &mut exec,
+    )
+    .unwrap();
+
+    // Only c0 executed Overload; c1..c4 passed Idle/Moderate/Peak without Overload.
+    let overload_cands: BTreeSet<String> = exec
+        .executed
+        .iter()
+        .filter(|(id, _, reg, _)| id != "baseline" && *reg == Regime::Overload)
+        .map(|(id, _, _, _)| id.clone())
+        .collect();
+    assert_eq!(overload_cands.len(), 1);
+    assert!(overload_cands.contains(&cands[0].candidate_id));
+
+    let fit = run_fit_with_surrogate(
+        &harness,
+        &plan,
+        &FitOptions {
+            trials_files: vec![trials_path],
+            ..FitOptions::default()
+        },
+        &SurrogateConfig {
+            kind: SurrogateKind::GaussianProcess,
+            num_proposals: 3,
+            seed: 7,
+            ..SurrogateConfig::default()
+        },
+    )
+    .unwrap();
+    let cls = &fit.per_class[&fp_amd().class_id()];
+
+    // Full-regime requirement for top-K is strictly preserved: ONLY c0 enters top_k!
+    assert_eq!(cls.top_k.len(), 1);
+    assert_eq!(cls.top_k[0].candidate.candidate_id, cands[0].candidate_id);
+    assert!(
+        cls.rejected
+            .iter()
+            .any(|r| r.candidate_id == cands[1].candidate_id
+                && r.reasons.iter().any(|m| m.contains("Overload"))),
+        "runner-up c1 must remain ineligible for top_k due to missing Overload"
+    );
+
+    // Surrogate sensitivity MUST use all 5 observed-guard-passing candidates (c0 + c1..c4)
+    // and strictly exclude the 1 actual guard-failing candidate (c5): sample_count == 5!
+    // (If c1..c4 had been marked `guards_passed: false`, only 1 feasible point would exist
+    // and knob_importance would fall back to all 6 penalized observations!)
+    assert!(!cls.knob_importance.is_empty());
+    assert_eq!(
+        cls.knob_importance[0].sample_count, 5,
+        "expected exactly 5 feasible observations (winner + 4 guard-passing unpromoted runner-ups, excluding 1 actual guard failure), got {:?}",
+        cls.knob_importance
+    );
+
+    // Top GP proposal must predict a low loss (< 1.0) reflecting the unpenalized runner-ups
+    // rather than an infeasibility penalty floor (>= 1.25).
+    assert!(!cls.surrogate_proposals.is_empty());
+    let top_pred = cls.surrogate_proposals[0]
+        .predicted_loss
+        .expect("GP proposal must include predicted_loss");
+    assert!(
+        top_pred < 1.0,
+        "expected unpenalized GP predicted_loss < 1.0, got {top_pred}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

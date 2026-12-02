@@ -2457,6 +2457,7 @@ pub fn run_fit_with_surrogate(
         let mut cand_knobs_map: BTreeMap<String, BTreeMap<String, KnobValue>> = BTreeMap::new();
         let mut cand_valid_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut cand_provisional_loss: BTreeMap<String, f64> = BTreeMap::new();
+        let mut cand_observed_guards_passed: BTreeMap<String, bool> = BTreeMap::new();
         let mut evaluations = Vec::new();
 
         for (cand_id, cand_recs) in &cand_by_id {
@@ -2482,12 +2483,14 @@ pub fn run_fit_with_surrogate(
 
             let mut scen_scores = Vec::new();
             let mut prov_ratios = Vec::new();
+            let mut all_observed_guards_ok = true;
+            let mut any_scenario_evaluated = false;
             for scen in &plan.scenarios {
                 let is_lan = scenario_lan_map
                     .get(scen.as_str())
                     .copied()
                     .unwrap_or(false);
-                if let Some((score, has_real_peak)) = evaluate_explore_candidate_scenario(
+                if let Some(eval) = evaluate_explore_candidate_scenario(
                     harness,
                     scen,
                     is_lan,
@@ -2495,21 +2498,30 @@ pub fn run_fit_with_surrogate(
                     &baseline_by_srs,
                     &by_srs,
                 )? {
-                    if has_real_peak && score.baseline_peak_p99_ns > 0.0 {
-                        prov_ratios.push(score.peak_p99_ns / score.baseline_peak_p99_ns);
+                    any_scenario_evaluated = true;
+                    if !eval.observed_guards_passed {
+                        all_observed_guards_ok = false;
+                    }
+                    if eval.has_real_peak && eval.score.baseline_peak_p99_ns > 0.0 {
+                        prov_ratios.push(eval.score.peak_p99_ns / eval.score.baseline_peak_p99_ns);
                     }
                     global_cand_scores.entry(cand_id.clone()).or_default().push(
                         CandidateScenarioScore {
                             scenario: format!("{host_class}::{scen}"),
-                            ..score.clone()
+                            ..eval.score.clone()
                         },
                     );
-                    scen_scores.push(score);
+                    scen_scores.push(eval.score);
                 }
             }
-            if !prov_ratios.is_empty() {
+            let has_provisional = !prov_ratios.is_empty();
+            if has_provisional {
                 cand_provisional_loss.insert(cand_id.clone(), mean_f64(prov_ratios.into_iter()));
             }
+            cand_observed_guards_passed.insert(
+                cand_id.clone(),
+                any_scenario_evaluated && all_observed_guards_ok && has_provisional,
+            );
             evaluations.push(CandidateEvaluation {
                 candidate_id: cand_id.clone(),
                 scenarios: scen_scores,
@@ -2527,10 +2539,14 @@ pub fn run_fit_with_surrogate(
             harness.objective.aggregate,
         )?;
 
-        // Build per-class surrogate observations (all eligible candidates +
-        // rejected/pruned candidates with `guards_passed = false`) so the
-        // surrogate models both the feasible response surface and infeasible
-        // guard-violating regions.
+        // Build per-class surrogate observations:
+        // - Full-regime eligible candidates use their exact mean loss with `guards_passed = true`.
+        // - Candidates ineligible for top-K solely because a final rung (e.g. `Overload`) was
+        //   unmeasured (such as guard-passing successive-halving runner-ups) keep their observed
+        //   loss with `guards_passed = true` so the surrogate does not inflate them to the
+        //   infeasibility penalty floor.
+        // - Candidates with an actual observed guard failure (or no finite Peak measurement)
+        //   receive `guards_passed = false` so the surrogate steers away from infeasible regions.
         let mut class_observations: Vec<SurrogateObservation> = Vec::new();
         let mut class_existing_keys: BTreeSet<String> = BTreeSet::new();
 
@@ -2563,19 +2579,26 @@ pub fn run_fit_with_surrogate(
                     .get(&inel.candidate_id)
                     .copied()
                     .unwrap_or(f64::INFINITY);
+                let obs_guards_passed = cand_observed_guards_passed
+                    .get(&inel.candidate_id)
+                    .copied()
+                    .unwrap_or(false)
+                    && prov_loss.is_finite();
                 class_observations.push(SurrogateObservation {
                     knobs: knobs.clone(),
                     loss: prov_loss,
-                    guards_passed: false,
+                    guards_passed: obs_guards_passed,
                 });
                 let entry = global_obs_acc
                     .entry(inel.candidate_id.clone())
                     .or_insert_with(|| GlobalObsAcc {
                         knobs: knobs.clone(),
                         losses: Vec::new(),
-                        guards_passed: false,
+                        guards_passed: obs_guards_passed,
                     });
-                entry.guards_passed = false;
+                if !obs_guards_passed {
+                    entry.guards_passed = false;
+                }
                 if prov_loss.is_finite() {
                     entry.losses.push(prov_loss);
                 }
@@ -2760,6 +2783,12 @@ fn stable_fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
+struct ExploreScenarioEval {
+    score: CandidateScenarioScore,
+    has_real_peak: bool,
+    observed_guards_passed: bool,
+}
+
 fn evaluate_explore_candidate_scenario(
     harness: &HarnessConfig,
     scenario: &str,
@@ -2767,7 +2796,7 @@ fn evaluate_explore_candidate_scenario(
     cand_shards: &BTreeSet<&str>,
     baseline_by_srs: &BTreeMap<(&str, Regime, &str), Vec<&TrialRecord>>,
     cand_by_srs: &BTreeMap<(&str, Regime, &str), Vec<&TrialRecord>>,
-) -> Result<Option<(CandidateScenarioScore, bool)>, PipelineError> {
+) -> Result<Option<ExploreScenarioEval>, PipelineError> {
     // Compare peak p99 strictly against baselines from the candidate's own shard(s).
     let mut peak_matched: Vec<(f64, f64)> = Vec::new();
     for &shard in cand_shards {
@@ -2801,6 +2830,7 @@ fn evaluate_explore_candidate_scenario(
     };
 
     let mut failures = Vec::new();
+    let mut observed_guard_failed = false;
 
     // 0. Require at least one shard with matched (baseline, candidate) observations
     //    across ALL 4 fixed regimes so an interrupted/peak-only explore run can
@@ -2862,6 +2892,7 @@ fn evaluate_explore_candidate_scenario(
             let diff_p50 = mean_f64(p50_diffs.into_iter());
             let margin_p50 = mean_f64(p50_margins.into_iter());
             if diff_p50 > margin_p50 {
+                observed_guard_failed = true;
                 failures.push(format!(
                     "{regime:?} p50 regressed (+{:.1}us > margin {:.1}us)",
                     diff_p50 / 1000.0,
@@ -2871,6 +2902,7 @@ fn evaluate_explore_candidate_scenario(
             let diff_p99 = mean_f64(p99_diffs.into_iter());
             let margin_p99 = mean_f64(p99_margins.into_iter());
             if diff_p99 > margin_p99 {
+                observed_guard_failed = true;
                 failures.push(format!(
                     "{regime:?} p99 regressed (+{:.1}us > margin {:.1}us)",
                     diff_p99 / 1000.0,
@@ -2908,6 +2940,7 @@ fn evaluate_explore_candidate_scenario(
             match cpu_rep.verdict {
                 GuardVerdict::Pass => {}
                 GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                    observed_guard_failed = true;
                     failures.push(reason);
                 }
             }
@@ -2948,6 +2981,7 @@ fn evaluate_explore_candidate_scenario(
                 match nh.verdict {
                     GuardVerdict::Pass => {}
                     GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                        observed_guard_failed = true;
                         failures.push(format!("{regime:?} net health: {reason}"));
                     }
                 }
@@ -2973,6 +3007,7 @@ fn evaluate_explore_candidate_scenario(
             match ov.verdict {
                 GuardVerdict::Pass => {}
                 GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                    observed_guard_failed = true;
                     failures.push(reason);
                 }
             }
@@ -2985,8 +3020,8 @@ fn evaluate_explore_candidate_scenario(
         ));
     }
 
-    Ok(Some((
-        CandidateScenarioScore {
+    Ok(Some(ExploreScenarioEval {
+        score: CandidateScenarioScore {
             scenario: scenario.to_owned(),
             guards_passed: has_real_peak && failures.is_empty(),
             failure_reasons: failures,
@@ -2996,7 +3031,8 @@ fn evaluate_explore_candidate_scenario(
             baseline_knee_rps: None,
         },
         has_real_peak,
-    )))
+        observed_guards_passed: !observed_guard_failed,
+    }))
 }
 
 // ============================================================================
