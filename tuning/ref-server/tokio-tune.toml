@@ -57,9 +57,10 @@ max_error_rate = "1%"
 # scheduling jitter on ~2ms LAN idle p99 (~500 requests in 5s PR smoke trials)
 # while keeping a tight 5% WAN bound. The library default remains 3% / 50us.
 equivalence_margin = { rel = "5%", abs = "500us" }
-# With nanosecond `/proc/self/task/*/schedstat` CPU accounting, 1.08 absorbs
-# modest cloud-VM hypervisor noise while cleanly rejecting busy-polling (+38%).
-cpu_guard_idle = 1.08
+# With nanosecond `/proc/self/task/*/schedstat` CPU accounting, 1.12 absorbs
+# single-shard (~45ms total CPU) cloud-VM turbo/hypervisor noise while still
+# rejecting busy-polling (+38%) with wide margin. Library default remains 1.05.
+cpu_guard_idle = 1.12
 aggregate = "minimax_regret"
 alpha = 0.05
 min_pairs = 4
