@@ -316,7 +316,7 @@ Every implementation PR should satisfy the following before merge:
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
 | **P6.1** | Self-hosted / larger-runner / EC2 providers and default-branch confirmation workflow | `antigravity/prod-shaped-providers` | P3.2, P5.1 | 🔄 In Progress | [#23](https://github.com/vicaya/tokio-tune/pull/23) |
-| **P6.2** | Topology knob search and `SO_REUSEPORT` + eBPF CID-steering evaluation | `antigravity/topology-reuseport` | P6.1, P1.1 | 🔄 In Progress | — |
+| **P6.2** | Topology knob search and `SO_REUSEPORT` + eBPF CID-steering evaluation | `antigravity/topology-reuseport` | P6.1, P1.1 | 🔄 In Progress | [#24](https://github.com/vicaya/tokio-tune/pull/24) |
 
 #### P6.1 — Self-hosted / larger-runner / EC2 providers & confirmation workflow
 - **Deliverables:**
