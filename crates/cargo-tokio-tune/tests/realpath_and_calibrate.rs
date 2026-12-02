@@ -191,7 +191,7 @@ fn probe_eu_west() -> PathProbeSnapshot {
         udp_throughput_mbps: Some(610.0),
         udp_jitter_ms: Some(0.8),
         udp_loss_pct: Some(0.02),
-        pmtu_bytes: 1500,
+        pmtu_bytes: Some(1500),
         hop_count: Some(11),
         clock_offset_ms: Some(0.35),
         probed_at_unix_secs: 1_700_000_000,
@@ -214,7 +214,7 @@ fn probe_same_region() -> PathProbeSnapshot {
         udp_throughput_mbps: Some(4200.0),
         udp_jitter_ms: Some(0.05),
         udp_loss_pct: Some(0.0),
-        pmtu_bytes: 1500,
+        pmtu_bytes: Some(1500),
         hop_count: Some(2),
         clock_offset_ms: Some(-0.12),
         probed_at_unix_secs: 1_700_000_000,
@@ -226,7 +226,7 @@ fn probe_same_region() -> PathProbeSnapshot {
 // ============================================================================
 
 struct MockProbeProvider {
-    max_pmtu_payload: u16,
+    max_pmtu_payload: Option<u16>,
 }
 
 impl Provider for MockProbeProvider {
@@ -249,7 +249,7 @@ impl Provider for MockProbeProvider {
                     && let Some(pos) = cmd.args.iter().position(|a| a == "-s")
                     && let Some(sz) = cmd.args.get(pos + 1).and_then(|s| s.parse::<u16>().ok())
                 {
-                    let ok = sz <= self.max_pmtu_payload;
+                    let ok = self.max_pmtu_payload.is_some_and(|max| sz <= max);
                     return Ok(ExecOutput {
                         exit_code: if ok { 0 } else { 1 },
                         stdout: String::new(),
@@ -326,7 +326,7 @@ rtt min/avg/max/mdev = 67.800/68.350/69.200/0.540 ms
 #[test]
 fn path_probe_parsers_and_mocked_provider_probe() {
     let prov = MockProbeProvider {
-        max_pmtu_payload: 1392, // 1392 + 28 = 1420 bytes PMTU
+        max_pmtu_payload: Some(1392), // 1392 + 28 = 1420 bytes PMTU
     };
     let client = NodeHandle {
         id: "tt-c1".to_owned(),
@@ -350,13 +350,57 @@ fn path_probe_parsers_and_mocked_provider_probe() {
     assert!((snap.rtt_p50_ms - 68.2).abs() < 0.05);
     assert!((snap.loss_pct - 20.0).abs() < 1e-6);
     assert!((snap.rtt_jitter_ms - 0.54).abs() < 1e-6);
-    assert_eq!(snap.pmtu_bytes, 1420);
+    assert_eq!(snap.pmtu_bytes, Some(1420));
     assert_eq!(snap.hop_count, Some(4));
     assert_eq!(snap.tcp_throughput_mbps, Some(650.0));
     assert_eq!(snap.udp_throughput_mbps, Some(610.0));
     assert_eq!(snap.udp_jitter_ms, Some(0.85));
     assert_eq!(snap.udp_loss_pct, Some(0.02));
     assert!((snap.clock_offset_ms.unwrap() + 0.42).abs() < 1e-6);
+
+    // When ordinary `ping` works but EVERY DF probe fails, `pmtu_bytes` MUST be `None`
+    // (NOT fabricated 576!) and calibration MUST exclude it when sizing netem `limit`.
+    let no_df_prov = MockProbeProvider {
+        max_pmtu_payload: None,
+    };
+    let no_df_snap = probe_real_path(&no_df_prov, &client, "198.51.100.10", &opts).unwrap();
+    assert_eq!(
+        no_df_snap.pmtu_bytes, None,
+        "all-failing DF probes must yield pmtu_bytes=None, not fabricated 576"
+    );
+    let harness = sample_harness();
+    let cal_no_df =
+        calibrate_scenarios_from_probes(&harness, std::slice::from_ref(&no_df_snap)).unwrap();
+    let diff_no_df = cal_no_df
+        .entries
+        .iter()
+        .find(|s| s.scenario == "cross_region_far")
+        .unwrap();
+    let mut unpinned = diff_no_df.after.clone();
+    unpinned.limit = None;
+    let expected_limit_1500 = unpinned.effective_limit(1500);
+    let bogus_limit_576 = unpinned.effective_limit(576);
+    assert_eq!(
+        diff_no_df.after.limit,
+        Some(expected_limit_1500),
+        "calibration must exclude unavailable PMTU (use 1500 default, not 576)"
+    );
+    assert_ne!(
+        expected_limit_1500, bogus_limit_576,
+        "test must distinguish 1500-byte vs 576-byte queue sizing"
+    );
+    let cal_mixed = calibrate_scenarios_from_probes(&harness, &[no_df_snap, snap]).unwrap();
+    let diff_mixed = cal_mixed
+        .entries
+        .iter()
+        .find(|s| s.scenario == "cross_region_far")
+        .unwrap();
+    let mut unpinned_mixed = diff_mixed.after.clone();
+    unpinned_mixed.limit = None;
+    assert_eq!(
+        diff_mixed.after.limit,
+        Some(unpinned_mixed.effective_limit(1420))
+    );
 
     // Summary-only ping fallback & error case:
     let sum_ping = parse_ping_output(

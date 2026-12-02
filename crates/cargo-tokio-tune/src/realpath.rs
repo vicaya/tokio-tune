@@ -112,8 +112,10 @@ pub struct PathProbeSnapshot {
     /// Measured UDP packet loss % (if `iperf3 -u` probe ran).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_loss_pct: Option<f64>,
-    /// Discovered path MTU in bytes (`576..=1500`).
-    pub pmtu_bytes: u16,
+    /// Discovered path MTU in bytes (`576..=1500`), or `None` when DF-bit PMTU
+    /// probing was disabled or every DF probe failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmtu_bytes: Option<u16>,
     /// Observed L3 hop count from `mtr` (if available).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hop_count: Option<u32>,
@@ -392,14 +394,17 @@ pub fn parse_clock_offset_ms(stdout: &str) -> Option<f64> {
 }
 
 /// Discover path MTU (`576..=1500` bytes) via binary-search DF-bit `ping -M do`.
+///
+/// Returns `None` when no DF probe payload succeeds (instead of fabricating a
+/// 576-byte minimum MTU that would distort calibration queue sizing).
 pub fn probe_pmtu_via_ping<P: Provider + ?Sized>(
     provider: &P,
     client: &NodeHandle,
     target_ip: &str,
-) -> u16 {
+) -> Option<u16> {
     let mut lo: u16 = 548; // 548 + 28 = 576 bytes min IPv4 MTU
     let mut hi: u16 = 1472; // 1472 + 28 = 1500 bytes Ethernet MTU
-    let mut best: u16 = lo;
+    let mut best: Option<u16> = None;
 
     // Quick check for full 1500-byte MTU first (common fast path).
     let check_payload = |payload: u16| -> bool {
@@ -424,12 +429,12 @@ pub fn probe_pmtu_via_ping<P: Provider + ?Sized>(
     };
 
     if check_payload(hi) {
-        return hi + 28;
+        return Some(hi + 28);
     }
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         if check_payload(mid) {
-            best = mid;
+            best = Some(mid);
             lo = mid.saturating_add(1);
         } else if mid == 0 {
             break;
@@ -437,7 +442,7 @@ pub fn probe_pmtu_via_ping<P: Provider + ?Sized>(
             hi = mid - 1;
         }
     }
-    (best + 28).clamp(576, 1500)
+    best.map(|b| (b + 28).clamp(576, 1500))
 }
 
 /// Run the full §10.6 path characterization probe from `client` to `target_ip`:
@@ -527,7 +532,7 @@ pub fn probe_real_path<P: Provider + ?Sized>(
     let pmtu_bytes = if opts.run_pmtu {
         probe_pmtu_via_ping(provider, client, target_ip)
     } else {
-        1500
+        None
     };
 
     let clock_offset_ms = if opts.run_clock_check {
@@ -1146,8 +1151,9 @@ pub struct RealpathPathSummary {
     pub rtt_p50_ms: f64,
     /// Measured packet loss from path probe (%).
     pub loss_pct: f64,
-    /// Discovered path MTU in bytes.
-    pub pmtu_bytes: u16,
+    /// Discovered path MTU in bytes, or `None` when PMTU probing was unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmtu_bytes: Option<u16>,
     /// Number of valid paired blocks evaluated.
     pub valid_blocks: usize,
     /// Baseline Peak p99 latency (ns), if measured.
@@ -1899,7 +1905,7 @@ pub fn build_validated_on_entries(summary: &RealpathValidationSummary) -> Vec<Va
                 to: p.to_region.clone(),
                 rtt_p50: DurationSpec::new(Duration::from_micros(rtt_us)),
                 loss,
-                pmtu: p.pmtu_bytes.max(576),
+                pmtu: p.pmtu_bytes.map_or(1500, |m| m.max(576)),
                 verdict: p.verdict.as_meta_str().to_owned(),
             });
         }
@@ -2046,10 +2052,11 @@ pub fn calibrate_scenarios_from_probes(
             .collect();
         let min_pmtu = matched
             .iter()
-            .map(|p| p.pmtu_bytes)
+            .filter_map(|p| p.pmtu_bytes)
             .min()
-            .unwrap_or(1500)
-            .max(576);
+            .map_or(crate::harness_config::DEFAULT_NETEM_MTU_BYTES, |m| {
+                u64::from(m.max(576))
+            });
 
         rtts.sort_by(|a, b| a.total_cmp(b));
         jitters.sort_by(|a, b| a.total_cmp(b));
@@ -2131,7 +2138,7 @@ pub fn calibrate_scenarios_from_probes(
             limit: None,
         };
         if !after.is_unimpaired() {
-            after.limit = Some(after.effective_limit(u64::from(min_pmtu)));
+            after.limit = Some(after.effective_limit(min_pmtu));
         }
 
         // Determine material calibration drift.
