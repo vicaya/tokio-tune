@@ -286,6 +286,22 @@ for job_name, job in jobs.items():
             if "is_allowed_rel" in run_script and "[ -L " in run_script:
                 has_allowlist_and_symlink_check = True
 
+    if job_name == "plan":
+        plan_scripts = "\n".join(
+            str(s.get("run") or "") for s in steps if isinstance(s, dict)
+        )
+        has_git_diff = "git diff" in plan_scripts or '"git", "diff"' in plan_scripts
+        if not has_git_diff or "services=" not in plan_scripts:
+            errors.append(
+                "job `plan` must derive affected services from PR diff (`git diff`) and emit `services` output"
+            )
+
+    if job_name in {"confirm", "emit"}:
+        if not isinstance(matrix, dict) or "service" not in matrix:
+            errors.append(
+                f"job `{job_name}` must declare a `matrix.service` dimension so every affected service is verified"
+            )
+
     if job_name == "build":
         if not packs_bin_tar or not uploads_bin:
             errors.append("job `build` must pack flat `bin.tar` and upload `bin-${{ runner.arch }}` (§9.4)")
@@ -326,6 +342,13 @@ for job_name, job in jobs.items():
         if not has_allowlist_and_symlink_check:
             errors.append(
                 f"write-privileged job `{job_name}` must enforce a strict relative-path allowlist and symlink refusal before copying staged bundle files"
+            )
+        write_scripts = "\n".join(
+            str(s.get("run") or "") for s in steps if isinstance(s, dict)
+        )
+        if "emit-report.json" not in write_scripts or "tune_bundle" not in write_scripts:
+            errors.append(
+                f"write-privileged job `{job_name}` must consult the previous `emit-report.json` `tune_bundle` inventory when retiring obsolete generated files"
             )
 
 if errors:

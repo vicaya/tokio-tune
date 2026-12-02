@@ -977,7 +977,7 @@ fn workflow_static_security_checker_passes_real_workflow_and_rejects_violations(
         (
             "dynamic-runner-matrix",
             base_yaml.replacen(
-                "      matrix:\n        # Hard-coded ephemeral hosted runners only: never allow planner output\n        # or PR-built binaries to influence `runs-on` (§9.5).\n        runner: [ubuntu-24.04, ubuntu-24.04-arm]\n        shard: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}",
+                "      matrix:\n        # Hard-coded ephemeral hosted runners only: never allow planner output\n        # or PR-built binaries to influence `runs-on` (§9.5).\n        runner: [ubuntu-24.04, ubuntu-24.04-arm]\n        service: ${{ fromJSON(needs.plan.outputs.services) }}\n        shard: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}",
                 "      matrix: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}",
                 1,
             ),
@@ -2498,6 +2498,341 @@ fn verify_two_shard_median_consensus_and_lan_retrans_rate_floor() {
             .contains("client.TcpRetransSegs increased in LAN scenario `lan`"),
         "expected LAN retransmit regression reason:\n{}",
         fail_out.report_markdown
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_pr_workflow_step_retires_only_previous_inventory_preserving_operator_manifests() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = repo_root();
+    let wf_text = fs::read_to_string(root.join(".github/workflows/tokio-tune.yml")).unwrap();
+    let wf: serde_yaml_ng::Value = serde_yaml_ng::from_str(&wf_text).unwrap();
+    let steps = wf["jobs"]["open-pr"]["steps"].as_sequence().unwrap();
+    let open_pr_script = steps
+        .iter()
+        .find(|s| s["name"].as_str() == Some("Validate bundle allowlist and open pull request"))
+        .and_then(|s| s["run"].as_str())
+        .expect("open-pr validation step script must exist");
+
+    let dir = temp_dir("open-pr-inventory");
+    let bare = dir.join("remote.git");
+    let work = dir.join("work");
+    let stub_bin = dir.join("stub-bin");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&stub_bin).unwrap();
+
+    // Stub `gh` so `gh pr create` succeeds offline.
+    let gh_stub = stub_bin.join("gh");
+    fs::write(
+        &gh_stub,
+        "#!/usr/bin/env sh\necho 'https://github.com/example/repo/pull/999'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&gh_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed:\nstdout={}\nstderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+    run_git(&work, &["init", "-b", "main"]);
+    run_git(&work, &["config", "user.name", "Test"]);
+    run_git(&work, &["config", "user.email", "test@example.com"]);
+    run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+
+    // Seed `tuning/ref-server/` with:
+    // - operator-owned `tokio-tune.toml`
+    // - operator-owned `k8s-sysctls.production.yaml` (matches `is_allowed_rel`!)
+    // - obsolete generated `k8s-sysctls.old-epyc.yaml` and `sysctl/99-ref-server.old-epyc.conf`
+    // - previous `emit-report.json` listing ONLY generated files in `tune_bundle.files`
+    let svc_dir = work.join("tuning/ref-server");
+    fs::create_dir_all(svc_dir.join("sysctl")).unwrap();
+    fs::write(svc_dir.join("tokio-tune.toml"), "# operator config\n").unwrap();
+    fs::write(
+        svc_dir.join("k8s-sysctls.production.yaml"),
+        "# operator-maintained production manifest\n",
+    )
+    .unwrap();
+    fs::write(svc_dir.join("k8s-sysctls.yaml"), "# old base k8s\n").unwrap();
+    fs::write(
+        svc_dir.join("k8s-sysctls.old-epyc.yaml"),
+        "# obsolete class k8s\n",
+    )
+    .unwrap();
+    fs::write(
+        svc_dir.join("sysctl/99-ref-server.conf"),
+        "# old base sysctl\n",
+    )
+    .unwrap();
+    fs::write(
+        svc_dir.join("sysctl/99-ref-server.old-epyc.conf"),
+        "# obsolete class sysctl\n",
+    )
+    .unwrap();
+    fs::write(svc_dir.join("profile.toml"), "schema_version = 2\n").unwrap();
+    fs::write(
+        svc_dir.join("emit-report.json"),
+        serde_json::json!({
+            "tune_bundle": {
+                "service": "ref-server",
+                "files": [
+                    "profile.toml",
+                    "report.md",
+                    "emit-report.json",
+                    "k8s-sysctls.yaml",
+                    "k8s-sysctls.old-epyc.yaml",
+                    "sysctl/99-ref-server.conf",
+                    "sysctl/99-ref-server.old-epyc.conf"
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "seed"]);
+    run_git(&work, &["push", "-u", "origin", "main"]);
+
+    // Stage a new bundle omitting the obsolete `old-epyc` manifests.
+    let staging = work.join("_staging_bundle");
+    fs::create_dir_all(staging.join("sysctl")).unwrap();
+    fs::write(
+        staging.join("profile.toml"),
+        "schema_version = 2\n# updated\n",
+    )
+    .unwrap();
+    fs::write(staging.join("report.md"), "# updated report\n").unwrap();
+    fs::write(staging.join("k8s-sysctls.yaml"), "# updated base k8s\n").unwrap();
+    fs::write(
+        staging.join("sysctl/99-ref-server.conf"),
+        "# updated base sysctl\n",
+    )
+    .unwrap();
+    fs::write(
+        staging.join("emit-report.json"),
+        serde_json::json!({
+            "tune_bundle": {
+                "service": "ref-server",
+                "files": [
+                    "profile.toml",
+                    "report.md",
+                    "emit-report.json",
+                    "k8s-sysctls.yaml",
+                    "sysctl/99-ref-server.conf"
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let summary_file = dir.join("summary.md");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{orig_path}", stub_bin.display());
+
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(open_pr_script)
+        .current_dir(&work)
+        .env("PATH", new_path)
+        .env("GH_TOKEN", "dummy")
+        .env("SERVICE", "ref-server")
+        .env("RUN_ID", "4242")
+        .env("RUN_ATTEMPT", "1")
+        .env("DEFAULT_BRANCH", "main")
+        .env("GITHUB_STEP_SUMMARY", &summary_file)
+        .env("GIT_AUTHOR_NAME", "github-actions[bot]")
+        .env("GIT_AUTHOR_EMAIL", "bot@example.com")
+        .env("GIT_COMMITTER_NAME", "github-actions[bot]")
+        .env("GIT_COMMITTER_EMAIL", "bot@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "open-pr script failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Obsolete generated files listed in the previous inventory MUST be deleted.
+    assert!(
+        !svc_dir.join("k8s-sysctls.old-epyc.yaml").exists(),
+        "obsolete generated k8s manifest must be removed"
+    );
+    assert!(
+        !svc_dir.join("sysctl/99-ref-server.old-epyc.conf").exists(),
+        "obsolete generated sysctl companion must be removed"
+    );
+    // Operator-owned files (including allowlist-matching `k8s-sysctls.production.yaml`) MUST survive!
+    assert_eq!(
+        fs::read_to_string(svc_dir.join("k8s-sysctls.production.yaml")).unwrap(),
+        "# operator-maintained production manifest\n"
+    );
+    assert_eq!(
+        fs::read_to_string(svc_dir.join("tokio-tune.toml")).unwrap(),
+        "# operator config\n"
+    );
+    // New generated files MUST be installed.
+    assert!(
+        fs::read_to_string(svc_dir.join("profile.toml"))
+            .unwrap()
+            .contains("# updated")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_workflow_step_derives_affected_services_from_pr_diff() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = repo_root();
+    let wf_text = fs::read_to_string(root.join(".github/workflows/tokio-tune.yml")).unwrap();
+    let wf: serde_yaml_ng::Value = serde_yaml_ng::from_str(&wf_text).unwrap();
+    let steps = wf["jobs"]["plan"]["steps"].as_sequence().unwrap();
+    let plan_script = steps
+        .iter()
+        .find(|s| s["name"].as_str() == Some("Generate plan.json and matrix outputs"))
+        .and_then(|s| s["run"].as_str())
+        .expect("plan step script must exist");
+
+    let dir = temp_dir("plan-pr-services");
+    let work = dir.join("work");
+    fs::create_dir_all(work.join("bin")).unwrap();
+
+    // Stub `./bin/cargo-tokio-tune` that writes a marker plan.json at `--out <path>`.
+    let stub_cli = work.join("bin/cargo-tokio-tune");
+    fs::write(
+        &stub_cli,
+        r#"#!/usr/bin/env sh
+set -eu
+OUT=""
+SVC=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) OUT="$2"; shift 2 ;;
+    --service) SVC="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"service":"%s"}\n' "$SVC" > "$OUT"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&stub_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&work)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed:\nstdout={}\nstderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+
+    for svc in ["ref-server", "payments"] {
+        let sdir = work.join("tuning").join(svc);
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(sdir.join("tokio-tune.toml"), "# cfg\n").unwrap();
+        fs::write(sdir.join("profile.toml"), "schema_version = 2\n").unwrap();
+    }
+    fs::write(work.join("Cargo.lock"), "# lock v1\n").unwrap();
+    run_git(&["add", "tuning", "Cargo.lock"]);
+    run_git(&["commit", "-m", "base"]);
+    let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+    let run_plan_case = |event: &str, base: &str| -> BTreeMap<String, String> {
+        let _ = fs::remove_dir_all(work.join("plans"));
+        let gh_out = dir.join("github_output");
+        fs::write(&gh_out, "").unwrap();
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(plan_script)
+            .current_dir(&work)
+            .env("EVENT_NAME", event)
+            .env("PR_BASE_SHA", base)
+            .env("RUN_ID", "777")
+            .env("GITHUB_OUTPUT", &gh_out)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "plan script ({event}) failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = fs::read_to_string(&gh_out).unwrap();
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    };
+
+    // Case 1: PR changes ONLY `tuning/payments/profile.toml` -> must verify ONLY `payments`.
+    fs::write(
+        work.join("tuning/payments/profile.toml"),
+        "schema_version = 2\n# tuned\n",
+    )
+    .unwrap();
+    run_git(&["add", "tuning/payments/profile.toml"]);
+    run_git(&["commit", "-m", "update payments profile"]);
+
+    let out1 = run_plan_case("pull_request", &base_sha);
+    assert_eq!(
+        out1.get("services").map(String::as_str),
+        Some("[\"payments\"]")
+    );
+    assert_eq!(out1.get("mode").map(String::as_str), Some("verify"));
+    assert!(work.join("plans/payments/plan.json").is_file());
+    assert!(!work.join("plans/ref-server/plan.json").exists());
+
+    // Case 2: PR also changes `Cargo.lock` -> must verify ALL configured services.
+    fs::write(work.join("Cargo.lock"), "# lock v2\n").unwrap();
+    run_git(&["add", "Cargo.lock"]);
+    run_git(&["commit", "-m", "bump Cargo.lock"]);
+
+    let out2 = run_plan_case("pull_request", &base_sha);
+    assert_eq!(
+        out2.get("services").map(String::as_str),
+        Some("[\"payments\",\"ref-server\"]")
+    );
+    assert!(work.join("plans/payments/plan.json").is_file());
+    assert!(work.join("plans/ref-server/plan.json").is_file());
+
+    // Case 3: Scheduled verify -> verifies ALL configured services.
+    let out3 = run_plan_case("schedule", "");
+    assert_eq!(
+        out3.get("services").map(String::as_str),
+        Some("[\"payments\",\"ref-server\"]")
     );
 
     let _ = fs::remove_dir_all(&dir);

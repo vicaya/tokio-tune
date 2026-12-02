@@ -123,11 +123,13 @@ jobs:
       mode: ${{ steps.plan.outputs.mode }}
       run_id: ${{ steps.plan.outputs.run_id }}
       service: ${{ steps.plan.outputs.service }}
+      services: ${{ steps.plan.outputs.services }}
       duration: ${{ steps.plan.outputs.duration }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v8
         with:
@@ -140,6 +142,7 @@ jobs:
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_SERVICE: ${{ inputs.service }}
           INPUT_SHARDS: ${{ inputs.shards }}
@@ -164,9 +167,93 @@ jobs:
             *) echo "invalid mode: $MODE" >&2; exit 1 ;;
           esac
 
-          SERVICE="${INPUT_SERVICE:-ref-server}"
-          if ! printf '%s' "$SERVICE" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
-            echo "invalid service identifier: $SERVICE" >&2
+          # Derive target service(s):
+          # - workflow_dispatch: single requested `inputs.service` (default ref-server)
+          # - pull_request: every configured service touched by the PR diff
+          #   (or all configured services when non-tuning files such as Cargo.lock changed)
+          # - schedule: all configured services with a committed profile
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SERVICES_LIST="${INPUT_SERVICE:-ref-server}"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "${PR_BASE_SHA:-}" ] || ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              echo "missing pull_request base commit (${PR_BASE_SHA:-<empty>}); cannot derive affected services" >&2
+              exit 1
+            fi
+            SERVICES_LIST="$(python3 - "$PR_BASE_SHA" <<'PY'
+          import os, re, subprocess, sys
+
+          base_sha = sys.argv[1]
+          svc_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+          def discover_configured_services():
+              found = []
+              if not os.path.isdir("tuning"):
+                  return found
+              for entry in sorted(os.listdir("tuning")):
+                  if not svc_re.match(entry):
+                      continue
+                  cfg = os.path.join("tuning", entry, "tokio-tune.toml")
+                  prof = os.path.join("tuning", entry, "profile.toml")
+                  if os.path.isfile(cfg) and os.path.isfile(prof):
+                      found.append(entry)
+              return found
+
+          raw = subprocess.check_output(
+              ["git", "diff", "--name-only", "-z", f"{base_sha}...HEAD"]
+          )
+          changed = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+
+          touched_services = set()
+          non_tuning_changed = False
+          for path in changed:
+              parts = path.split("/")
+              if len(parts) >= 3 and parts[0] == "tuning":
+                  svc = parts[1]
+                  if svc_re.match(svc):
+                      touched_services.add(svc)
+                  else:
+                      non_tuning_changed = True
+              else:
+                  non_tuning_changed = True
+
+          selected = set()
+          if non_tuning_changed:
+              selected.update(discover_configured_services())
+
+          for svc in sorted(touched_services):
+              svc_dir = os.path.join("tuning", svc)
+              cfg = os.path.join(svc_dir, "tokio-tune.toml")
+              prof = os.path.join(svc_dir, "profile.toml")
+              if not os.path.isdir(svc_dir):
+                  continue
+              if os.path.isfile(cfg) or os.path.isfile(prof):
+                  selected.add(svc)
+
+          if not selected:
+              selected.update(discover_configured_services())
+
+          for svc in sorted(selected):
+              print(svc)
+          PY
+          )"
+          else
+            SERVICES_LIST="$(python3 - <<'PY'
+          import os, re
+          svc_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+          if os.path.isdir("tuning"):
+              for entry in sorted(os.listdir("tuning")):
+                  if (
+                      svc_re.match(entry)
+                      and os.path.isfile(os.path.join("tuning", entry, "tokio-tune.toml"))
+                      and os.path.isfile(os.path.join("tuning", entry, "profile.toml"))
+                  ):
+                      print(entry)
+          PY
+          )"
+          fi
+
+          if [ -z "$SERVICES_LIST" ]; then
+            echo "no configured services found under tuning/<svc>/" >&2
             exit 1
           fi
 
@@ -211,46 +298,72 @@ jobs:
             exit 1
           fi
 
-          CONFIG="tuning/${SERVICE}/tokio-tune.toml"
-          PROFILE="tuning/${SERVICE}/profile.toml"
-          if [ ! -f "$CONFIG" ]; then
-            echo "missing config under tuning/${SERVICE}/tokio-tune.toml" >&2
-            exit 1
-          fi
-          if [ "$MODE" = "verify" ] && [ ! -f "$PROFILE" ]; then
-            echo "verify mode requires committed profile at tuning/${SERVICE}/profile.toml" >&2
-            exit 1
-          fi
-
-          set -- \
-            -c "$CONFIG" \
-            --mode "$MODE" \
-            --service "$SERVICE" \
-            --run-id "$RUN_ID" \
-            --shards "$SHARDS" \
-            --confirm-shards "$CONFIRM_SHARDS" \
-            --min-shards-per-class "$MIN_SHARDS" \
-            --confirm-replicates "$REPLICATES" \
-            --runner ubuntu-24.04 \
-            --runner ubuntu-24.04-arm \
-            --out plan.json
-
-          if [ -f "$PROFILE" ]; then
-            set -- "$@" --profile "$PROFILE"
-          fi
-
           if [ "$MODE" = "tune" ] && [ -n "${INPUT_POINTS:-}" ]; then
             if ! printf '%s' "$INPUT_POINTS" | grep -Eq '^[1-9][0-9]*$' || [ "$INPUT_POINTS" -gt 1024 ]; then
               echo "invalid points: $INPUT_POINTS (must be 1..=1024)" >&2
               exit 1
             fi
-            set -- "$@" --points "$INPUT_POINTS"
           fi
 
-          # Never pipe built binary stdout into $GITHUB_OUTPUT (§9.5): runner
-          # labels are hard-coded statically in YAML below, and shard index
-          # arrays are constructed directly from the validated integers above.
-          ./bin/cargo-tokio-tune plan "$@" > /dev/null
+          mkdir -p plans
+          PRIMARY_SERVICE=""
+          SERVICES_JSON="["
+          SVC_COUNT=0
+          while IFS= read -r SVC; do
+            [ -n "$SVC" ] || continue
+            if ! printf '%s' "$SVC" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+              echo "invalid service identifier: $SVC" >&2
+              exit 1
+            fi
+            CONFIG="tuning/${SVC}/tokio-tune.toml"
+            PROFILE="tuning/${SVC}/profile.toml"
+            if [ ! -f "$CONFIG" ]; then
+              echo "missing config under tuning/${SVC}/tokio-tune.toml" >&2
+              exit 1
+            fi
+            if [ "$MODE" = "verify" ] && [ ! -f "$PROFILE" ]; then
+              echo "verify mode requires committed profile at tuning/${SVC}/profile.toml" >&2
+              exit 1
+            fi
+
+            mkdir -p "plans/${SVC}"
+            set -- \
+              -c "$CONFIG" \
+              --mode "$MODE" \
+              --service "$SVC" \
+              --run-id "$RUN_ID" \
+              --shards "$SHARDS" \
+              --confirm-shards "$CONFIRM_SHARDS" \
+              --min-shards-per-class "$MIN_SHARDS" \
+              --confirm-replicates "$REPLICATES" \
+              --runner ubuntu-24.04 \
+              --runner ubuntu-24.04-arm \
+              --out "plans/${SVC}/plan.json"
+
+            if [ -f "$PROFILE" ]; then
+              set -- "$@" --profile "$PROFILE"
+            fi
+
+            if [ "$MODE" = "tune" ] && [ -n "${INPUT_POINTS:-}" ]; then
+              set -- "$@" --points "$INPUT_POINTS"
+            fi
+
+            # Never pipe built binary stdout into $GITHUB_OUTPUT (§9.5): runner
+            # labels are hard-coded statically in YAML below, and shard/service
+            # arrays are constructed directly from validated values above.
+            ./bin/cargo-tokio-tune plan "$@" > /dev/null
+
+            if [ "$SVC_COUNT" -eq 0 ]; then
+              PRIMARY_SERVICE="$SVC"
+            else
+              SERVICES_JSON="${SERVICES_JSON},"
+            fi
+            SERVICES_JSON="${SERVICES_JSON}\"${SVC}\""
+            SVC_COUNT=$((SVC_COUNT + 1))
+          done <<EOF
+          $SERVICES_LIST
+          EOF
+          SERVICES_JSON="${SERVICES_JSON}]"
 
           make_shard_json() {
             n="$1"
@@ -272,14 +385,15 @@ jobs:
           printf 'confirm_shards=%s\n' "$CONFIRM_SHARDS_JSON" >> "$GITHUB_OUTPUT"
           printf 'mode=%s\n' "$MODE" >> "$GITHUB_OUTPUT"
           printf 'run_id=%s\n' "$RUN_ID" >> "$GITHUB_OUTPUT"
-          printf 'service=%s\n' "$SERVICE" >> "$GITHUB_OUTPUT"
+          printf 'service=%s\n' "$PRIMARY_SERVICE" >> "$GITHUB_OUTPUT"
+          printf 'services=%s\n' "$SERVICES_JSON" >> "$GITHUB_OUTPUT"
           printf 'duration=%s\n' "$DURATION" >> "$GITHUB_OUTPUT"
 
       - name: Upload plan.json
         uses: actions/upload-artifact@v7
         with:
           name: plan
-          path: plan.json
+          path: plans
           if-no-files-found: error
           retention-days: 7
 
@@ -340,7 +454,7 @@ jobs:
           printf 'TRIALS=%s\n' "$TRIALS" >> "$GITHUB_ENV"
           set -- \
             -c "tuning/${SERVICE}/tokio-tune.toml" \
-            --plan plan/plan.json \
+            --plan "plan/${SERVICE}/plan.json" \
             --shard "$SHARD" \
             --runner-arch "$RUNNER_ARCH_TOKEN" \
             --duration "$DURATION" \
@@ -425,7 +539,7 @@ jobs:
           mkdir -p trials
           ./bin/cargo-tokio-tune fit \
             -c "tuning/${SERVICE}/tokio-tune.toml" \
-            --plan plan/plan.json \
+            --plan "plan/${SERVICE}/plan.json" \
             --trials-dir trials \
             --out fit.json
 
@@ -438,7 +552,7 @@ jobs:
           retention-days: 7
 
   confirm:
-    name: Confirm (shard ${{ matrix.shard }}, ${{ matrix.runner }})
+    name: Confirm (${{ matrix.service }}, shard ${{ matrix.shard }}, ${{ matrix.runner }})
     needs: [plan, fit]
     if: >-
       always() &&
@@ -450,6 +564,7 @@ jobs:
         # Hard-coded ephemeral hosted runners only: never allow planner output
         # or PR-built binaries to influence `runs-on` (§9.5).
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        service: ${{ fromJSON(needs.plan.outputs.services) }}
         shard: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 350
@@ -497,7 +612,7 @@ jobs:
           MODE: ${{ needs.plan.outputs.mode }}
           SHARD: ${{ matrix.shard }}
           RUNNER_ARCH_TOKEN: ${{ runner.arch }}
-          SERVICE: ${{ needs.plan.outputs.service }}
+          SERVICE: ${{ matrix.service }}
           DURATION: ${{ needs.plan.outputs.duration }}
         run: |
           set -eu
@@ -505,7 +620,7 @@ jobs:
           printf 'CONFIRM=%s\n' "$CONFIRM" >> "$GITHUB_ENV"
           set -- \
             -c "tuning/${SERVICE}/tokio-tune.toml" \
-            --plan plan/plan.json \
+            --plan "plan/${SERVICE}/plan.json" \
             --shard "$SHARD" \
             --runner-arch "$RUNNER_ARCH_TOKEN" \
             --duration "$DURATION" \
@@ -548,19 +663,23 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: confirm-${{ matrix.shard }}-${{ runner.arch }}
+          name: confirm_${{ matrix.service }}_${{ matrix.shard }}-${{ runner.arch }}
           path: confirm-${{ matrix.shard }}-${{ runner.arch }}.jsonl
           if-no-files-found: warn
           retention-days: 7
 
   emit:
-    name: Emit bundle & verify gate
+    name: Emit bundle & verify gate (${{ matrix.service }})
     needs: [plan, fit, confirm]
     if: >-
       always() &&
       needs.plan.result == 'success' &&
       (needs.plan.outputs.mode == 'verify' || needs.fit.result == 'success') &&
       (needs.confirm.result == 'success' || needs.confirm.result == 'failure')
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.plan.outputs.services) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -588,14 +707,14 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: confirm-*
+          pattern: confirm_${{ matrix.service }}_*
           path: confirm
           merge-multiple: true
 
       - name: Evaluate guards and emit report/bundle
         env:
           MODE: ${{ needs.plan.outputs.mode }}
-          SERVICE: ${{ needs.plan.outputs.service }}
+          SERVICE: ${{ matrix.service }}
           GIT_REV: ${{ github.sha }}
           SERVER_URL: ${{ github.server_url }}
           REPO: ${{ github.repository }}
@@ -607,7 +726,7 @@ jobs:
           WORKFLOW_RUN_URL="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
           set -- \
             -c "tuning/${SERVICE}/tokio-tune.toml" \
-            --plan plan/plan.json \
+            --plan "plan/${SERVICE}/plan.json" \
             --mode "$MODE" \
             --service "$SERVICE" \
             --confirm-dir confirm \
@@ -626,6 +745,7 @@ jobs:
         if: always()
         env:
           MODE: ${{ needs.plan.outputs.mode }}
+          SERVICE: ${{ matrix.service }}
         run: |
           set -eu
           if [ ! -x ./bin/cargo-tokio-tune ]; then
@@ -635,7 +755,7 @@ jobs:
           set -- \
             --report out_bundle/emit-report.json \
             --allow-missing \
-            --artifact emit-report
+            --artifact "emit-report-${SERVICE}"
           if [ "$MODE" = "tune" ] && [ -f fit/fit.json ]; then
             set -- "$@" --fit fit/fit.json --artifact emit-bundle
           fi
@@ -645,7 +765,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: emit-report
+          name: emit-report-${{ matrix.service }}
           path: |
             out_bundle/report.md
             out_bundle/emit-report.json
@@ -781,20 +901,51 @@ jobs:
           fi
           mkdir -p "${DEST}/sysctl"
 
-          # Retire previously generated files matching the allowlist (preserving
-          # repository-owned files such as tuning/<svc>/tokio-tune.toml).
+          # Fail closed on any symlink already present inside tuning/<svc>/.
           while IFS= read -r -d '' existing; do
             if [ -L "$existing" ]; then
               echo "refusing symlink inside ${DEST}: $existing" >&2
               exit 1
             fi
-            if [ -f "$existing" ]; then
-              rel="${existing#${DEST}/}"
-              if is_allowed_rel "$rel"; then
-                rm -f -- "$existing"
-              fi
-            fi
           done < <(find "$DEST" -mindepth 1 -maxdepth 2 -print0)
+
+          # Retire ONLY obsolete generated files explicitly recorded in the
+          # previous `tuning/<svc>/emit-report.json` (`tune_bundle.files` owned
+          # by `$SERVICE`) that are absent from `_staging_bundle` and pass
+          # `is_allowed_rel`. Operator-maintained files (such as
+          # `tokio-tune.toml` or `k8s-sysctls.production.yaml`) are never deleted.
+          if [ -f "${DEST}/emit-report.json" ]; then
+            PREV_INVENTORY="$(mktemp)"
+            trap 'rm -f "$PREV_INVENTORY"' EXIT
+            python3 - "${DEST}/emit-report.json" "$SERVICE" > "$PREV_INVENTORY" <<'PY'
+          import json, sys
+
+          report_path, expected_svc = sys.argv[1], sys.argv[2]
+          with open(report_path, "r", encoding="utf-8") as fh:
+              doc = json.load(fh)
+          inv = doc.get("tune_bundle")
+          if not isinstance(inv, dict):
+              sys.exit(0)
+          if inv.get("service") != expected_svc:
+              sys.exit(0)
+          files = inv.get("files")
+          if not isinstance(files, list):
+              sys.exit(0)
+          for entry in files:
+              if isinstance(entry, str) and entry:
+                  sys.stdout.buffer.write(entry.encode("utf-8") + b"\0")
+          PY
+            while IFS= read -r -d '' prev_rel; do
+              if ! is_allowed_rel "$prev_rel"; then
+                continue
+              fi
+              if [ ! -f "_staging_bundle/${prev_rel}" ] && [ -f "${DEST}/${prev_rel}" ] && [ ! -L "${DEST}/${prev_rel}" ]; then
+                rm -f -- "${DEST}/${prev_rel}"
+              fi
+            done < "$PREV_INVENTORY"
+            rm -f "$PREV_INVENTORY"
+            trap - EXIT
+          fi
 
           # Copy validated regular files into tuning/<svc>/.
           while IFS= read -r -d '' src; do
