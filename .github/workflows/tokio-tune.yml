@@ -124,6 +124,8 @@ jobs:
       run_id: ${{ steps.plan.outputs.run_id }}
       service: ${{ steps.plan.outputs.service }}
       services: ${{ steps.plan.outputs.services }}
+      confirm_service_batches: ${{ steps.plan.outputs.confirm_service_batches }}
+      emit_service_batches: ${{ steps.plan.outputs.emit_service_batches }}
       duration: ${{ steps.plan.outputs.duration }}
     steps:
       - uses: actions/checkout@v7
@@ -381,12 +383,59 @@ jobs:
 
           EXPLORE_SHARDS_JSON="$(make_shard_json "$SHARDS")"
           CONFIRM_SHARDS_JSON="$(make_shard_json "$CONFIRM_SHARDS")"
+
+          # GitHub Actions limits each job matrix to 256 jobs. Batch selected
+          # services so `confirm` (2 runners × confirm_shards × batches <= 256)
+          # and `emit` (batches <= 256) never exceed the matrix cap even when
+          # 11+ services run on the 12-shard scheduled matrix.
+          BATCH_OUTPUTS="$(python3 - "$SERVICES_JSON" "$CONFIRM_SHARDS" <<'PY'
+          import json, sys
+
+          services = json.loads(sys.argv[1])
+          confirm_shards = int(sys.argv[2])
+          max_matrix_jobs = 256
+          confirm_runners = 2
+
+          def build_batches(items, max_batches):
+              n = len(items)
+              if n == 0:
+                  raise SystemExit("cannot build batches from empty service list")
+              k = min(n, max(1, max_batches))
+              q, r = divmod(n, k)
+              out = []
+              idx = 0
+              for b in range(k):
+                  size = q + (1 if b < r else 0)
+                  chunk = items[idx : idx + size]
+                  idx += size
+                  label = chunk[0] if len(chunk) == 1 else f"batch-{b}-{len(chunk)}svc"
+                  out.append({"id": b, "label": label, "services": ",".join(chunk)})
+              return out
+
+          confirm_per_batch = confirm_runners * confirm_shards
+          max_confirm_batches = max_matrix_jobs // confirm_per_batch
+          if max_confirm_batches < 1:
+              raise SystemExit(
+                  f"confirm matrix base size ({confirm_per_batch}) exceeds GitHub Actions 256-job limit"
+              )
+
+          confirm_batches = build_batches(services, max_confirm_batches)
+          emit_batches = build_batches(services, max_matrix_jobs)
+          assert len(confirm_batches) * confirm_per_batch <= max_matrix_jobs
+          assert len(emit_batches) <= max_matrix_jobs
+
+          print("confirm_service_batches=" + json.dumps(confirm_batches, separators=(",", ":")))
+          print("emit_service_batches=" + json.dumps(emit_batches, separators=(",", ":")))
+          PY
+          )"
+
           printf 'explore_shards=%s\n' "$EXPLORE_SHARDS_JSON" >> "$GITHUB_OUTPUT"
           printf 'confirm_shards=%s\n' "$CONFIRM_SHARDS_JSON" >> "$GITHUB_OUTPUT"
           printf 'mode=%s\n' "$MODE" >> "$GITHUB_OUTPUT"
           printf 'run_id=%s\n' "$RUN_ID" >> "$GITHUB_OUTPUT"
           printf 'service=%s\n' "$PRIMARY_SERVICE" >> "$GITHUB_OUTPUT"
           printf 'services=%s\n' "$SERVICES_JSON" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$BATCH_OUTPUTS" >> "$GITHUB_OUTPUT"
           printf 'duration=%s\n' "$DURATION" >> "$GITHUB_OUTPUT"
 
       - name: Upload plan.json
@@ -552,7 +601,7 @@ jobs:
           retention-days: 7
 
   confirm:
-    name: Confirm (${{ matrix.service }}, shard ${{ matrix.shard }}, ${{ matrix.runner }})
+    name: Confirm (${{ matrix.service_batch.label }}, shard ${{ matrix.shard }}, ${{ matrix.runner }})
     needs: [plan, fit]
     if: >-
       always() &&
@@ -564,7 +613,7 @@ jobs:
         # Hard-coded ephemeral hosted runners only: never allow planner output
         # or PR-built binaries to influence `runs-on` (§9.5).
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        service: ${{ fromJSON(needs.plan.outputs.services) }}
+        service_batch: ${{ fromJSON(needs.plan.outputs.confirm_service_batches) }}
         shard: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 350
@@ -612,31 +661,47 @@ jobs:
           MODE: ${{ needs.plan.outputs.mode }}
           SHARD: ${{ matrix.shard }}
           RUNNER_ARCH_TOKEN: ${{ runner.arch }}
-          SERVICE: ${{ matrix.service }}
+          SERVICE_BATCH: ${{ matrix.service_batch.services }}
           DURATION: ${{ needs.plan.outputs.duration }}
         run: |
           set -eu
-          CONFIRM="confirm-${SHARD}-${RUNNER_ARCH_TOKEN}.jsonl"
-          printf 'CONFIRM=%s\n' "$CONFIRM" >> "$GITHUB_ENV"
-          set -- \
-            -c "tuning/${SERVICE}/tokio-tune.toml" \
-            --plan "plan/${SERVICE}/plan.json" \
-            --shard "$SHARD" \
-            --runner-arch "$RUNNER_ARCH_TOKEN" \
-            --duration "$DURATION" \
-            --initial-rate 400 \
-            --max-rate 2000 \
-            --sudo \
-            --loadgen-bin ./bin/tokio-tune-loadgen \
-            --ca-cert ./.tokio-tune-work/ca.pem \
-            --out "$CONFIRM"
-          if [ -f "tuning/${SERVICE}/profile.toml" ]; then
-            set -- "$@" --profile "tuning/${SERVICE}/profile.toml"
-          fi
-          if [ "$MODE" = "tune" ]; then
-            set -- "$@" --fit fit/fit.json
-          fi
-          ./bin/cargo-tokio-tune confirm "$@"
+          mkdir -p confirm-out
+          SERVICES_NL="$(printf '%s\n' "$SERVICE_BATCH" | tr ',' '\n')"
+          BATCH_RC=0
+          while IFS= read -r SERVICE; do
+            [ -n "$SERVICE" ] || continue
+            if ! printf '%s' "$SERVICE" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+              echo "invalid service identifier in confirm batch: $SERVICE" >&2
+              BATCH_RC=1
+              continue
+            fi
+            mkdir -p "confirm-out/${SERVICE}"
+            CONFIRM="confirm-out/${SERVICE}/confirm-${SHARD}-${RUNNER_ARCH_TOKEN}.jsonl"
+            set -- \
+              -c "tuning/${SERVICE}/tokio-tune.toml" \
+              --plan "plan/${SERVICE}/plan.json" \
+              --shard "$SHARD" \
+              --runner-arch "$RUNNER_ARCH_TOKEN" \
+              --duration "$DURATION" \
+              --initial-rate 400 \
+              --max-rate 2000 \
+              --sudo \
+              --loadgen-bin ./bin/tokio-tune-loadgen \
+              --ca-cert ./.tokio-tune-work/ca.pem \
+              --out "$CONFIRM"
+            if [ -f "tuning/${SERVICE}/profile.toml" ]; then
+              set -- "$@" --profile "tuning/${SERVICE}/profile.toml"
+            fi
+            if [ "$MODE" = "tune" ]; then
+              set -- "$@" --fit fit/fit.json
+            fi
+            if ! ./bin/cargo-tokio-tune confirm "$@"; then
+              BATCH_RC=1
+            fi
+          done <<EOF
+          $SERVICES_NL
+          EOF
+          exit "$BATCH_RC"
 
       - name: Teardown local 3-netns environment
         if: always()
@@ -651,25 +716,32 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           RUNNER_ARCH_TOKEN: ${{ runner.arch }}
+          SERVICE_BATCH: ${{ matrix.service_batch.services }}
         run: |
-          CONFIRM="${CONFIRM:-confirm-${SHARD}-${RUNNER_ARCH_TOKEN}.jsonl}"
-          if [ -x ./bin/cargo-tokio-tune ]; then
-            ./bin/cargo-tokio-tune summary --shard "$CONFIRM" --allow-missing >> "$GITHUB_STEP_SUMMARY"
-          else
+          if [ ! -x ./bin/cargo-tokio-tune ]; then
             printf '### 🎛️ tokio-tune shard · setup failed before binary extraction\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
+          SERVICES_NL="$(printf '%s\n' "$SERVICE_BATCH" | tr ',' '\n')"
+          while IFS= read -r SERVICE; do
+            [ -n "$SERVICE" ] || continue
+            CONFIRM="confirm-out/${SERVICE}/confirm-${SHARD}-${RUNNER_ARCH_TOKEN}.jsonl"
+            ./bin/cargo-tokio-tune summary --shard "$CONFIRM" --allow-missing >> "$GITHUB_STEP_SUMMARY"
+          done <<EOF
+          $SERVICES_NL
+          EOF
 
       - name: Upload confirm shard artifact
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: confirm_${{ matrix.service }}_${{ matrix.shard }}-${{ runner.arch }}
-          path: confirm-${{ matrix.shard }}-${{ runner.arch }}.jsonl
+          name: confirm_batch_${{ matrix.service_batch.id }}_${{ matrix.shard }}-${{ runner.arch }}
+          path: confirm-out/
           if-no-files-found: warn
           retention-days: 7
 
   emit:
-    name: Emit bundle & verify gate (${{ matrix.service }})
+    name: Emit bundle & verify gate (${{ matrix.service_batch.label }})
     needs: [plan, fit, confirm]
     if: >-
       always() &&
@@ -679,7 +751,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: ${{ fromJSON(needs.plan.outputs.services) }}
+        service_batch: ${{ fromJSON(needs.plan.outputs.emit_service_batches) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -707,68 +779,112 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: confirm_${{ matrix.service }}_*
-          path: confirm
+          pattern: confirm_batch_*
+          path: confirm_all
           merge-multiple: true
 
       - name: Evaluate guards and emit report/bundle
         env:
           MODE: ${{ needs.plan.outputs.mode }}
-          SERVICE: ${{ matrix.service }}
+          SERVICE_BATCH: ${{ matrix.service_batch.services }}
           GIT_REV: ${{ github.sha }}
           SERVER_URL: ${{ github.server_url }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set -eu
-          mkdir -p confirm out_bundle
+          mkdir -p confirm_all out_bundle
           SHORT_REV="$(printf '%s' "$GIT_REV" | cut -c1-12)"
           WORKFLOW_RUN_URL="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
-          set -- \
-            -c "tuning/${SERVICE}/tokio-tune.toml" \
-            --plan "plan/${SERVICE}/plan.json" \
-            --mode "$MODE" \
-            --service "$SERVICE" \
-            --confirm-dir confirm \
-            --out-dir out_bundle \
-            --git-rev "$SHORT_REV" \
-            --workflow-run "$WORKFLOW_RUN_URL"
-          if [ -f "tuning/${SERVICE}/profile.toml" ]; then
-            set -- "$@" --profile "tuning/${SERVICE}/profile.toml"
-          fi
-          if [ "$MODE" = "tune" ]; then
-            set -- "$@" --fit fit/fit.json
-          fi
-          ./bin/cargo-tokio-tune emit "$@"
+          MULTI_SVC=0
+          case "$SERVICE_BATCH" in
+            *,*) MULTI_SVC=1 ;;
+          esac
+          SERVICES_NL="$(printf '%s\n' "$SERVICE_BATCH" | tr ',' '\n')"
+          BATCH_RC=0
+          while IFS= read -r SERVICE; do
+            [ -n "$SERVICE" ] || continue
+            if ! printf '%s' "$SERVICE" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+              echo "invalid service identifier in emit batch: $SERVICE" >&2
+              BATCH_RC=1
+              continue
+            fi
+            CONFIRM_DIR="confirm_all/${SERVICE}"
+            if [ "$MULTI_SVC" -eq 1 ]; then
+              OUT_DIR="out_bundle/${SERVICE}"
+            else
+              OUT_DIR="out_bundle"
+            fi
+            mkdir -p "$CONFIRM_DIR" "$OUT_DIR"
+            set -- \
+              -c "tuning/${SERVICE}/tokio-tune.toml" \
+              --plan "plan/${SERVICE}/plan.json" \
+              --mode "$MODE" \
+              --service "$SERVICE" \
+              --confirm-dir "$CONFIRM_DIR" \
+              --out-dir "$OUT_DIR" \
+              --git-rev "$SHORT_REV" \
+              --workflow-run "$WORKFLOW_RUN_URL"
+            if [ -f "tuning/${SERVICE}/profile.toml" ]; then
+              set -- "$@" --profile "tuning/${SERVICE}/profile.toml"
+            fi
+            if [ "$MODE" = "tune" ]; then
+              set -- "$@" --fit fit/fit.json
+            fi
+            if ! ./bin/cargo-tokio-tune emit "$@"; then
+              BATCH_RC=1
+            fi
+          done <<EOF
+          $SERVICES_NL
+          EOF
+          exit "$BATCH_RC"
 
       - name: Write workflow job summary
         if: always()
         env:
           MODE: ${{ needs.plan.outputs.mode }}
-          SERVICE: ${{ matrix.service }}
+          SERVICE_BATCH: ${{ matrix.service_batch.services }}
+          BATCH_LABEL: ${{ matrix.service_batch.label }}
         run: |
           set -eu
           if [ ! -x ./bin/cargo-tokio-tune ]; then
             printf '## 🎛️ tokio-tune · emit failed before binary extraction\n' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          set -- \
-            --report out_bundle/emit-report.json \
-            --allow-missing \
-            --artifact "emit-report-${SERVICE}"
-          if [ "$MODE" = "tune" ] && [ -f fit/fit.json ]; then
-            set -- "$@" --fit fit/fit.json --artifact emit-bundle
-          fi
-          ./bin/cargo-tokio-tune summary "$@" >> "$GITHUB_STEP_SUMMARY"
+          MULTI_SVC=0
+          case "$SERVICE_BATCH" in
+            *,*) MULTI_SVC=1 ;;
+          esac
+          SERVICES_NL="$(printf '%s\n' "$SERVICE_BATCH" | tr ',' '\n')"
+          while IFS= read -r SERVICE; do
+            [ -n "$SERVICE" ] || continue
+            if [ "$MULTI_SVC" -eq 1 ]; then
+              REPORT_PATH="out_bundle/${SERVICE}/emit-report.json"
+            else
+              REPORT_PATH="out_bundle/emit-report.json"
+            fi
+            set -- \
+              --report "$REPORT_PATH" \
+              --allow-missing \
+              --artifact "emit-report-${BATCH_LABEL}"
+            if [ "$MODE" = "tune" ] && [ -f fit/fit.json ]; then
+              set -- "$@" --fit fit/fit.json --artifact emit-bundle
+            fi
+            ./bin/cargo-tokio-tune summary "$@" >> "$GITHUB_STEP_SUMMARY"
+          done <<EOF
+          $SERVICES_NL
+          EOF
 
       - name: Upload emit report
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: emit-report-${{ matrix.service }}
+          name: emit-report-${{ matrix.service_batch.label }}
           path: |
             out_bundle/report.md
             out_bundle/emit-report.json
+            out_bundle/*/report.md
+            out_bundle/*/emit-report.json
           if-no-files-found: warn
           retention-days: 30
 

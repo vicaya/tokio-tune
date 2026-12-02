@@ -977,7 +977,7 @@ fn workflow_static_security_checker_passes_real_workflow_and_rejects_violations(
         (
             "dynamic-runner-matrix",
             base_yaml.replacen(
-                "      matrix:\n        # Hard-coded ephemeral hosted runners only: never allow planner output\n        # or PR-built binaries to influence `runs-on` (§9.5).\n        runner: [ubuntu-24.04, ubuntu-24.04-arm]\n        service: ${{ fromJSON(needs.plan.outputs.services) }}\n        shard: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}",
+                "      matrix:\n        # Hard-coded ephemeral hosted runners only: never allow planner output\n        # or PR-built binaries to influence `runs-on` (§9.5).\n        runner: [ubuntu-24.04, ubuntu-24.04-arm]\n        service_batch: ${{ fromJSON(needs.plan.outputs.confirm_service_batches) }}\n        shard: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}",
                 "      matrix: ${{ fromJSON(needs.plan.outputs.confirm_shards) }}",
                 1,
             ),
@@ -2834,6 +2834,230 @@ printf '{"service":"%s"}\n' "$SVC" > "$OUT"
         out3.get("services").map(String::as_str),
         Some("[\"payments\",\"ref-server\"]")
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_workflow_step_batches_11_service_scheduled_matrix_within_gha_256_limit() {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = repo_root();
+    let wf_text = fs::read_to_string(root.join(".github/workflows/tokio-tune.yml")).unwrap();
+    let wf: serde_yaml_ng::Value = serde_yaml_ng::from_str(&wf_text).unwrap();
+    let plan_script = wf["jobs"]["plan"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"].as_str() == Some("Generate plan.json and matrix outputs"))
+        .and_then(|s| s["run"].as_str())
+        .expect("plan step script must exist");
+    let confirm_script = wf["jobs"]["confirm"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"].as_str() == Some("Run paired A/B/B/A confirm shard"))
+        .and_then(|s| s["run"].as_str())
+        .expect("confirm step script must exist");
+    let confirm_runners = wf["jobs"]["confirm"]["strategy"]["matrix"]["runner"]
+        .as_sequence()
+        .expect("confirm matrix.runner must be static list")
+        .len();
+    assert_eq!(confirm_runners, 2);
+
+    let dir = temp_dir("plan-11-services-schedule");
+    let work = dir.join("work");
+    fs::create_dir_all(work.join("bin")).unwrap();
+
+    // Stub `./bin/cargo-tokio-tune` handling both `plan` and `confirm`.
+    let stub_cli = work.join("bin/cargo-tokio-tune");
+    fs::write(
+        &stub_cli,
+        r#"#!/usr/bin/env sh
+set -eu
+SUB="$1"
+shift
+OUT=""
+SVC=""
+CFG=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) OUT="$2"; shift 2 ;;
+    --service) SVC="$2"; shift 2 ;;
+    -c) CFG="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"subcommand":"%s","service":"%s","config":"%s"}\n' "$SUB" "$SVC" "$CFG" > "$OUT"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&stub_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut expected_services: Vec<String> = Vec::new();
+    for i in 1..=11 {
+        let svc = format!("svc-{i:02}");
+        let sdir = work.join("tuning").join(&svc);
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(sdir.join("tokio-tune.toml"), "# cfg\n").unwrap();
+        fs::write(sdir.join("profile.toml"), "schema_version = 2\n").unwrap();
+        expected_services.push(svc);
+    }
+
+    let gh_out = dir.join("github_output_11");
+    fs::write(&gh_out, "").unwrap();
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(plan_script)
+        .current_dir(&work)
+        .env("EVENT_NAME", "schedule")
+        .env("RUN_ID", "1100")
+        .env("GITHUB_OUTPUT", &gh_out)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "plan script (11-service schedule) failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let outputs: BTreeMap<String, String> = fs::read_to_string(&gh_out)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+
+    let services: Vec<String> = serde_json::from_str(&outputs["services"]).unwrap();
+    assert_eq!(services, expected_services);
+
+    let confirm_shards: Vec<u64> = serde_json::from_str(&outputs["confirm_shards"]).unwrap();
+    assert_eq!(confirm_shards.len(), 12, "schedule uses 12 confirm shards");
+
+    let confirm_batches: Vec<serde_json::Value> =
+        serde_json::from_str(&outputs["confirm_service_batches"]).unwrap();
+    let total_confirm_jobs = confirm_batches.len() * confirm_shards.len() * confirm_runners;
+    assert!(
+        total_confirm_jobs <= 256,
+        "11-service scheduled confirm matrix expanded to {total_confirm_jobs} jobs (> 256)"
+    );
+    assert_eq!(
+        confirm_batches.len(),
+        10,
+        "11 services with 12 shards × 2 runners should pack into 10 batches (240 jobs <= 256)"
+    );
+
+    let mut seen_services = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut multi_service_batch: Option<String> = None;
+    for batch in &confirm_batches {
+        let id = batch["id"].as_u64().expect("batch id must be u64");
+        assert!(seen_ids.insert(id), "duplicate batch id {id}");
+        let svcs_csv = batch["services"]
+            .as_str()
+            .expect("batch services must be string");
+        let members: Vec<&str> = svcs_csv.split(',').collect();
+        if members.len() > 1 {
+            multi_service_batch = Some(svcs_csv.to_owned());
+        }
+        for svc in members {
+            assert!(
+                seen_services.insert(svc.to_owned()),
+                "service {svc} duplicated across confirm batches"
+            );
+            assert!(
+                work.join("plans").join(svc).join("plan.json").is_file(),
+                "plan.json missing for {svc}"
+            );
+        }
+    }
+    let expected_set: BTreeSet<String> = expected_services.iter().cloned().collect();
+    assert_eq!(
+        seen_services, expected_set,
+        "every configured service must appear in exactly one confirm batch"
+    );
+
+    let emit_batches: Vec<serde_json::Value> =
+        serde_json::from_str(&outputs["emit_service_batches"]).unwrap();
+    assert!(emit_batches.len() <= 256);
+    assert_eq!(emit_batches.len(), 11);
+
+    // Execute the actual `confirm` step script against the multi-service batch to verify
+    // it runs every service in the batch into isolated `confirm-out/<svc>/` paths.
+    let batch_csv =
+        multi_service_batch.expect("11 services must produce at least one multi-service batch");
+    fs::rename(work.join("plans"), work.join("plan")).unwrap();
+    let confirm_out = Command::new("sh")
+        .arg("-c")
+        .arg(confirm_script)
+        .current_dir(&work)
+        .env("MODE", "verify")
+        .env("SHARD", "0")
+        .env("RUNNER_ARCH_TOKEN", "X64")
+        .env("SERVICE_BATCH", &batch_csv)
+        .env("DURATION", "10s")
+        .output()
+        .unwrap();
+    assert!(
+        confirm_out.status.success(),
+        "confirm batch script failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&confirm_out.stdout),
+        String::from_utf8_lossy(&confirm_out.stderr)
+    );
+    for svc in batch_csv.split(',') {
+        let out_file = work
+            .join("confirm-out")
+            .join(svc)
+            .join("confirm-0-X64.jsonl");
+        assert!(
+            out_file.is_file(),
+            "batched confirm step must write isolated artifact for {svc}"
+        );
+        let body = fs::read_to_string(&out_file).unwrap();
+        assert!(
+            body.contains(&format!("tuning/{svc}/tokio-tune.toml")),
+            "expected config for {svc} in {body}"
+        );
+    }
+
+    // Also verify larger fleet (25 services on schedule) still stays <= 256 jobs.
+    for i in 12..=25 {
+        let svc = format!("svc-{i:02}");
+        let sdir = work.join("tuning").join(&svc);
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(sdir.join("tokio-tune.toml"), "# cfg\n").unwrap();
+        fs::write(sdir.join("profile.toml"), "schema_version = 2\n").unwrap();
+    }
+    let gh_out_25 = dir.join("github_output_25");
+    fs::write(&gh_out_25, "").unwrap();
+    let out25 = Command::new("sh")
+        .arg("-c")
+        .arg(plan_script)
+        .current_dir(&work)
+        .env("EVENT_NAME", "schedule")
+        .env("RUN_ID", "2500")
+        .env("GITHUB_OUTPUT", &gh_out_25)
+        .output()
+        .unwrap();
+    assert!(out25.status.success());
+    let outputs25: BTreeMap<String, String> = fs::read_to_string(&gh_out_25)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let batches25: Vec<serde_json::Value> =
+        serde_json::from_str(&outputs25["confirm_service_batches"]).unwrap();
+    assert!(batches25.len() * 12 * confirm_runners <= 256);
+    let covered25: BTreeSet<String> = batches25
+        .iter()
+        .flat_map(|b| b["services"].as_str().unwrap().split(','))
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(covered25.len(), 25);
 
     let _ = fs::remove_dir_all(&dir);
 }

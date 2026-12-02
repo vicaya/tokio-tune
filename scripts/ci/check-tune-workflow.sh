@@ -291,15 +291,21 @@ for job_name, job in jobs.items():
             str(s.get("run") or "") for s in steps if isinstance(s, dict)
         )
         has_git_diff = "git diff" in plan_scripts or '"git", "diff"' in plan_scripts
-        if not has_git_diff or "services=" not in plan_scripts:
+        if (
+            not has_git_diff
+            or "services=" not in plan_scripts
+            or "confirm_service_batches=" not in plan_scripts
+            or "emit_service_batches=" not in plan_scripts
+            or "256" not in plan_scripts
+        ):
             errors.append(
-                "job `plan` must derive affected services from PR diff (`git diff`) and emit `services` output"
+                "job `plan` must derive affected services from PR diff (`git diff`) and emit bounded `services`, `confirm_service_batches`, and `emit_service_batches` outputs capped at 256 matrix jobs"
             )
 
     if job_name in {"confirm", "emit"}:
-        if not isinstance(matrix, dict) or "service" not in matrix:
+        if not isinstance(matrix, dict) or "service_batch" not in matrix:
             errors.append(
-                f"job `{job_name}` must declare a `matrix.service` dimension so every affected service is verified"
+                f"job `{job_name}` must declare a `matrix.service_batch` dimension so every affected service is verified within the 256-job GitHub Actions matrix limit"
             )
 
     if job_name == "build":
