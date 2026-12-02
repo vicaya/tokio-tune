@@ -1839,6 +1839,22 @@ pub enum TrialStatus {
     },
 }
 
+/// Persisted endpoint qdisc verification proof captured via `tc -s qdisc show`
+/// across a trial's measurement window (`docs/design.md` §7.2, §8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialQdiscProof {
+    /// Observed root qdisc kind on the endpoint veth (or expected candidate
+    /// qdisc when root qdisc inspection failed).
+    pub qdisc: String,
+    /// `true` iff `tc qdisc replace` attached the expected qdisc before and
+    /// after the trial AND observed strictly non-zero packet progress
+    /// (`observed_packets > 0`).
+    pub verified_active: bool,
+    /// Packet counter delta (`after - before`) observed on the qdisc during
+    /// the measurement window.
+    pub observed_packets: u64,
+}
+
 /// Single trial execution record persisted one JSON object per line in
 /// `trials-<shard>-<arch>.jsonl` and `confirm-<shard>-<arch>.jsonl` (§9).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1895,6 +1911,12 @@ pub struct TrialRecord {
     /// Client network-namespace transport counter delta (`None` if unavailable).
     #[serde(default)]
     pub client_netns: Option<TransportCountersDelta>,
+    /// Server endpoint `tc -s qdisc show` verification proof (§7.2, §8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_qdisc: Option<TrialQdiscProof>,
+    /// Client endpoint `tc -s qdisc show` verification proof (§7.2, §8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_qdisc: Option<TrialQdiscProof>,
     /// Flat map of candidate knob settings (`"<section>.<knob>"` or sysctl key → value).
     #[serde(default)]
     pub knobs: BTreeMap<String, KnobValue>,
@@ -1962,6 +1984,16 @@ impl TrialRecord {
             && (!cpu.is_finite() || cpu < 0.0)
         {
             return Err(format!("invalid server_cpu_secs {cpu}"));
+        }
+        if let Some(ref srv_q) = self.server_qdisc
+            && srv_q.qdisc.trim().is_empty()
+        {
+            return Err("server_qdisc.qdisc must be non-empty".to_owned());
+        }
+        if let Some(ref cli_q) = self.client_qdisc
+            && cli_q.qdisc.trim().is_empty()
+        {
+            return Err("client_qdisc.qdisc must be non-empty".to_owned());
         }
         if let Some(steal_pct) = self.host_steal_pct
             && (!steal_pct.is_finite() || !(0.0..=100.0).contains(&steal_pct))

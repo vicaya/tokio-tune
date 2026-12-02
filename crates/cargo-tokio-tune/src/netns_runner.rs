@@ -5944,6 +5944,22 @@ pub fn evaluate_trial_observation(
         completed_requests: lg.completed_requests,
         server_netns,
         client_netns,
+        server_qdisc: Some(crate::stats::TrialQdiscProof {
+            qdisc: srv_qdisc_rep
+                .after_kind
+                .clone()
+                .unwrap_or_else(|| srv_qdisc_rep.expected_qdisc.clone()),
+            verified_active: srv_qdisc_rep.ok,
+            observed_packets: srv_qdisc_rep.packets_delta.unwrap_or(0),
+        }),
+        client_qdisc: Some(crate::stats::TrialQdiscProof {
+            qdisc: cli_qdisc_rep
+                .after_kind
+                .clone()
+                .unwrap_or_else(|| cli_qdisc_rep.expected_qdisc.clone()),
+            verified_active: cli_qdisc_rep.ok,
+            observed_packets: cli_qdisc_rep.packets_delta.unwrap_or(0),
+        }),
         knobs: spec.knobs.clone(),
         status,
         timestamp_unix_ms,

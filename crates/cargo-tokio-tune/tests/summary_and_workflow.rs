@@ -127,6 +127,8 @@ fn make_trial(
         completed_requests: 50_000,
         server_netns: None,
         client_netns: None,
+        server_qdisc: None,
+        client_qdisc: None,
         knobs: BTreeMap::new(),
         status,
         timestamp_unix_ms: 1_764_000_000_000,
