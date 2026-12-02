@@ -179,13 +179,47 @@ if "within_budget == 'true'" not in str(rp_job.get("if") or ""):
     errors.append(f"{lightsail_path}: `realpath` must be gated on `lightsail-plan.outputs.within_budget == 'true'`")
 
 has_always_teardown = False
+has_realpath_runner = False
+has_strict_realpath_upload = False
 for step in rp_job.get("steps") or []:
     if isinstance(step, dict):
-        if str(step.get("if") or "").strip() == "always()" and "delete-instance" in str(step.get("run") or ""):
+        run_text = str(step.get("run") or "")
+        uses_text = str(step.get("uses") or "")
+        with_map = step.get("with") if isinstance(step.get("with"), dict) else {}
+        if (
+            "lightsail-realpath" in run_text
+            and "--allocated-budget-usd" in run_text
+            and "--max-egress-gb" in run_text
+        ):
+            has_realpath_runner = True
+        if str(step.get("if") or "").strip() == "always()" and "delete-instance" in run_text:
             has_always_teardown = True
+            if "|| true" in run_text:
+                errors.append(
+                    f"{lightsail_path}: `realpath` teardown step must NOT suppress AWS CLI failures with `|| true`"
+                )
+        if uses_text.startswith("actions/upload-artifact@"):
+            if str(step.get("if") or "").strip() == "always()":
+                errors.append(
+                    f"{lightsail_path}: `realpath` artifact upload must NOT use `if: always()`"
+                )
+            if with_map.get("if-no-files-found") != "error":
+                errors.append(
+                    f"{lightsail_path}: `realpath` artifact upload must set `if-no-files-found: error`"
+                )
+            else:
+                has_strict_realpath_upload = True
+if not has_realpath_runner:
+    errors.append(
+        f"{lightsail_path}: `realpath` job MUST invoke `cargo-tokio-tune lightsail-realpath` with matrix budget/egress caps"
+    )
 if not has_always_teardown:
     errors.append(
         f"{lightsail_path}: `realpath` job MUST include an `if: always()` DeleteInstance teardown step (§10.7)"
+    )
+if not has_strict_realpath_upload:
+    errors.append(
+        f"{lightsail_path}: `realpath` job MUST upload its per-topology result with `if-no-files-found: error`"
     )
 
 # Specific janitor workflow checks (§10.5).

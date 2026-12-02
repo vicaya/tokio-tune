@@ -11,18 +11,23 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use cargo_tokio_tune::cli::run_with_args;
+use cargo_tokio_tune::harness_config::HarnessConfig;
 use cargo_tokio_tune::lightsail::{
-    CreateInstanceRequest, JanitorOptions, JanitorSweepMode, LightsailApi, LightsailBundle,
-    LightsailInstanceInfo, LightsailPortRule, MetricDatapoint, run_lightsail_janitor,
+    CreateInstanceRequest, EphemeralSshKeys, JanitorOptions, JanitorSweepMode, LightsailApi,
+    LightsailBundle, LightsailInstanceInfo, LightsailPlanOptions, LightsailPortRule,
+    LightsailRealpathOptions, MetricDatapoint, build_lightsail_plan, run_lightsail_janitor,
+    run_lightsail_realpath_with_ssh_keys,
 };
-use cargo_tokio_tune::provider::ProviderError;
+use cargo_tokio_tune::provider::{CommandRunner, ExecOutput, ExecRequest, ProviderError};
+use cargo_tokio_tune::realpath::RealpathRunArtifact;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -491,6 +496,797 @@ fn static_security_check_passes_lightsail_and_janitor_workflows_and_rejects_unsa
         !res_d.status.success(),
         "checker must reject pull_request trigger on janitor workflow"
     );
+
+    // Mutation E: Suppressing teardown failures with `|| true` -> MUST FAIL!
+    let bad_teardown_ls = dir.join("bad-teardown-suppress.yml");
+    fs::write(
+        &bad_teardown_ls,
+        ls_raw.replacen(
+            "          if ! aws lightsail delete-instance \\",
+            "          if ! aws lightsail delete-instance || true \\",
+            1,
+        ),
+    )
+    .unwrap();
+    let res_e = Command::new("sh")
+        .arg(&script)
+        .arg(&bad_teardown_ls)
+        .arg(&jan_wf)
+        .output()
+        .unwrap();
+    assert!(
+        !res_e.status.success(),
+        "checker must reject `|| true` suppression in Lightsail teardown step"
+    );
+
+    // Mutation F: Ignoring missing realpath artifact on upload -> MUST FAIL!
+    let bad_upload_ls = dir.join("bad-upload-ignore.yml");
+    fs::write(
+        &bad_upload_ls,
+        ls_raw.replacen(
+            "path: realpath-out/realpath-${{ matrix.entry.topology }}.json\n          if-no-files-found: error",
+            "path: realpath-out/\n          if-no-files-found: ignore",
+            1,
+        ),
+    )
+    .unwrap();
+    let res_f = Command::new("sh")
+        .arg(&script)
+        .arg(&bad_upload_ls)
+        .arg(&jan_wf)
+        .output()
+        .unwrap();
+    assert!(
+        !res_f.status.success(),
+        "checker must reject `if-no-files-found: ignore` on realpath artifact upload"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct MockRealpathApi {
+    created: Mutex<Vec<(String, String)>>,
+    deleted: Mutex<Vec<(String, String)>>,
+    instances: Mutex<BTreeMap<(String, String), LightsailInstanceInfo>>,
+}
+
+impl MockRealpathApi {
+    fn new() -> Self {
+        Self {
+            created: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
+            instances: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn bundles_for(_region: &str) -> Vec<LightsailBundle> {
+        vec![
+            LightsailBundle {
+                bundle_id: "large_3_0".to_owned(),
+                price_usd_monthly: 44.0,
+                cpu_count: 2,
+                ram_size_gb: 8.0,
+                disk_size_gb: 160,
+                transfer_per_month_gb: 5120,
+                is_active: true,
+                supported_platforms: vec!["LINUX_UNIX".to_owned()],
+            },
+            LightsailBundle {
+                bundle_id: "medium_3_0".to_owned(),
+                price_usd_monthly: 24.0,
+                cpu_count: 2,
+                ram_size_gb: 4.0,
+                disk_size_gb: 80,
+                transfer_per_month_gb: 4096,
+                is_active: true,
+                supported_platforms: vec!["LINUX_UNIX".to_owned()],
+            },
+        ]
+    }
+}
+
+impl LightsailApi for MockRealpathApi {
+    fn get_bundles(&self, region: &str) -> Result<Vec<LightsailBundle>, ProviderError> {
+        Ok(Self::bundles_for(region))
+    }
+
+    fn get_regions(&self) -> Result<Vec<String>, ProviderError> {
+        Ok(vec!["us-east-1".to_owned(), "eu-west-1".to_owned()])
+    }
+
+    fn create_instance(&self, req: &CreateInstanceRequest) -> Result<(), ProviderError> {
+        let idx = self.created.lock().unwrap().len() as u8 + 10;
+        self.created
+            .lock()
+            .unwrap()
+            .push((req.region.clone(), req.instance_name.clone()));
+        let tags: BTreeMap<String, String> = req
+            .tags
+            .iter()
+            .map(|t| (t.key.clone(), t.value.clone()))
+            .collect();
+        let info = LightsailInstanceInfo {
+            name: req.instance_name.clone(),
+            region: req.region.clone(),
+            availability_zone: Some(req.availability_zone.clone()),
+            bundle_id: req.bundle_id.clone(),
+            blueprint_id: req.blueprint_id.clone(),
+            state: "running".to_owned(),
+            public_ip: Some(format!("198.51.100.{idx}")),
+            private_ip: Some(format!("10.0.0.{idx}")),
+            ipv6_addresses: Vec::new(),
+            created_at_unix_secs: Some(1_800_000_000),
+            tags,
+        };
+        self.instances
+            .lock()
+            .unwrap()
+            .insert((req.region.clone(), req.instance_name.clone()), info);
+        Ok(())
+    }
+
+    fn get_instance(
+        &self,
+        region: &str,
+        name: &str,
+    ) -> Result<LightsailInstanceInfo, ProviderError> {
+        self.instances
+            .lock()
+            .unwrap()
+            .get(&(region.to_owned(), name.to_owned()))
+            .cloned()
+            .ok_or_else(|| ProviderError::Telemetry {
+                reason: format!("missing mock instance {region}/{name}"),
+            })
+    }
+
+    fn get_instances(&self, region: &str) -> Result<Vec<LightsailInstanceInfo>, ProviderError> {
+        Ok(self
+            .instances
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|i| i.region == region)
+            .cloned()
+            .collect())
+    }
+
+    fn put_instance_public_ports(
+        &self,
+        _region: &str,
+        _name: &str,
+        _ports: &[LightsailPortRule],
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    fn delete_instance(&self, region: &str, name: &str) -> Result<(), ProviderError> {
+        self.instances
+            .lock()
+            .unwrap()
+            .remove(&(region.to_owned(), name.to_owned()));
+        self.deleted
+            .lock()
+            .unwrap()
+            .push((region.to_owned(), name.to_owned()));
+        Ok(())
+    }
+
+    fn get_instance_metric_data(
+        &self,
+        _region: &str,
+        _name: &str,
+        _metric_name: &str,
+        _period_secs: u32,
+        _lookback_secs: u64,
+    ) -> Result<Vec<MetricDatapoint>, ProviderError> {
+        Ok(vec![
+            MetricDatapoint {
+                timestamp_unix_secs: 1_800_000_000,
+                average: Some(98.0),
+                minimum: Some(97.0),
+                maximum: Some(99.0),
+            },
+            MetricDatapoint {
+                timestamp_unix_secs: 1_800_000_060,
+                average: Some(96.0),
+                minimum: Some(95.0),
+                maximum: Some(98.0),
+            },
+        ])
+    }
+
+    fn get_caller_identity(&self) -> Result<String, ProviderError> {
+        Ok("111122223333".to_owned())
+    }
+}
+
+struct MockRealpathRunner {
+    fail_loadgen: AtomicBool,
+    proc_stat_tick: AtomicU64,
+    loadgen_cmds: Mutex<Vec<String>>,
+}
+
+impl MockRealpathRunner {
+    fn new(fail_loadgen: bool) -> Self {
+        Self {
+            fail_loadgen: AtomicBool::new(fail_loadgen),
+            proc_stat_tick: AtomicU64::new(0),
+            loadgen_cmds: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl CommandRunner for MockRealpathRunner {
+    fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+        if req.program == "scp" {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        let remote = req.args.last().map(String::as_str).unwrap_or("");
+        if remote.contains("ARCH=$(uname -m)") {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "ARCH=x86_64\nCPUS=2\nKERNEL=6.8.0-45-generic\nVENDOR=GenuineIntel\nMODEL=Xeon\nNUMA=1\nL3=32768K\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if remote.contains("ping -M do") {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "1 packets transmitted, 1 received, 0% packet loss\nrtt min/avg/max/mdev = 67.5/68.0/68.5/0.3 ms\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if remote.contains("ping -c") {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "64 bytes from 198.51.100.10: icmp_seq=1 ttl=52 time=68.0 ms\n\
+                         64 bytes from 198.51.100.10: icmp_seq=2 ttl=52 time=68.2 ms\n\
+                         64 bytes from 198.51.100.10: icmp_seq=3 ttl=52 time=68.4 ms\n\
+                         3 packets transmitted, 3 received, 0% packet loss, time 401ms\n\
+                         rtt min/avg/max/mdev = 68.0/68.2/68.4/0.2 ms\n"
+                    .to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if remote.contains("mtr --report") {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: r#"{"report":{"hubs":[{"count":1},{"count":2},{"count":3}]}}"#.to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if remote.contains("chronyc tracking") {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "System time     : 0.000250000 seconds fast of NTP time\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if remote.contains("cat /proc/stat") {
+            let n = self.proc_stat_tick.fetch_add(1, Ordering::Relaxed);
+            let user = 10_000 + n * 500;
+            let idle = 90_000 + n * 4500;
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: format!("cpu  {user} 0 1000 {idle} 0 0 0 10 0 0\n"),
+                stderr: String::new(),
+            });
+        }
+        if remote.contains("nohup ") {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "4242\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if remote.contains("/proc/4242/stat") {
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: "120\n100\n".to_owned(),
+                stderr: String::new(),
+            });
+        }
+        if remote.contains("tokio-tune-loadgen") {
+            self.loadgen_cmds.lock().unwrap().push(remote.to_owned());
+            if self.fail_loadgen.load(Ordering::Relaxed) {
+                return Ok(ExecOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "simulated remote loadgen error".to_owned(),
+                });
+            }
+            return Ok(ExecOutput {
+                exit_code: 0,
+                stdout: serde_json::json!({
+                    "target_rate_rps": 100.0,
+                    "configured_duration_ms": 1000,
+                    "active_measure_duration_ms": 1000,
+                    "warmup_requests": 10,
+                    "stopped_by_byte_cap": false,
+                    "aggregate": {
+                        "scheduled": 100,
+                        "ok": 100,
+                        "goodput_rps": 100.0,
+                        "error_rate": 0.0,
+                        "latency": {
+                            "p50_ns": 69_000_000,
+                            "p90_ns": 71_000_000,
+                            "p95_ns": 72_000_000,
+                            "p99_ns": 74_000_000,
+                            "p999_ns": 76_000_000,
+                            "max_ns": 78_000_000
+                        }
+                    },
+                    "telemetry": {
+                        "cpu_available": true,
+                        "cpu_saturation_ratio": 0.25,
+                        "saturated": false,
+                        "saturation_reasons": []
+                    }
+                })
+                .to_string(),
+                stderr: String::new(),
+            });
+        }
+        Ok(ExecOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn lightsail_realpath_runner_enforces_limits_writes_artifact_and_tears_down_on_error() {
+    let dir = temp_dir("realpath-runner");
+    let cfg_path = dir.join("tokio-tune.toml");
+    let bin_tar = dir.join("bin.tar");
+    fs::write(&bin_tar, b"dummy-tar-payload").unwrap();
+
+    fs::write(
+        &cfg_path,
+        r#"
+[target]
+run = "./bin/ref-server --http 10.200.2.2:8080"
+ready = { http = "http://10.200.2.2:8080/healthz" }
+[[workload]]
+name = "http"
+driver = "http1"
+target = "10.200.2.2:8080"
+path = "/echo"
+weight = 1.0
+[[scenario]]
+name = "cross_region"
+netem = { delay = "40ms", jitter = "2ms", loss = "0.02%" }
+[slo]
+p99 = "200ms"
+[lightsail]
+enabled = true
+role_arn = "arn:aws:iam::111122223333:role/tokio-tune-lightsail-runner"
+budget_usd = 10.0
+max_egress_gb = 25.0
+ttl = "4h"
+[[lightsail.topology]]
+name = "use1-hub"
+server = { region = "us-east-1", bundle = "large_3_0" }
+clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_region" }]
+"#,
+    )
+    .unwrap();
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let ls_cfg = harness.lightsail.as_ref().unwrap();
+
+    let plan_api = MockRealpathApi::new();
+    let plan = build_lightsail_plan(
+        &plan_api,
+        ls_cfg,
+        &LightsailPlanOptions {
+            run_id: "ls-42".to_owned(),
+            run_duration: Duration::from_secs(3600),
+            ..LightsailPlanOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(plan.within_budget);
+    let alloc = plan.allocation_for("use1-hub").unwrap();
+
+    let dummy_keys = || {
+        EphemeralSshKeys::from_pem_material(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest-client\n-----END OPENSSH PRIVATE KEY-----",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestClientKey test",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest-host\n-----END OPENSSH PRIVATE KEY-----",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey test",
+        )
+        .unwrap()
+    };
+
+    // 1. Exceeding the approved matrix entry budget ceiling MUST abort before CreateInstance.
+    let mut over_opts = LightsailRealpathOptions::new(
+        "ls-42",
+        "use1-hub",
+        alloc.allocated_budget_usd + 1.0,
+        alloc.max_egress_gb,
+        "203.0.113.10".parse::<IpAddr>().unwrap(),
+        bin_tar.clone(),
+    );
+    over_opts.blocks = 1;
+    over_opts.ready_poll_interval = Duration::ZERO;
+    let over_api = MockRealpathApi::new();
+    let over_err = run_lightsail_realpath_with_ssh_keys(
+        over_api,
+        MockRealpathRunner::new(false),
+        &harness,
+        &plan,
+        &over_opts,
+        dummy_keys(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(over_err, ProviderError::InvalidInput { ref field, .. } if field == "lightsail.allocated_budget_usd"),
+        "expected budget cap rejection, got {over_err:?}"
+    );
+
+    // 2. Happy path provisions instances, enforces --max-bytes, produces valid RealpathRunArtifact,
+    //    and deletes every created instance on completion.
+    let mut ok_opts = LightsailRealpathOptions::new(
+        "ls-42",
+        "use1-hub",
+        alloc.allocated_budget_usd,
+        alloc.max_egress_gb,
+        "203.0.113.10".parse::<IpAddr>().unwrap(),
+        bin_tar.clone(),
+    );
+    ok_opts.blocks = 1;
+    ok_opts.run_duration_budget = Duration::from_secs(3600);
+    ok_opts.trial_duration = Duration::from_secs(1);
+    ok_opts.trial_warmup = Duration::from_secs(0);
+    ok_opts.ready_poll_interval = Duration::ZERO;
+
+    let ok_api = MockRealpathApi::new();
+    let ok_runner = MockRealpathRunner::new(false);
+    // Use shared Arc? No, we inspect artifact directly and check error-path teardown below.
+    let artifact = run_lightsail_realpath_with_ssh_keys(
+        ok_api,
+        ok_runner,
+        &harness,
+        &plan,
+        &ok_opts,
+        dummy_keys(),
+    )
+    .unwrap();
+    assert_eq!(artifact.run_id, "ls-42");
+    assert_eq!(artifact.topology, "use1-hub");
+    assert_eq!(artifact.server_region, "us-east-1");
+    assert_eq!(artifact.probes.len(), 1);
+    assert_eq!(artifact.probes[0].to_region, "eu-west-1");
+    assert_eq!(artifact.probes[0].pmtu_bytes, Some(1500));
+    assert_eq!(artifact.blocks.len(), 1);
+    assert_eq!(artifact.blocks[0].baseline_trials.len(), 3);
+    assert_eq!(artifact.blocks[0].candidate_trials.len(), 3);
+
+    let out_file = dir.join("realpath-use1-hub.json");
+    artifact.write_to_file(&out_file).unwrap();
+    let roundtrip = RealpathRunArtifact::from_file(&out_file).unwrap();
+    assert_eq!(roundtrip, artifact);
+
+    // 3. Error path (remote loadgen fails) MUST still delete every created Lightsail instance.
+    struct TrackingApi<'a>(&'a MockRealpathApi);
+    impl LightsailApi for TrackingApi<'_> {
+        fn get_bundles(&self, r: &str) -> Result<Vec<LightsailBundle>, ProviderError> {
+            self.0.get_bundles(r)
+        }
+        fn get_regions(&self) -> Result<Vec<String>, ProviderError> {
+            self.0.get_regions()
+        }
+        fn create_instance(&self, req: &CreateInstanceRequest) -> Result<(), ProviderError> {
+            self.0.create_instance(req)
+        }
+        fn get_instance(&self, r: &str, n: &str) -> Result<LightsailInstanceInfo, ProviderError> {
+            self.0.get_instance(r, n)
+        }
+        fn get_instances(&self, r: &str) -> Result<Vec<LightsailInstanceInfo>, ProviderError> {
+            self.0.get_instances(r)
+        }
+        fn put_instance_public_ports(
+            &self,
+            r: &str,
+            n: &str,
+            p: &[LightsailPortRule],
+        ) -> Result<(), ProviderError> {
+            self.0.put_instance_public_ports(r, n, p)
+        }
+        fn delete_instance(&self, r: &str, n: &str) -> Result<(), ProviderError> {
+            self.0.delete_instance(r, n)
+        }
+        fn get_instance_metric_data(
+            &self,
+            r: &str,
+            n: &str,
+            m: &str,
+            p: u32,
+            l: u64,
+        ) -> Result<Vec<MetricDatapoint>, ProviderError> {
+            self.0.get_instance_metric_data(r, n, m, p, l)
+        }
+        fn get_caller_identity(&self) -> Result<String, ProviderError> {
+            self.0.get_caller_identity()
+        }
+    }
+    struct TrackingRunner<'a>(&'a MockRealpathRunner);
+    impl CommandRunner for TrackingRunner<'_> {
+        fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+            self.0.run(req)
+        }
+    }
+
+    let fail_api = MockRealpathApi::new();
+    let fail_runner = MockRealpathRunner::new(true);
+    let err = run_lightsail_realpath_with_ssh_keys(
+        TrackingApi(&fail_api),
+        TrackingRunner(&fail_runner),
+        &harness,
+        &plan,
+        &ok_opts,
+        dummy_keys(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ProviderError::CommandFailed { .. }),
+        "expected remote loadgen failure, got {err:?}"
+    );
+    let created = fail_api.created.lock().unwrap();
+    let deleted = fail_api.deleted.lock().unwrap();
+    assert_eq!(created.len(), 2, "server + client should have been created");
+    for inst in created.iter() {
+        assert!(
+            deleted.contains(inst),
+            "error path MUST tear down created instance {inst:?}; deleted={deleted:?}"
+        );
+    }
+    let lg_cmds = fail_runner.loadgen_cmds.lock().unwrap();
+    assert!(
+        lg_cmds.iter().any(|c| c.contains("--max-bytes")),
+        "remote loadgen invocation must enforce --max-bytes cap: {lg_cmds:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lightsail_workflow_teardown_step_continues_across_failures_and_fails_with_retry_targets() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wf_path = repo_root.join(".github/workflows/tokio-tune-lightsail.yml");
+
+    // Extract the exact `run:` script from the `Always delete Lightsail instances...` step.
+    let extract = Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import json, subprocess, sys
+wf = sys.argv[1]
+try:
+    import yaml
+    with open(wf, encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh)
+except ImportError:
+    raw = subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))", wf],
+        text=True,
+    )
+    doc = json.loads(raw)
+for step in doc["jobs"]["realpath"]["steps"]:
+    if isinstance(step, dict) and step.get("name") == "Always delete Lightsail instances for this run and topology":
+        sys.stdout.write(step["run"])
+        sys.exit(0)
+sys.exit(1)
+"#,
+        )
+        .arg(&wf_path)
+        .output()
+        .expect("extract teardown step from tokio-tune-lightsail.yml");
+    assert!(
+        extract.status.success(),
+        "failed to extract teardown script: {}",
+        String::from_utf8_lossy(&extract.stderr)
+    );
+    let teardown_script = String::from_utf8(extract.stdout).unwrap();
+
+    let dir = temp_dir("wf-teardown");
+    let fake_bin = dir.join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let log_file = dir.join("deleted.log");
+
+    // Stub `aws` CLI controlled via `STUB_MODE` env var.
+    let stub_aws = fake_bin.join("aws");
+    fs::write(
+        &stub_aws,
+        r#"#!/usr/bin/env sh
+set -eu
+shift # lightsail
+sub="$1"
+shift
+reg=""
+inst=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --region) reg="$2"; shift 2 ;;
+    --instance-name) inst="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$STUB_MODE:$sub:$reg:$inst" in
+  partial:get-regions::)
+    printf 'us-east-1\teu-west-1\tap-northeast-1\n'
+    exit 0
+    ;;
+  partial:get-instances:eu-west-1:)
+    echo "ThrottlingException: Rate exceeded" >&2
+    exit 1
+    ;;
+  partial:get-instances:us-east-1:)
+    printf 'tt-bad\ttt-good\n'
+    exit 0
+    ;;
+  partial:get-instances:ap-northeast-1:)
+    printf 'tt-ap\n'
+    exit 0
+    ;;
+  partial:delete-instance:us-east-1:tt-bad)
+    echo "OperationFailureException: busy" >&2
+    exit 1
+    ;;
+  partial:delete-instance:*:*)
+    printf '%s/%s\n' "$reg" "$inst" >> "$DELETE_LOG"
+    exit 0
+    ;;
+  regions_fail:get-regions::)
+    echo "ThrottlingException: get-regions throttled" >&2
+    exit 1
+    ;;
+  regions_fail:get-instances:us-east-1:)
+    printf 'tt-fallback-srv\n'
+    exit 0
+    ;;
+  regions_fail:get-instances:eu-west-1:)
+    printf 'tt-fallback-cli\n'
+    exit 0
+    ;;
+  regions_fail:delete-instance:*:*)
+    printf '%s/%s\n' "$reg" "$inst" >> "$DELETE_LOG"
+    exit 0
+    ;;
+  clean:get-regions::)
+    printf 'us-east-1\n'
+    exit 0
+    ;;
+  clean:get-instances:us-east-1:)
+    printf 'tt-clean\n'
+    exit 0
+    ;;
+  clean:delete-instance:us-east-1:tt-clean)
+    printf '%s/%s\n' "$reg" "$inst" >> "$DELETE_LOG"
+    exit 0
+    ;;
+  *)
+    echo "unexpected stub aws call: $STUB_MODE:$sub:$reg:$inst" >&2
+    exit 2
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub_aws, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", fake_bin.display());
+
+    // Case 1: Throttled eu-west-1 get-instances AND failed us-east-1/tt-bad delete-instance.
+    // Must STILL delete us-east-1/tt-good and ap-northeast-1/tt-ap, then exit non-zero naming both failures!
+    let _ = fs::remove_file(&log_file);
+    let res1 = Command::new("sh")
+        .arg("-c")
+        .arg(&teardown_script)
+        .current_dir(&dir)
+        .env("PATH", &test_path)
+        .env("STUB_MODE", "partial")
+        .env("DELETE_LOG", &log_file)
+        .env("RUN_ID", "ls-99")
+        .env("TOPOLOGY", "use1-hub")
+        .output()
+        .unwrap();
+    assert!(
+        !res1.status.success(),
+        "teardown step must fail when any region listing or deletion fails"
+    );
+    let stderr1 = String::from_utf8_lossy(&res1.stderr);
+    assert!(
+        stderr1.contains("region:eu-west-1"),
+        "stderr must name throttled region for retry, got:\n{stderr1}"
+    );
+    assert!(
+        stderr1.contains("instance:us-east-1/tt-bad"),
+        "stderr must name failed instance for retry, got:\n{stderr1}"
+    );
+    let deleted1 = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        deleted1.contains("us-east-1/tt-good") && deleted1.contains("ap-northeast-1/tt-ap"),
+        "teardown must continue deleting healthy instances across remaining regions; deleted:\n{deleted1}"
+    );
+
+    // Case 2: Throttled `get-regions` falls back to topology regions from `lightsail-plan.json`
+    // to sweep known regions, while still exiting non-zero so retry/janitor attention is signaled.
+    let _ = fs::remove_file(&log_file);
+    fs::write(
+        dir.join("lightsail-plan.json"),
+        serde_json::json!({
+            "topologies": [{
+                "topology_name": "use1-hub",
+                "server_region": "us-east-1",
+                "nodes": [
+                    {"region": "us-east-1"},
+                    {"region": "eu-west-1"}
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let res2 = Command::new("sh")
+        .arg("-c")
+        .arg(&teardown_script)
+        .current_dir(&dir)
+        .env("PATH", &test_path)
+        .env("STUB_MODE", "regions_fail")
+        .env("DELETE_LOG", &log_file)
+        .env("RUN_ID", "ls-99")
+        .env("TOPOLOGY", "use1-hub")
+        .output()
+        .unwrap();
+    assert!(
+        !res2.status.success(),
+        "teardown step must fail when get-regions fails"
+    );
+    let stderr2 = String::from_utf8_lossy(&res2.stderr);
+    assert!(
+        stderr2.contains("region-discovery:get-regions"),
+        "stderr must report get-regions failure, got:\n{stderr2}"
+    );
+    let deleted2 = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        deleted2.contains("us-east-1/tt-fallback-srv")
+            && deleted2.contains("eu-west-1/tt-fallback-cli"),
+        "teardown must sweep fallback plan regions even when get-regions fails; deleted:\n{deleted2}"
+    );
+
+    // Case 3: Clean sweep exits 0.
+    let _ = fs::remove_file(&log_file);
+    let res3 = Command::new("sh")
+        .arg("-c")
+        .arg(&teardown_script)
+        .current_dir(&dir)
+        .env("PATH", &test_path)
+        .env("STUB_MODE", "clean")
+        .env("DELETE_LOG", &log_file)
+        .env("RUN_ID", "ls-99")
+        .env("TOPOLOGY", "use1-hub")
+        .output()
+        .unwrap();
+    assert!(
+        res3.status.success(),
+        "clean teardown must succeed; stderr:\n{}",
+        String::from_utf8_lossy(&res3.stderr)
+    );
+    let deleted3 = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(deleted3.contains("us-east-1/tt-clean"));
 
     let _ = fs::remove_dir_all(&dir);
 }

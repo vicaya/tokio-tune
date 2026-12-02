@@ -103,6 +103,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       run_id: ${{ steps.plan.outputs.run_id }}
       service: ${{ steps.plan.outputs.service }}
+      duration_secs: ${{ steps.plan.outputs.duration_secs }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -155,6 +156,7 @@ jobs:
             --skip-over-budget >> "$GITHUB_OUTPUT"
           printf 'run_id=%s\n' "$RUN_ID" >> "$GITHUB_OUTPUT"
           printf 'service=%s\n' "$SERVICE" >> "$GITHUB_OUTPUT"
+          printf 'duration_secs=%s\n' "$DURATION_SECS" >> "$GITHUB_OUTPUT"
 
       - name: Upload lightsail-plan.json
         uses: actions/upload-artifact@v7
@@ -210,20 +212,60 @@ jobs:
         env:
           SERVICE: ${{ needs.lightsail-plan.outputs.service }}
           RUN_ID: ${{ needs.lightsail-plan.outputs.run_id }}
+          DURATION_SECS: ${{ needs.lightsail-plan.outputs.duration_secs }}
           TOPOLOGY: ${{ matrix.entry.topology }}
           ALLOCATED_BUDGET_USD: ${{ matrix.entry.allocated_budget_usd }}
           MAX_EGRESS_GB: ${{ matrix.entry.max_egress_gb }}
         run: |
           set -eu
+          if ! printf '%s' "$SERVICE" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+            echo "invalid service identifier: $SERVICE" >&2
+            exit 1
+          fi
           if ! printf '%s' "$TOPOLOGY" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
             echo "invalid topology identifier: $TOPOLOGY" >&2
             exit 1
           fi
-          echo "Validated topology=${TOPOLOGY} budget_cap=\$${ALLOCATED_BUDGET_USD} egress_cap=${MAX_EGRESS_GB}GB run_id=${RUN_ID}"
+          CONFIG="tuning/${SERVICE}/tokio-tune.toml"
+          if [ ! -f "$CONFIG" ]; then
+            echo "missing config: $CONFIG" >&2
+            exit 1
+          fi
+          if [ ! -f lightsail-plan.json ]; then
+            echo "missing lightsail-plan.json" >&2
+            exit 1
+          fi
+          if [ ! -f bin.tar ]; then
+            echo "missing bin.tar" >&2
+            exit 1
+          fi
+          RUNNER_IP=$(curl -fsS --max-time 15 https://checkip.amazonaws.com | tr -d '[:space:]')
+          if [ -z "$RUNNER_IP" ]; then
+            echo "failed to determine runner egress IP for Lightsail SSH scoping" >&2
+            exit 1
+          fi
           mkdir -p realpath-out
-          # Re-verify plan allocation manifest before provisioning.
-          test -f lightsail-plan.json
-          test -f "tuning/${SERVICE}/tokio-tune.toml"
+          OUT_FILE="realpath-out/realpath-${TOPOLOGY}.json"
+          set -- \
+            --config "$CONFIG" \
+            --plan lightsail-plan.json \
+            --topology "$TOPOLOGY" \
+            --run-id "$RUN_ID" \
+            --allocated-budget-usd "$ALLOCATED_BUDGET_USD" \
+            --max-egress-gb "$MAX_EGRESS_GB" \
+            --duration-secs "${DURATION_SECS:-5400}" \
+            --runner-ip "$RUNNER_IP" \
+            --bin-tar bin.tar \
+            --out "$OUT_FILE"
+          PROFILE="tuning/${SERVICE}/profile.toml"
+          if [ -f "$PROFILE" ]; then
+            set -- "$@" --profile "$PROFILE"
+          fi
+          ./bin/cargo-tokio-tune lightsail-realpath "$@"
+          if [ ! -s "$OUT_FILE" ]; then
+            echo "real-path confirmation did not produce a non-empty result file: $OUT_FILE" >&2
+            exit 1
+          fi
 
       - name: Always delete Lightsail instances for this run and topology
         if: always()
@@ -232,29 +274,82 @@ jobs:
           TOPOLOGY: ${{ matrix.entry.topology }}
         run: |
           set -eu
-          # Always delete, never stop (§10.4). Scan all Lightsail regions for
+          # Always delete, never stop (§10.4). Scan Lightsail regions for
           # instances carrying tokio-tune=true, run_id=$RUN_ID, topology=$TOPOLOGY.
-          REGIONS=$(aws lightsail get-regions --query 'regions[].name' --output text --no-cli-pager || true)
+          # Never suppress AWS CLI failures: continue across remaining regions
+          # and instances, then fail with every region/instance needing a retry.
+          FAILURES=""
+          REGIONS=""
+          if ! REGIONS=$(aws lightsail get-regions --query 'regions[].name' --output text --no-cli-pager); then
+            echo "error: aws lightsail get-regions failed" >&2
+            FAILURES="${FAILURES}
+          region-discovery:get-regions"
+            if [ -f lightsail-plan.json ]; then
+              if FALLBACK_REGIONS=$(python3 - "$TOPOLOGY" lightsail-plan.json <<'PY'
+          import json, sys
+          topo, path = sys.argv[1], sys.argv[2]
+          with open(path, encoding="utf-8") as fh:
+              plan = json.load(fh)
+          regs = []
+          for t in plan.get("topologies", []):
+              if t.get("topology_name") == topo:
+                  if t.get("server_region"):
+                      regs.append(t["server_region"])
+                  for n in t.get("nodes", []):
+                      if n.get("region"):
+                          regs.append(n["region"])
+          print("\n".join(sorted(set(regs))))
+          PY
+              ); then
+                REGIONS="$FALLBACK_REGIONS"
+              else
+                echo "error: failed to read fallback regions from lightsail-plan.json" >&2
+                FAILURES="${FAILURES}
+          region-discovery:lightsail-plan.json"
+              fi
+            fi
+          fi
+          if [ -z "$REGIONS" ]; then
+            echo "error: no Lightsail regions available for teardown scan" >&2
+            FAILURES="${FAILURES}
+          region-discovery:empty-regions"
+          fi
           for reg in $REGIONS; do
-            NAMES=$(aws lightsail get-instances --region "$reg" \
+            NAMES=""
+            if ! NAMES=$(aws lightsail get-instances --region "$reg" \
               --query "instances[?tags[?key=='tokio-tune' && value=='true'] && tags[?key=='run_id' && value=='${RUN_ID}'] && tags[?key=='topology' && value=='${TOPOLOGY}']].name" \
-              --output text --no-cli-pager || true)
+              --output text --no-cli-pager); then
+              echo "error: failed to list Lightsail instances in region ${reg}" >&2
+              FAILURES="${FAILURES}
+          region:${reg}"
+              continue
+            fi
             for name in $NAMES; do
-              aws lightsail delete-instance \
+              if [ -z "$name" ] || [ "$name" = "None" ]; then
+                continue
+              fi
+              if ! aws lightsail delete-instance \
                 --region "$reg" \
                 --instance-name "$name" \
                 --force-delete-add-ons \
-                --no-cli-pager || true
+                --no-cli-pager; then
+                echo "error: failed to delete Lightsail instance ${reg}/${name}" >&2
+                FAILURES="${FAILURES}
+          instance:${reg}/${name}"
+              fi
             done
           done
+          if [ -n "$FAILURES" ]; then
+            echo "Lightsail teardown incomplete; retry required for:${FAILURES}" >&2
+            exit 1
+          fi
 
       - name: Upload real-path artifact
-        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: realpath-${{ matrix.entry.topology }}
-          path: realpath-out/
-          if-no-files-found: ignore
+          path: realpath-out/realpath-${{ matrix.entry.topology }}.json
+          if-no-files-found: error
           retention-days: 7
 
   calibrate:
@@ -289,16 +384,16 @@ jobs:
         run: |
           set -eu
           CONFIG="tuning/${SERVICE}/tokio-tune.toml"
-          if find realpath-artifacts -maxdepth 2 -name 'realpath-*.json' | grep -q .; then
-            ./bin/cargo-tokio-tune calibrate \
-              --config "$CONFIG" \
-              --realpath-dir realpath-artifacts \
-              --out calibration.json \
-              --diff-out calibration.diff \
-              --write-config calibrated-tokio-tune.toml
-          else
-            echo "No realpath-*.json files produced; skipping calibration."
+          if ! find realpath-artifacts -maxdepth 2 -name 'realpath-*.json' | grep -q .; then
+            echo "error: realpath job succeeded but produced no realpath-*.json artifacts" >&2
+            exit 1
           fi
+          ./bin/cargo-tokio-tune calibrate \
+            --config "$CONFIG" \
+            --realpath-dir realpath-artifacts \
+            --out calibration.json \
+            --diff-out calibration.diff \
+            --write-config calibrated-tokio-tune.toml
 
       - name: Upload calibration artifacts
         uses: actions/upload-artifact@v7
@@ -308,7 +403,7 @@ jobs:
             calibration.json
             calibration.diff
             calibrated-tokio-tune.toml
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
   emit:
