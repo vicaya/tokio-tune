@@ -698,7 +698,7 @@ fn static_security_check_confirms_zero_pull_request_triggers_on_prod_confirm_wor
     fs::write(
         &bad_std_runner,
         prod_raw.replacen(
-            "runs-on: ${{ fromJson(needs.build.outputs.confirm_runner_labels) }}",
+            "runs-on: ${{ fromJson(needs.resolve-runner.outputs.confirm_runner_labels) }}",
             "runs-on: ubuntu-24.04",
             1,
         ),
@@ -735,6 +735,51 @@ fn static_security_check_confirms_zero_pull_request_triggers_on_prod_confirm_wor
         "checker must reject missing --ca-cert in prod-confirm confirm step"
     );
 
+    // F. Hard-coding `prod-confirm-bin-X64` in `confirm` -> MUST FAIL (breaks ARM64 larger runners)!
+    let bad_x64_only = dir.join("bad-prod-x64-only.yml");
+    fs::write(
+        &bad_x64_only,
+        prod_raw.replace(
+            "name: prod-confirm-bin-${{ runner.arch }}",
+            "name: prod-confirm-bin-X64",
+        ),
+    )
+    .unwrap();
+    assert!(
+        !Command::new("sh")
+            .arg(&script)
+            .arg(&bad_x64_only)
+            .arg(&pr_wf)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "checker must reject hard-coding prod-confirm-bin-X64 instead of runner.arch"
+    );
+
+    // G. Dropping `ubuntu-24.04-arm` from `build` matrix -> MUST FAIL!
+    let bad_no_arm = dir.join("bad-prod-no-arm.yml");
+    fs::write(
+        &bad_no_arm,
+        prod_raw.replacen(
+            "runner: [ubuntu-24.04, ubuntu-24.04-arm]",
+            "runner: [ubuntu-24.04]",
+            1,
+        ),
+    )
+    .unwrap();
+    assert!(
+        !Command::new("sh")
+            .arg(&script)
+            .arg(&bad_no_arm)
+            .arg(&pr_wf)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "checker must reject omitting ubuntu-24.04-arm from build matrix"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -760,7 +805,7 @@ except ImportError:
         text=True,
     )
     doc = json.loads(raw)
-for step in doc["jobs"]["build"]["steps"]:
+for step in doc["jobs"]["resolve-runner"]["steps"]:
     if isinstance(step, dict) and step.get("name") == "Resolve production confirmation runner":
         sys.stdout.write(step["run"])
         sys.exit(0)

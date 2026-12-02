@@ -31,8 +31,10 @@ default-branch-only workflow** (`.github/workflows/tokio-tune-prod-confirm.yml`)
   - **Deployment branches:** default branch only (e.g. `main`).
   - **Required reviewers:** explicit maintainer approval before any job is
     dispatched to production-shaped runners.
-- The `build` job runs on an **ephemeral GitHub-hosted runner** (`ubuntu-24.04`)
-  so the self-hosted confirmation host only executes pre-built default-branch
+- The `build` job runs on **ephemeral GitHub-hosted Linux X64 and ARM64
+  runners** (`ubuntu-24.04`, `ubuntu-24.04-arm`), uploading
+  `prod-confirm-bin-${{ runner.arch }}` so both x86-64 and ARM64
+  production-shaped confirmation hosts execute pre-built native default-branch
   binaries from `bin.tar`.
 - For `runner_tier: larger-hosted` (and weekly `schedule` runs), configure the
   repository variable **`PROD_CONFIRM_LARGER_RUNNER_LABEL`** (for example,

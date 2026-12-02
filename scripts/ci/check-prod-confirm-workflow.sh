@@ -85,7 +85,7 @@ if not isinstance(jobs, dict) or not jobs:
     errors.append(f"{prod_path}: missing jobs")
     jobs = {}
 
-for req_job in ("build", "confirm", "emit"):
+for req_job in ("resolve-runner", "build", "confirm", "emit"):
     if req_job not in jobs:
         errors.append(f"{prod_path}: missing required job `{req_job}`")
 
@@ -99,15 +99,36 @@ for jname, job in jobs.items():
     tmo = job.get("timeout-minutes")
     if not isinstance(tmo, int) or tmo <= 0:
         errors.append(f"{prod_path}: job `{jname}` must set positive `timeout-minutes`")
+    if jname == "resolve-runner":
+        if "self-hosted" in json.dumps(job.get("runs-on") or "").lower():
+            errors.append(
+                f"{prod_path}: `resolve-runner` job must run on ephemeral GitHub-hosted runner, not self-hosted"
+            )
+        resolve_text = json.dumps(job)
+        if "PROD_CONFIRM_LARGER_RUNNER_LABEL" not in resolve_text:
+            errors.append(
+                f"{prod_path}: `resolve-runner` job must resolve larger-hosted runners via `PROD_CONFIRM_LARGER_RUNNER_LABEL`"
+            )
     if jname == "build":
         if "self-hosted" in json.dumps(job.get("runs-on") or "").lower():
             errors.append(
                 f"{prod_path}: `build` job should run on ephemeral GitHub-hosted runner, not self-hosted"
             )
-        build_text = json.dumps(job)
-        if "PROD_CONFIRM_LARGER_RUNNER_LABEL" not in build_text:
+        strat = job.get("strategy")
+        matrix = strat.get("matrix") if isinstance(strat, dict) else None
+        runners = matrix.get("runner") if isinstance(matrix, dict) else None
+        if not (isinstance(runners, list) and "ubuntu-24.04" in runners and "ubuntu-24.04-arm" in runners):
             errors.append(
-                f"{prod_path}: `build` job must resolve larger-hosted runners via `PROD_CONFIRM_LARGER_RUNNER_LABEL`"
+                f"{prod_path}: `build` job must build both X64 (`ubuntu-24.04`) and ARM64 (`ubuntu-24.04-arm`) release artifacts"
+            )
+        if any("self-hosted" in str(r).lower() for r in (runners or [])):
+            errors.append(
+                f"{prod_path}: `build` job matrix must NEVER include self-hosted runners"
+            )
+        build_text = json.dumps(job)
+        if "prod-confirm-bin-${{ runner.arch }}" not in build_text:
+            errors.append(
+                f"{prod_path}: `build` job must upload architecture-keyed `prod-confirm-bin-${{{{ runner.arch }}}}`"
             )
     if jname == "confirm":
         if job.get("environment") != "prod-confirm":
@@ -121,6 +142,14 @@ for jname, job in jobs.items():
                     f"{prod_path}: `confirm` job `runs-on` must NEVER fall back to standard runner `{std_runner}`"
                 )
         confirm_text = json.dumps(job.get("steps") or [])
+        if "prod-confirm-bin-${{ runner.arch }}" not in confirm_text:
+            errors.append(
+                f"{prod_path}: `confirm` job must download host-matching `prod-confirm-bin-${{{{ runner.arch }}}}` instead of hard-coding X64"
+            )
+        if "prod-confirm-bin-X64" in confirm_text:
+            errors.append(
+                f"{prod_path}: `confirm` job must not hard-code `prod-confirm-bin-X64` (breaks ARM64 larger runners)"
+            )
         if "--ca-cert ./.tokio-tune-work/ca.pem" not in confirm_text:
             errors.append(
                 f"{prod_path}: `confirm` job must pass `--ca-cert ./.tokio-tune-work/ca.pem` so Quinn workloads can verify the generated CA"

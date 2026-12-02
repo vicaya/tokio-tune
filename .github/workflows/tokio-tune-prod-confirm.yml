@@ -53,13 +53,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: Build generic binaries for production confirmation
+  resolve-runner:
+    name: Resolve production confirmation runner
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    # Build on an ephemeral GitHub-hosted runner so the persistent self-hosted
-    # confirmation host only ever executes default-branch artifacts built cleanly.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 5
     outputs:
       confirm_runner_labels: ${{ steps.runner.outputs.confirm_runner_labels }}
       plan_runner_label: ${{ steps.runner.outputs.plan_runner_label }}
@@ -109,6 +107,20 @@ jobs:
           printf 'confirm_runner_labels=%s\n' "$LABELS_JSON" >> "$GITHUB_OUTPUT"
           printf 'plan_runner_label=%s\n' "$PLAN_RUNNER" >> "$GITHUB_OUTPUT"
 
+  build:
+    name: Build generic binaries (${{ matrix.runner }})
+    needs: resolve-runner
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # Build on ephemeral GitHub-hosted Linux X64 and ARM64 runners so both
+    # x86-64 and ARM64 production-shaped confirmation hosts execute native
+    # default-branch artifacts built cleanly without compiling on prod runners.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -146,28 +158,45 @@ jobs:
       - name: Upload bin tarball
         uses: actions/upload-artifact@v7
         with:
-          name: prod-confirm-bin-X64
+          name: prod-confirm-bin-${{ runner.arch }}
           path: bin.tar
           if-no-files-found: error
           retention-days: 1
 
   confirm:
     name: Confirm topology on production-shaped host
-    needs: build
+    needs: [resolve-runner, build]
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     # Protected environment restricted strictly to the default branch with
     # required human reviewers before executing on prod-shaped hardware (§9.5).
     environment: prod-confirm
-    runs-on: ${{ fromJson(needs.build.outputs.confirm_runner_labels) }}
+    runs-on: ${{ fromJson(needs.resolve-runner.outputs.confirm_runner_labels) }}
     timeout-minutes: 120
     steps:
+      - name: Verify confirmation runner OS and architecture
+        env:
+          RUNNER_ARCH_TOKEN: ${{ runner.arch }}
+        run: |
+          set -eu
+          if [ "$(uname -s)" != "Linux" ]; then
+            echo "error: production confirmation requires a Linux host, got $(uname -s)" >&2
+            exit 1
+          fi
+          case "$RUNNER_ARCH_TOKEN" in
+            X64|ARM64) ;;
+            *)
+              echo "error: unsupported confirmation runner architecture '$RUNNER_ARCH_TOKEN' (expected Linux X64 or ARM64)" >&2
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
         with:
-          name: prod-confirm-bin-X64
+          name: prod-confirm-bin-${{ runner.arch }}
 
       - name: Extract bin.tar
         run: tar --no-same-owner -xf bin.tar
@@ -191,7 +220,7 @@ jobs:
           INPUT_SERVICE: ${{ inputs.service }}
           INPUT_DURATION: ${{ inputs.duration }}
           INPUT_REPLICATES: ${{ inputs.replicates }}
-          PLAN_RUNNER_LABEL: ${{ needs.build.outputs.plan_runner_label }}
+          PLAN_RUNNER_LABEL: ${{ needs.resolve-runner.outputs.plan_runner_label }}
           RUNNER_ARCH_TOKEN: ${{ runner.arch }}
           RUN_ID: prod-${{ github.run_id }}
         run: |
@@ -289,7 +318,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: prod-confirm-bin-X64
+          name: prod-confirm-bin-${{ runner.arch }}
 
       - uses: actions/download-artifact@v8
         with:
