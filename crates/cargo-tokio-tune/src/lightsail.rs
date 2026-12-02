@@ -31,7 +31,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -3485,6 +3485,11 @@ pub fn run_lightsail_janitor<A: LightsailApi + ?Sized>(
 /// Default remote staging directory used on ephemeral Lightsail nodes.
 pub const DEFAULT_REMOTE_REALPATH_WORK_DIR: &str = "/tmp/tokio-tune-realpath";
 
+/// Default wall-clock duration reserved at the end of `run_duration_budget`
+/// strictly for `DeleteInstance` teardown so a running job always stops work
+/// before reaching its priced duration limit (`docs/design.md` §10.4, §10.7).
+pub const DEFAULT_REALPATH_CLEANUP_RESERVE: Duration = Duration::from_secs(120);
+
 /// Configuration for executing one matrix job's Lightsail real-path
 /// confirmation (`cargo tokio-tune lightsail-realpath`, §10.6–§10.7).
 #[derive(Debug, Clone)]
@@ -3501,12 +3506,16 @@ pub struct LightsailRealpathOptions {
     pub runner_egress_ip: IpAddr,
     /// Local path to `bin.tar` containing `bin/ref-server`, `bin/cargo-tokio-tune`, `bin/tokio-tune-loadgen`.
     pub bin_tar: PathBuf,
-    /// Optional candidate `profile.toml` evaluated against un-tuned baseline defaults.
+    /// Required committed candidate `profile.toml` evaluated against un-tuned baseline defaults.
     pub profile_path: Option<PathBuf>,
     /// Candidate identifier stamped on executed [`crate::realpath::RealpathBlockRecord`] entries.
     pub candidate_id: String,
-    /// Active run duration budget matching `lightsail-plan --duration-secs` for live re-estimation.
+    /// Active run duration budget matching `lightsail-plan --duration-secs` for
+    /// both live re-estimation and enforced elapsed-time cutoff.
     pub run_duration_budget: Duration,
+    /// Wall-clock margin reserved inside `run_duration_budget` strictly for
+    /// `DeleteInstance` cleanup (`run_duration_budget` must strictly exceed this).
+    pub cleanup_reserve: Duration,
     /// Per-regime measurement duration for each A/B half.
     pub trial_duration: Duration,
     /// Per-regime warmup duration excluded from latency/goodput stats.
@@ -3556,6 +3565,7 @@ impl LightsailRealpathOptions {
             profile_path: None,
             candidate_id: "committed-profile".to_owned(),
             run_duration_budget: Duration::from_secs(5400),
+            cleanup_reserve: DEFAULT_REALPATH_CLEANUP_RESERVE,
             trial_duration: Duration::from_secs(10),
             trial_warmup: Duration::from_secs(2),
             offered_rps: 500.0,
@@ -3658,6 +3668,28 @@ impl LightsailRealpathOptions {
                 format!("invalid remote_work_dir `{}`", self.remote_work_dir),
             ));
         }
+        if self.run_duration_budget.is_zero() {
+            return Err(ls_invalid(
+                "lightsail.run_duration_budget",
+                "run_duration_budget must be > 0",
+            ));
+        }
+        if self.cleanup_reserve.is_zero() {
+            return Err(ls_invalid(
+                "lightsail.cleanup_reserve",
+                "cleanup_reserve must be > 0 to reserve time for DeleteInstance teardown",
+            ));
+        }
+        if self.run_duration_budget <= self.cleanup_reserve {
+            return Err(ls_invalid(
+                "lightsail.run_duration_budget",
+                format!(
+                    "run_duration_budget ({}s) must strictly exceed cleanup_reserve ({}s) so work stops before teardown",
+                    self.run_duration_budget.as_secs(),
+                    self.cleanup_reserve.as_secs()
+                ),
+            ));
+        }
         let _ = ip_to_strict_host_cidr(self.runner_egress_ip)?;
         if !self.bin_tar.is_file() {
             return Err(ls_invalid(
@@ -3668,27 +3700,78 @@ impl LightsailRealpathOptions {
                 ),
             ));
         }
-        if let Some(ref prof_path) = self.profile_path {
-            tokio_tune::Profile::from_file(prof_path).map_err(|e| {
-                ls_invalid(
-                    "lightsail.profile",
-                    format!(
-                        "failed to load candidate profile {}: {e}",
-                        prof_path.display()
-                    ),
-                )
-            })?;
-        }
+        let Some(ref prof_path) = self.profile_path else {
+            return Err(ls_invalid(
+                "lightsail.profile",
+                "real-path A/B confirmation requires a committed candidate profile (--profile); refusing to provision a baseline-vs-baseline run",
+            ));
+        };
+        tokio_tune::Profile::from_file(prof_path).map_err(|e| {
+            ls_invalid(
+                "lightsail.profile",
+                format!(
+                    "failed to load candidate profile {}: {e}",
+                    prof_path.display()
+                ),
+            )
+        })?;
         Ok(alloc)
+    }
+}
+
+/// Elapsed-time budget tracker reserving `cleanup_reserve` at the end of
+/// `total_budget` so Lightsail instances are torn down before the priced
+/// duration limit expires.
+struct RealpathDeadline<C: Fn() -> Duration> {
+    total_budget: Duration,
+    cleanup_reserve: Duration,
+    work_budget: Duration,
+    now_elapsed: C,
+}
+
+impl<C: Fn() -> Duration> RealpathDeadline<C> {
+    fn new(total_budget: Duration, cleanup_reserve: Duration, now_elapsed: C) -> Self {
+        let work_budget = total_budget.saturating_sub(cleanup_reserve);
+        Self {
+            total_budget,
+            cleanup_reserve,
+            work_budget,
+            now_elapsed,
+        }
+    }
+
+    fn remaining_or_timeout(
+        &self,
+        stage: &str,
+        min_required: Duration,
+    ) -> Result<Duration, ProviderError> {
+        let elapsed = (self.now_elapsed)();
+        let remaining = self.work_budget.saturating_sub(elapsed);
+        if elapsed >= self.work_budget || remaining < min_required {
+            return Err(ProviderError::Timeout {
+                command: format!(
+                    "lightsail real-path duration budget ({}s total, {}s reserved for cleanup, {}s work cutoff) exhausted before {stage} (elapsed {}s, remaining {}s, need {}s)",
+                    self.total_budget.as_secs(),
+                    self.cleanup_reserve.as_secs(),
+                    self.work_budget.as_secs(),
+                    elapsed.as_secs(),
+                    remaining.as_secs(),
+                    min_required.as_secs()
+                ),
+                timeout: self.work_budget,
+            });
+        }
+        Ok(remaining)
     }
 }
 
 /// Execute full AWS Lightsail real-path confirmation for one topology matrix
 /// entry (`docs/design.md` §10.6–§10.7), generating ephemeral SSH keys,
-/// enforcing per-job budget and egress caps before provisioning, probing each
-/// client path, executing interleaved A/B blocks with burst-credit / steal /
-/// sidecar-ping guards, and unconditionally calling `DeleteInstance` teardown
-/// on both success and failure.
+/// enforcing per-job budget, egress caps, and elapsed-time cutoff (reserving
+/// cleanup time) before and during execution, probing each client path,
+/// executing interleaved A/B blocks with burst-credit / steal / sidecar-ping
+/// guards, and unconditionally calling `DeleteInstance` teardown on both
+/// success and failure.
 pub fn run_lightsail_realpath_confirmation<A: LightsailApi, R: CommandRunner>(
     api: A,
     runner: R,
@@ -3710,6 +3793,34 @@ pub fn run_lightsail_realpath_with_ssh_keys<A: LightsailApi, R: CommandRunner>(
     plan: &LightsailPlanManifest,
     opts: &LightsailRealpathOptions,
     ssh_keys: EphemeralSshKeys,
+) -> Result<RealpathRunArtifact, ProviderError> {
+    let started = Instant::now();
+    run_lightsail_realpath_with_ssh_keys_and_clock(
+        api,
+        runner,
+        harness,
+        plan,
+        opts,
+        ssh_keys,
+        move || started.elapsed(),
+    )
+}
+
+/// Fully deterministic twin of [`run_lightsail_realpath_with_ssh_keys`]
+/// accepting a monotonic elapsed-time clock closure so tests can verify
+/// duration-budget cutoff and cleanup-reserve enforcement offline.
+pub fn run_lightsail_realpath_with_ssh_keys_and_clock<
+    A: LightsailApi,
+    R: CommandRunner,
+    C: Fn() -> Duration,
+>(
+    api: A,
+    runner: R,
+    harness: &HarnessConfig,
+    plan: &LightsailPlanManifest,
+    opts: &LightsailRealpathOptions,
+    ssh_keys: EphemeralSshKeys,
+    now_elapsed: C,
 ) -> Result<RealpathRunArtifact, ProviderError> {
     let alloc = opts.validate_against_plan(plan)?;
     let mut cfg = LightsailProviderConfig::from_harness(
@@ -3735,6 +3846,9 @@ pub fn run_lightsail_realpath_with_ssh_keys<A: LightsailApi, R: CommandRunner>(
     let topo_spec = TopologySpec::new(&opts.run_id, vec![0], vec![1], scenario);
 
     let live_est = provider.reestimate_live(opts.run_duration_budget)?;
+    let deadline =
+        RealpathDeadline::new(opts.run_duration_budget, opts.cleanup_reserve, now_elapsed);
+    let _ = deadline.remaining_or_timeout("provision", Duration::from_secs(1))?;
     let nodes = provider.provision(&topo_spec)?;
 
     let body_res: Result<RealpathRunArtifact, ProviderError> =
@@ -3745,6 +3859,7 @@ pub fn run_lightsail_realpath_with_ssh_keys<A: LightsailApi, R: CommandRunner>(
             &nodes,
             opts,
             live_est.expected_compute_usd + live_est.egress_usd,
+            &deadline,
         );
     let teardown_res = provider.teardown(&opts.run_id);
 
@@ -3758,39 +3873,49 @@ pub fn run_lightsail_realpath_with_ssh_keys<A: LightsailApi, R: CommandRunner>(
     }
 }
 
-fn execute_provisioned_lightsail_realpath<A: LightsailApi, R: CommandRunner>(
+fn execute_provisioned_lightsail_realpath<
+    A: LightsailApi,
+    R: CommandRunner,
+    C: Fn() -> Duration,
+>(
     provider: &LightsailProvider<A, R>,
     harness: &HarnessConfig,
     ls_topo: &LightsailTopology,
     nodes: &ProvisionedNodes,
     opts: &LightsailRealpathOptions,
     estimated_cost_usd: f64,
+    deadline: &RealpathDeadline<C>,
 ) -> Result<RealpathRunArtifact, ProviderError> {
     let work_dir = opts.remote_work_dir.trim_end_matches('/');
 
     // 1. Deploy bin.tar to hub server and every client node.
+    let _ = deadline.remaining_or_timeout("deploy server bin.tar", Duration::from_secs(1))?;
     provider.push_and_extract_bin_tar(&nodes.server, &opts.bin_tar, work_dir)?;
     for client in &nodes.clients {
+        let _ = deadline.remaining_or_timeout("deploy client bin.tar", Duration::from_secs(1))?;
         provider.push_and_extract_bin_tar(client, &opts.bin_tar, work_dir)?;
     }
 
-    // 2. Push candidate profile to the server if supplied.
-    let remote_profile_path = if let Some(ref local_prof) = opts.profile_path {
-        let remote = format!("{work_dir}/candidate-profile.toml");
-        provider.push(
-            &nodes.server,
-            &[FileTransfer {
-                local_path: local_prof.clone(),
-                remote_path: PathBuf::from(&remote),
-                executable: false,
-            }],
-        )?;
-        Some(remote)
-    } else {
-        None
-    };
+    // 2. Push required candidate profile to the server (validated pre-provision).
+    let local_prof = opts.profile_path.as_ref().ok_or_else(|| {
+        ls_invalid(
+            "lightsail.profile",
+            "real-path A/B confirmation requires a committed candidate profile",
+        )
+    })?;
+    let _ = deadline.remaining_or_timeout("push candidate profile", Duration::from_secs(1))?;
+    let remote_profile_path = format!("{work_dir}/candidate-profile.toml");
+    provider.push(
+        &nodes.server,
+        &[FileTransfer {
+            local_path: local_prof.clone(),
+            remote_path: PathBuf::from(&remote_profile_path),
+            executable: false,
+        }],
+    )?;
 
     // 3. Collect server host fingerprint once for stamped TrialRecords.
+    let _ = deadline.remaining_or_timeout("collect server fingerprint", Duration::from_secs(1))?;
     let server_fp = provider.fingerprint(&nodes.server)?;
     let host_class = server_fp.class_id();
 
@@ -3850,6 +3975,10 @@ fn execute_provisioned_lightsail_realpath<A: LightsailApi, R: CommandRunner>(
             .cloned()
             .unwrap_or_else(|| nodes.server.address.clone());
 
+        let _ = deadline.remaining_or_timeout(
+            &format!("path probe ({client_region})"),
+            Duration::from_secs(1),
+        )?;
         let probe_opts = PathProbeOptions {
             topology: opts.topology.clone(),
             from_region: server_region.clone(),
@@ -3872,7 +4001,12 @@ fn execute_provisioned_lightsail_realpath<A: LightsailApi, R: CommandRunner>(
             &probe,
             opts.blocks,
             &opts.block_thresholds,
-            |block_index, _attempt, order| {
+            |block_index, attempt, order| {
+                let min_regime = opts.trial_duration + opts.trial_warmup;
+                let _ = deadline.remaining_or_timeout(
+                    &format!("block {block_index} attempt {attempt} ({client_region})"),
+                    min_regime,
+                )?;
                 let srv_stat_before = read_remote_proc_stat(provider, &nodes.server);
                 let cli_stat_before = read_remote_proc_stat(provider, client);
 
@@ -3891,7 +4025,7 @@ fn execute_provisioned_lightsail_realpath<A: LightsailApi, R: CommandRunner>(
                     &nodes.server,
                     client,
                     work_dir,
-                    remote_profile_path.as_deref(),
+                    Some(remote_profile_path.as_str()),
                     &target_server_ip,
                     &server_fp,
                     &host_class,
@@ -3907,6 +4041,11 @@ fn execute_provisioned_lightsail_realpath<A: LightsailApi, R: CommandRunner>(
                     opts.trial_duration,
                     opts.trial_warmup,
                     per_half_bytes,
+                    deadline,
+                )?;
+                let _ = deadline.remaining_or_timeout(
+                    &format!("block {block_index} second half ({client_region})"),
+                    min_regime,
                 )?;
                 let (second_trials, second_ping) = run_lightsail_half(
                     provider,
@@ -3914,7 +4053,7 @@ fn execute_provisioned_lightsail_realpath<A: LightsailApi, R: CommandRunner>(
                     &nodes.server,
                     client,
                     work_dir,
-                    remote_profile_path.as_deref(),
+                    Some(remote_profile_path.as_str()),
                     &target_server_ip,
                     &server_fp,
                     &host_class,
@@ -3930,6 +4069,7 @@ fn execute_provisioned_lightsail_realpath<A: LightsailApi, R: CommandRunner>(
                     opts.trial_duration,
                     opts.trial_warmup,
                     per_half_bytes,
+                    deadline,
                 )?;
 
                 let (baseline_trials, candidate_trials, sidecar_ping_a, sidecar_ping_b) =
@@ -4020,8 +4160,46 @@ fn execute_provisioned_lightsail_realpath<A: LightsailApi, R: CommandRunner>(
     })
 }
 
+/// Build a POSIX `sh -eu` script that launches all mixed-workload
+/// `tokio-tune-loadgen` processes concurrently on the remote client host so
+/// their measurement windows overlap, waits for every child PID, and prints a
+/// JSON array of [`LoadgenSummaryReport`] objects in workload order.
+#[must_use]
+pub fn build_concurrent_loadgen_script(lg_bin: &str, workload_arg_lists: &[Vec<String>]) -> String {
+    let mut script = String::from("set -eu\nd=$(mktemp -d)\ntrap 'rm -rf \"$d\"' EXIT\n");
+    let quoted_bin = posix_quote(lg_bin);
+    for (idx, args) in workload_arg_lists.iter().enumerate() {
+        let mut cmd_tokens = Vec::with_capacity(args.len() + 1);
+        cmd_tokens.push(quoted_bin.clone());
+        for a in args {
+            cmd_tokens.push(posix_quote(a));
+        }
+        let _ = writeln!(
+            script,
+            "{} > \"$d/out_{idx}.json\" 2> \"$d/err_{idx}.log\" &\np{idx}=$!",
+            cmd_tokens.join(" ")
+        );
+    }
+    script.push_str("rc=0\n");
+    for idx in 0..workload_arg_lists.len() {
+        let _ = writeln!(
+            script,
+            "wrc=0\nwait \"$p{idx}\" || wrc=$?\nif [ \"$wrc\" -ne 0 ]; then if [ \"$rc\" -eq 0 ]; then rc=$wrc; fi; cat \"$d/err_{idx}.log\" >&2; fi"
+        );
+    }
+    script.push_str("if [ \"$rc\" -ne 0 ]; then exit \"$rc\"; fi\nprintf '['\n");
+    for idx in 0..workload_arg_lists.len() {
+        if idx > 0 {
+            script.push_str("printf ','\n");
+        }
+        let _ = writeln!(script, "cat \"$d/out_{idx}.json\"");
+    }
+    script.push_str("printf ']\\n'\n");
+    script
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_lightsail_half<A: LightsailApi, R: CommandRunner>(
+fn run_lightsail_half<A: LightsailApi, R: CommandRunner, C: Fn() -> Duration>(
     provider: &LightsailProvider<A, R>,
     harness: &HarnessConfig,
     server: &NodeHandle,
@@ -4043,7 +4221,17 @@ fn run_lightsail_half<A: LightsailApi, R: CommandRunner>(
     trial_duration: Duration,
     trial_warmup: Duration,
     half_budget_bytes: u64,
+    deadline: &RealpathDeadline<C>,
 ) -> Result<(Vec<TrialRecord>, Option<crate::realpath::PingStats>), ProviderError> {
+    let min_regime = trial_duration + trial_warmup;
+    let _ = deadline.remaining_or_timeout(
+        &format!(
+            "block {block_index} {} start",
+            if is_baseline { "baseline" } else { "candidate" }
+        ),
+        min_regime,
+    )?;
+
     let sidecar_ping = run_sidecar_ping(provider, client, target_server_ip);
 
     let profile_for_half = if is_baseline {
@@ -4091,14 +4279,20 @@ fn run_lightsail_half<A: LightsailApi, R: CommandRunner>(
             candidate_id.to_owned()
         };
 
+        let lg_bin = format!("{work_dir}/bin/tokio-tune-loadgen");
         let mut records = Vec::with_capacity(regimes.len());
         for ((regime, mult), r_bytes) in regimes.into_iter().zip(regime_bytes) {
+            let remaining = deadline.remaining_or_timeout(
+                &format!("block {block_index} {regime:?} regime"),
+                min_regime,
+            )?;
+            let regime_timeout = (trial_duration + trial_warmup + Duration::from_secs(60))
+                .min(remaining.max(Duration::from_secs(1)));
+
             let regime_rate = (offered_rps * mult).max(1.0);
             let wl_bytes_alloc = allocate_byte_budget(r_bytes.max(1024), &wl_shares);
 
-            let cpu_before = read_remote_pid_cpu_secs(provider, server, server_pid);
-
-            let mut reports = Vec::with_capacity(harness.workloads.len());
+            let mut wl_arg_lists = Vec::with_capacity(harness.workloads.len());
             for (wl_idx, wl) in harness.workloads.iter().enumerate() {
                 let wl_rate = (regime_rate * wl_shares[wl_idx]).max(1.0);
                 let wl_cap = wl_bytes_alloc.get(wl_idx).copied().unwrap_or(1024).max(1);
@@ -4116,15 +4310,20 @@ fn run_lightsail_half<A: LightsailApi, R: CommandRunner>(
                     client_ca_cert.as_deref(),
                     Some(wl_cap),
                 )?;
-                let lg_bin = format!("{work_dir}/bin/tokio-tune-loadgen");
+                wl_arg_lists.push(lg_args);
+            }
+
+            let cpu_before = read_remote_pid_cpu_secs(provider, server, server_pid);
+
+            let reports: Vec<LoadgenSummaryReport> = if wl_arg_lists.len() == 1 {
                 let req = ExecRequest::new(&lg_bin)
-                    .args(lg_args)
+                    .args(wl_arg_lists.remove(0))
                     .cwd(PathBuf::from(work_dir))
-                    .timeout(trial_duration + trial_warmup + Duration::from_secs(60));
+                    .timeout(regime_timeout);
                 let out = provider.exec(client, &req)?;
                 if !out.is_success() {
                     return Err(ProviderError::CommandFailed {
-                        program: lg_bin,
+                        program: lg_bin.clone(),
                         args: req.args,
                         exit_code: out.exit_code,
                         stderr: out.stderr.trim().to_owned(),
@@ -4134,11 +4333,45 @@ fn run_lightsail_half<A: LightsailApi, R: CommandRunner>(
                     serde_json::from_str(&out.stdout).map_err(|e| ProviderError::Telemetry {
                         reason: format!(
                             "failed to parse remote tokio-tune-loadgen JSON output for `{}`: {e}",
-                            wl.name
+                            harness.workloads[0].name
                         ),
                     })?;
-                reports.push(report);
-            }
+                vec![report]
+            } else {
+                // Launch all mixed workloads concurrently inside one remote `sh`
+                // session so their warmup and measurement windows overlap on the
+                // target server (matching `aggregate_loadgen_reports` semantics).
+                let script = build_concurrent_loadgen_script(&lg_bin, &wl_arg_lists);
+                let req = ExecRequest::new("sh")
+                    .args(["-eu", "-c", &script])
+                    .cwd(PathBuf::from(work_dir))
+                    .timeout(regime_timeout);
+                let out = provider.exec(client, &req)?;
+                if !out.is_success() {
+                    return Err(ProviderError::CommandFailed {
+                        program: lg_bin.clone(),
+                        args: vec![format!("concurrent-workloads({})", harness.workloads.len())],
+                        exit_code: out.exit_code,
+                        stderr: out.stderr.trim().to_owned(),
+                    });
+                }
+                let parsed: Vec<LoadgenSummaryReport> =
+                    serde_json::from_str(&out.stdout).map_err(|e| ProviderError::Telemetry {
+                        reason: format!(
+                            "failed to parse concurrent remote tokio-tune-loadgen JSON array: {e}"
+                        ),
+                    })?;
+                if parsed.len() != harness.workloads.len() {
+                    return Err(ProviderError::Telemetry {
+                        reason: format!(
+                            "concurrent remote tokio-tune-loadgen returned {} reports, expected {}",
+                            parsed.len(),
+                            harness.workloads.len()
+                        ),
+                    });
+                }
+                parsed
+            };
 
             let cpu_after = read_remote_pid_cpu_secs(provider, server, server_pid);
             let server_cpu_secs = match (cpu_before, cpu_after) {

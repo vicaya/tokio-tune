@@ -166,6 +166,8 @@ if "LIGHTSAIL_RUNNER_ROLE_ARN" in plan_text or "LIGHTSAIL_JANITOR_ROLE_ARN" in p
     errors.append(f"{lightsail_path}: `lightsail-plan` must NOT assume runner or janitor roles")
 if "environment" in plan_job:
     errors.append(f"{lightsail_path}: `lightsail-plan` should not require protected `aws-lightsail` environment")
+if "profile.toml" not in plan_text:
+    errors.append(f"{lightsail_path}: `lightsail-plan` must verify committed `tuning/<svc>/profile.toml` exists before approval/provisioning")
 
 rp_job = ls_jobs.get("realpath") or {}
 if rp_job.get("environment") != "aws-lightsail":
@@ -190,8 +192,14 @@ for step in rp_job.get("steps") or []:
             "lightsail-realpath" in run_text
             and "--allocated-budget-usd" in run_text
             and "--max-egress-gb" in run_text
+            and "--profile" in run_text
+            and "profile.toml" in run_text
         ):
             has_realpath_runner = True
+            if 'if [ -f "$PROFILE" ]' in run_text:
+                errors.append(
+                    f"{lightsail_path}: `realpath` must require `$PROFILE` before provisioning instead of skipping `--profile` when absent"
+                )
         if str(step.get("if") or "").strip() == "always()" and "delete-instance" in run_text:
             has_always_teardown = True
             if "|| true" in run_text:

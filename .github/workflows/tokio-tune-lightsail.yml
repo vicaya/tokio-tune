@@ -146,6 +146,11 @@ jobs:
             echo "missing config: $CONFIG" >&2
             exit 1
           fi
+          PROFILE="tuning/${SERVICE}/profile.toml"
+          if [ ! -f "$PROFILE" ]; then
+            echo "missing candidate profile: $PROFILE (real-path A/B confirmation requires a committed profile)" >&2
+            exit 1
+          fi
           ./bin/cargo-tokio-tune lightsail-plan \
             --config "$CONFIG" \
             --run-id "$RUN_ID" \
@@ -231,6 +236,11 @@ jobs:
             echo "missing config: $CONFIG" >&2
             exit 1
           fi
+          PROFILE="tuning/${SERVICE}/profile.toml"
+          if [ ! -f "$PROFILE" ]; then
+            echo "missing candidate profile: $PROFILE (real-path A/B confirmation requires a committed profile)" >&2
+            exit 1
+          fi
           if [ ! -f lightsail-plan.json ]; then
             echo "missing lightsail-plan.json" >&2
             exit 1
@@ -246,8 +256,9 @@ jobs:
           fi
           mkdir -p realpath-out
           OUT_FILE="realpath-out/realpath-${TOPOLOGY}.json"
-          set -- \
+          ./bin/cargo-tokio-tune lightsail-realpath \
             --config "$CONFIG" \
+            --profile "$PROFILE" \
             --plan lightsail-plan.json \
             --topology "$TOPOLOGY" \
             --run-id "$RUN_ID" \
@@ -257,11 +268,6 @@ jobs:
             --runner-ip "$RUNNER_IP" \
             --bin-tar bin.tar \
             --out "$OUT_FILE"
-          PROFILE="tuning/${SERVICE}/profile.toml"
-          if [ -f "$PROFILE" ]; then
-            set -- "$@" --profile "$PROFILE"
-          fi
-          ./bin/cargo-tokio-tune lightsail-realpath "$@"
           if [ ! -s "$OUT_FILE" ]; then
             echo "real-path confirmation did not produce a non-empty result file: $OUT_FILE" >&2
             exit 1

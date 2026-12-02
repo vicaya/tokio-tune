@@ -1068,9 +1068,9 @@ pub struct LightsailRealpathArgs {
     #[arg(long, default_value = "bin.tar")]
     pub bin_tar: PathBuf,
 
-    /// Optional candidate `profile.toml` evaluated against baseline defaults.
+    /// Committed candidate `profile.toml` evaluated against baseline defaults (required).
     #[arg(short, long)]
-    pub profile: Option<PathBuf>,
+    pub profile: PathBuf,
 
     /// Candidate identifier stamped on executed real-path blocks.
     #[arg(long, default_value = "committed-profile")]
@@ -1079,6 +1079,10 @@ pub struct LightsailRealpathArgs {
     /// Active confirmation duration budget matching `lightsail-plan --duration-secs` (seconds).
     #[arg(long, default_value_t = 5400)]
     pub duration_secs: u64,
+
+    /// Seconds reserved at the end of `--duration-secs` strictly for instance teardown.
+    #[arg(long, default_value_t = 120)]
+    pub cleanup_reserve_secs: u64,
 
     /// Measurement duration per regime trial inside each A/B half.
     #[arg(long, default_value = "10s")]
@@ -2788,9 +2792,10 @@ fn run_lightsail_realpath_cmd<W: Write>(
         args.runner_ip,
         args.bin_tar,
     );
-    opts.profile_path = args.profile;
+    opts.profile_path = Some(args.profile);
     opts.candidate_id = args.candidate_id;
     opts.run_duration_budget = Duration::from_secs(args.duration_secs);
+    opts.cleanup_reserve = Duration::from_secs(args.cleanup_reserve_secs);
     opts.trial_duration = args.trial_duration.as_duration();
     opts.trial_warmup = args.trial_warmup.as_duration();
     opts.offered_rps = args.rate;

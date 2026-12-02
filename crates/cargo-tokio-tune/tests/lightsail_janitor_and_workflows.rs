@@ -14,8 +14,8 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cargo_tokio_tune::cli::run_with_args;
@@ -24,7 +24,7 @@ use cargo_tokio_tune::lightsail::{
     CreateInstanceRequest, EphemeralSshKeys, JanitorOptions, JanitorSweepMode, LightsailApi,
     LightsailBundle, LightsailInstanceInfo, LightsailPlanOptions, LightsailPortRule,
     LightsailRealpathOptions, MetricDatapoint, build_lightsail_plan, run_lightsail_janitor,
-    run_lightsail_realpath_with_ssh_keys,
+    run_lightsail_realpath_with_ssh_keys, run_lightsail_realpath_with_ssh_keys_and_clock,
 };
 use cargo_tokio_tune::provider::{CommandRunner, ExecOutput, ExecRequest, ProviderError};
 use cargo_tokio_tune::realpath::RealpathRunArtifact;
@@ -541,6 +541,28 @@ fn static_security_check_passes_lightsail_and_janitor_workflows_and_rejects_unsa
         "checker must reject `if-no-files-found: ignore` on realpath artifact upload"
     );
 
+    // Mutation G: Making committed profile optional before provisioning -> MUST FAIL!
+    let bad_opt_prof = dir.join("bad-optional-profile.yml");
+    fs::write(
+        &bad_opt_prof,
+        ls_raw.replacen(
+            "if [ ! -f \"$PROFILE\" ]; then\n            echo \"missing candidate profile: $PROFILE (real-path A/B confirmation requires a committed profile)\" >&2\n            exit 1\n          fi",
+            "if [ -f \"$PROFILE\" ]; then echo optional; fi",
+            2,
+        ),
+    )
+    .unwrap();
+    let res_g = Command::new("sh")
+        .arg(&script)
+        .arg(&bad_opt_prof)
+        .arg(&jan_wf)
+        .output()
+        .unwrap();
+    assert!(
+        !res_g.status.success(),
+        "checker must reject optional-profile fallback in Lightsail workflow"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -905,6 +927,9 @@ clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_regi
         .unwrap()
     };
 
+    let profile_path = dir.join("profile.toml");
+    fs::write(&profile_path, "schema_version = 2\n").unwrap();
+
     // 1. Exceeding the approved matrix entry budget ceiling MUST abort before CreateInstance.
     let mut over_opts = LightsailRealpathOptions::new(
         "ls-42",
@@ -914,6 +939,7 @@ clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_regi
         "203.0.113.10".parse::<IpAddr>().unwrap(),
         bin_tar.clone(),
     );
+    over_opts.profile_path = Some(profile_path.clone());
     over_opts.blocks = 1;
     over_opts.ready_poll_interval = Duration::ZERO;
     let over_api = MockRealpathApi::new();
@@ -931,6 +957,132 @@ clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_regi
         "expected budget cap rejection, got {over_err:?}"
     );
 
+    // 1b. Missing committed candidate profile MUST fail closed BEFORE provisioning
+    //     so a baseline-vs-baseline run can never produce an A/B confirmation.
+    struct RefApi<'a>(&'a MockRealpathApi);
+    impl LightsailApi for RefApi<'_> {
+        fn get_bundles(&self, r: &str) -> Result<Vec<LightsailBundle>, ProviderError> {
+            self.0.get_bundles(r)
+        }
+        fn get_regions(&self) -> Result<Vec<String>, ProviderError> {
+            self.0.get_regions()
+        }
+        fn create_instance(&self, req: &CreateInstanceRequest) -> Result<(), ProviderError> {
+            self.0.create_instance(req)
+        }
+        fn get_instance(&self, r: &str, n: &str) -> Result<LightsailInstanceInfo, ProviderError> {
+            self.0.get_instance(r, n)
+        }
+        fn get_instances(&self, r: &str) -> Result<Vec<LightsailInstanceInfo>, ProviderError> {
+            self.0.get_instances(r)
+        }
+        fn put_instance_public_ports(
+            &self,
+            r: &str,
+            n: &str,
+            p: &[LightsailPortRule],
+        ) -> Result<(), ProviderError> {
+            self.0.put_instance_public_ports(r, n, p)
+        }
+        fn delete_instance(&self, r: &str, n: &str) -> Result<(), ProviderError> {
+            self.0.delete_instance(r, n)
+        }
+        fn get_instance_metric_data(
+            &self,
+            r: &str,
+            n: &str,
+            m: &str,
+            p: u32,
+            l: u64,
+        ) -> Result<Vec<MetricDatapoint>, ProviderError> {
+            self.0.get_instance_metric_data(r, n, m, p, l)
+        }
+        fn get_caller_identity(&self) -> Result<String, ProviderError> {
+            self.0.get_caller_identity()
+        }
+    }
+
+    let missing_prof_opts = LightsailRealpathOptions::new(
+        "ls-42",
+        "use1-hub",
+        alloc.allocated_budget_usd,
+        alloc.max_egress_gb,
+        "203.0.113.10".parse::<IpAddr>().unwrap(),
+        bin_tar.clone(),
+    );
+    let no_prof_api = MockRealpathApi::new();
+    let no_prof_err = run_lightsail_realpath_with_ssh_keys(
+        RefApi(&no_prof_api),
+        MockRealpathRunner::new(false),
+        &harness,
+        &plan,
+        &missing_prof_opts,
+        dummy_keys(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(no_prof_err, ProviderError::InvalidInput { ref field, .. } if field == "lightsail.profile"),
+        "missing profile_path must fail closed before provisioning, got {no_prof_err:?}"
+    );
+    assert!(
+        no_prof_api.created.lock().unwrap().is_empty(),
+        "missing profile must NEVER provision Lightsail instances"
+    );
+
+    // Non-existent profile path also fails before provisioning.
+    let mut nonexistent_prof_opts = missing_prof_opts;
+    nonexistent_prof_opts.profile_path = Some(dir.join("does-not-exist-profile.toml"));
+    let nonexistent_err = run_lightsail_realpath_with_ssh_keys(
+        RefApi(&no_prof_api),
+        MockRealpathRunner::new(false),
+        &harness,
+        &plan,
+        &nonexistent_prof_opts,
+        dummy_keys(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(nonexistent_err, ProviderError::InvalidInput { ref field, .. } if field == "lightsail.profile"),
+        "non-existent profile must fail closed before provisioning, got {nonexistent_err:?}"
+    );
+    assert!(no_prof_api.created.lock().unwrap().is_empty());
+
+    // CLI `lightsail-realpath` also rejects omitting `--profile`.
+    let plan_file = dir.join("lightsail-plan.json");
+    plan.write_to_file(&plan_file).unwrap();
+    let mut cli_out = Vec::new();
+    let mut cli_err = Vec::new();
+    let cli_missing_prof = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "lightsail-realpath",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--plan",
+            plan_file.to_str().unwrap(),
+            "--topology",
+            "use1-hub",
+            "--run-id",
+            "ls-42",
+            "--allocated-budget-usd",
+            &format!("{:.2}", alloc.allocated_budget_usd),
+            "--max-egress-gb",
+            &format!("{:.2}", alloc.max_egress_gb),
+            "--runner-ip",
+            "203.0.113.10",
+            "--bin-tar",
+            bin_tar.to_str().unwrap(),
+            "--out",
+            dir.join("never-written.json").to_str().unwrap(),
+        ],
+        &mut cli_out,
+        &mut cli_err,
+    );
+    assert!(
+        cli_missing_prof.is_err(),
+        "CLI lightsail-realpath must require --profile"
+    );
+
     // 2. Happy path provisions instances, enforces --max-bytes, produces valid RealpathRunArtifact,
     //    and deletes every created instance on completion.
     let mut ok_opts = LightsailRealpathOptions::new(
@@ -941,6 +1093,7 @@ clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_regi
         "203.0.113.10".parse::<IpAddr>().unwrap(),
         bin_tar.clone(),
     );
+    ok_opts.profile_path = Some(profile_path);
     ok_opts.blocks = 1;
     ok_opts.run_duration_budget = Duration::from_secs(3600);
     ok_opts.trial_duration = Duration::from_secs(1);
@@ -949,7 +1102,6 @@ clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_regi
 
     let ok_api = MockRealpathApi::new();
     let ok_runner = MockRealpathRunner::new(false);
-    // Use shared Arc? No, we inspect artifact directly and check error-path teardown below.
     let artifact = run_lightsail_realpath_with_ssh_keys(
         ok_api,
         ok_runner,
@@ -1287,6 +1439,579 @@ esac
     );
     let deleted3 = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(deleted3.contains("us-east-1/tt-clean"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn lightsail_realpath_mixed_workloads_share_measurement_window_with_timestamped_mocks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("mixed-window");
+    let work_dir = dir.join("remote-work");
+    fs::create_dir_all(work_dir.join("bin")).unwrap();
+    let cfg_path = dir.join("tokio-tune.toml");
+    let profile_path = dir.join("profile.toml");
+    let bin_tar = dir.join("bin.tar");
+    let ts_log = dir.join("workload-timestamps.log");
+    fs::write(&bin_tar, b"dummy-tar").unwrap();
+    fs::write(&profile_path, "schema_version = 2\n").unwrap();
+
+    // 50/50 mixed-workload harness at 500 req/s offered knee rate.
+    fs::write(
+        &cfg_path,
+        r#"
+[target]
+run = "./bin/ref-server --http 10.200.2.2:8080"
+ready = { http = "http://10.200.2.2:8080/healthz" }
+[[workload]]
+name = "http_alpha"
+driver = "http1"
+target = "10.200.2.2:8080"
+path = "/alpha"
+weight = 0.5
+[[workload]]
+name = "http_beta"
+driver = "http1"
+target = "10.200.2.2:8080"
+path = "/beta"
+weight = 0.5
+[[scenario]]
+name = "cross_region"
+netem = { delay = "40ms", jitter = "2ms", loss = "0.02%" }
+[slo]
+p99 = "200ms"
+[lightsail]
+enabled = true
+role_arn = "arn:aws:iam::111122223333:role/tokio-tune-lightsail-runner"
+budget_usd = 10.0
+max_egress_gb = 25.0
+ttl = "4h"
+[[lightsail.topology]]
+name = "use1-hub"
+server = { region = "us-east-1", bundle = "large_3_0" }
+clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_region" }]
+"#,
+    )
+    .unwrap();
+
+    // Executable mock `tokio-tune-loadgen` that records exact monotonic start/end
+    // timestamps around a 150ms window and emits a valid LoadgenSummaryReport JSON
+    // whose goodput matches its requested `--rate`.
+    let mock_lg = work_dir.join("bin/tokio-tune-loadgen");
+    fs::write(
+        &mock_lg,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+args = sys.argv[1:]
+path = ""
+rate = 0.0
+i = 0
+while i < len(args):
+    if args[i] == "--path" and i + 1 < len(args):
+        path = args[i + 1]
+        i += 2
+    elif args[i] == "--rate" and i + 1 < len(args):
+        rate = float(args[i + 1])
+        i += 2
+    else:
+        i += 1
+
+start_ns = time.monotonic_ns()
+time.sleep(0.15)
+end_ns = time.monotonic_ns()
+
+with open({ts_log:?}, "a", encoding="utf-8") as fh:
+    fh.write(f"{{path}} {{rate:.3f}} {{start_ns}} {{end_ns}}\n")
+
+if os.environ.get("FAIL_PATH") == path:
+    sys.stderr.write(f"simulated failure on {{path}}\n")
+    sys.exit(1)
+
+ok = max(1, int(round(rate)))
+print(json.dumps({{
+    "target_rate_rps": rate,
+    "configured_duration_ms": 1000,
+    "active_measure_duration_ms": 1000,
+    "warmup_requests": 10,
+    "stopped_by_byte_cap": False,
+    "aggregate": {{
+        "scheduled": ok,
+        "ok": ok,
+        "goodput_rps": rate,
+        "error_rate": 0.0,
+        "latency": {{
+            "p50_ns": 69000000,
+            "p90_ns": 71000000,
+            "p95_ns": 72000000,
+            "p99_ns": 74000000,
+            "p999_ns": 76000000,
+            "max_ns": 78000000
+        }}
+    }},
+    "telemetry": {{
+        "cpu_available": True,
+        "cpu_saturation_ratio": 0.25,
+        "saturated": False,
+        "saturation_reasons": []
+    }}
+}}))
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_lg, fs::Permissions::from_mode(0o755)).unwrap();
+
+    struct LocalMixedRunner {
+        inner: MockRealpathRunner,
+        fail_path: Option<String>,
+    }
+    impl CommandRunner for LocalMixedRunner {
+        fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+            let remote = req.args.last().map(String::as_str).unwrap_or("");
+            if req.program == "ssh"
+                && remote.contains("tokio-tune-loadgen")
+                && remote.contains("mktemp -d")
+            {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c").arg(remote);
+                if let Some(ref fp) = self.fail_path {
+                    cmd.env("FAIL_PATH", fp);
+                }
+                let out = cmd.output().map_err(|e| ProviderError::CommandIo {
+                    program: "sh".to_owned(),
+                    source: e,
+                })?;
+                return Ok(ExecOutput {
+                    exit_code: out.status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                });
+            }
+            self.inner.run(req)
+        }
+    }
+
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let ls_cfg = harness.lightsail.as_ref().unwrap();
+    let plan = build_lightsail_plan(
+        &MockRealpathApi::new(),
+        ls_cfg,
+        &LightsailPlanOptions {
+            run_id: "ls-mix".to_owned(),
+            run_duration: Duration::from_secs(3600),
+            ..LightsailPlanOptions::default()
+        },
+    )
+    .unwrap();
+    let alloc = plan.allocation_for("use1-hub").unwrap();
+    let dummy_keys = || {
+        EphemeralSshKeys::from_pem_material(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest-client\n-----END OPENSSH PRIVATE KEY-----",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestClientKey test",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest-host\n-----END OPENSSH PRIVATE KEY-----",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey test",
+        )
+        .unwrap()
+    };
+
+    let mut opts = LightsailRealpathOptions::new(
+        "ls-mix",
+        "use1-hub",
+        alloc.allocated_budget_usd,
+        alloc.max_egress_gb,
+        "203.0.113.10".parse::<IpAddr>().unwrap(),
+        bin_tar,
+    );
+    opts.profile_path = Some(profile_path);
+    opts.remote_work_dir = work_dir.display().to_string();
+    opts.blocks = 1;
+    opts.offered_rps = 500.0;
+    opts.trial_duration = Duration::from_secs(1);
+    opts.trial_warmup = Duration::from_secs(0);
+    opts.ready_poll_interval = Duration::ZERO;
+
+    let artifact = run_lightsail_realpath_with_ssh_keys(
+        MockRealpathApi::new(),
+        LocalMixedRunner {
+            inner: MockRealpathRunner::new(false),
+            fail_path: None,
+        },
+        &harness,
+        &plan,
+        &opts,
+        dummy_keys(),
+    )
+    .unwrap();
+
+    // Parse all recorded `(path, rate, start_ns, end_ns)` intervals from the 6 regime runs
+    // (1 block × 2 halves × 3 regimes = 6 runs × 2 workloads = 12 entries).
+    let raw_log = fs::read_to_string(&ts_log).unwrap();
+    let entries: Vec<(String, f64, u128, u128)> = raw_log
+        .lines()
+        .map(|l| {
+            let p: Vec<&str> = l.split_whitespace().collect();
+            (
+                p[0].to_owned(),
+                p[1].parse::<f64>().unwrap(),
+                p[2].parse::<u128>().unwrap(),
+                p[3].parse::<u128>().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(entries.len(), 12, "expected 6 regime pairs × 2 workloads");
+
+    let mut alphas: Vec<(f64, u128, u128)> = entries
+        .iter()
+        .filter(|(p, _, _, _)| p == "/alpha")
+        .map(|(_, r, s, e)| (*r, *s, *e))
+        .collect();
+    let mut betas: Vec<(f64, u128, u128)> = entries
+        .iter()
+        .filter(|(p, _, _, _)| p == "/beta")
+        .map(|(_, r, s, e)| (*r, *s, *e))
+        .collect();
+    alphas.sort_by_key(|x| x.1);
+    betas.sort_by_key(|x| x.1);
+    assert_eq!(alphas.len(), 6);
+    assert_eq!(betas.len(), 6);
+
+    for (idx, ((ra, sa, ea), (rb, sb, eb))) in alphas.iter().zip(betas.iter()).enumerate() {
+        assert!(
+            (*ra - *rb).abs() < 1e-3,
+            "50/50 workloads in regime #{idx} must receive equal rates ({ra} vs {rb})"
+        );
+        let overlap_start = (*sa).max(*sb);
+        let overlap_end = (*ea).min(*eb);
+        assert!(
+            overlap_start < overlap_end,
+            "mixed workloads in regime #{idx} MUST overlap in a shared measurement window: alpha=[{sa},{ea}], beta=[{sb},{eb}]"
+        );
+    }
+
+    // Peak (0.9 * 500 = 450 req/s) sums both concurrent 225 req/s streams to 450 req/s;
+    // Moderate (0.5 * 500 = 250 req/s) sums both concurrent 125 req/s streams to 250 req/s.
+    let base_peak = artifact.blocks[0]
+        .baseline_trials
+        .iter()
+        .find(|t| t.regime == cargo_tokio_tune::stats::Regime::Peak)
+        .unwrap();
+    let base_mod = artifact.blocks[0]
+        .baseline_trials
+        .iter()
+        .find(|t| t.regime == cargo_tokio_tune::stats::Regime::Moderate)
+        .unwrap();
+    assert!((base_peak.goodput_rps - 450.0).abs() < 1e-3);
+    assert!((base_mod.goodput_rps - 250.0).abs() < 1e-3);
+
+    // If one concurrent workload fails, the runner waits for both, propagates CommandFailed,
+    // and still tears down every provisioned instance.
+    let fail_api = Arc::new(MockRealpathApi::new());
+    struct SharedApi(Arc<MockRealpathApi>);
+    impl LightsailApi for SharedApi {
+        fn get_bundles(&self, r: &str) -> Result<Vec<LightsailBundle>, ProviderError> {
+            self.0.get_bundles(r)
+        }
+        fn get_regions(&self) -> Result<Vec<String>, ProviderError> {
+            self.0.get_regions()
+        }
+        fn create_instance(&self, req: &CreateInstanceRequest) -> Result<(), ProviderError> {
+            self.0.create_instance(req)
+        }
+        fn get_instance(&self, r: &str, n: &str) -> Result<LightsailInstanceInfo, ProviderError> {
+            self.0.get_instance(r, n)
+        }
+        fn get_instances(&self, r: &str) -> Result<Vec<LightsailInstanceInfo>, ProviderError> {
+            self.0.get_instances(r)
+        }
+        fn put_instance_public_ports(
+            &self,
+            r: &str,
+            n: &str,
+            p: &[LightsailPortRule],
+        ) -> Result<(), ProviderError> {
+            self.0.put_instance_public_ports(r, n, p)
+        }
+        fn delete_instance(&self, r: &str, n: &str) -> Result<(), ProviderError> {
+            self.0.delete_instance(r, n)
+        }
+        fn get_instance_metric_data(
+            &self,
+            r: &str,
+            n: &str,
+            m: &str,
+            p: u32,
+            l: u64,
+        ) -> Result<Vec<MetricDatapoint>, ProviderError> {
+            self.0.get_instance_metric_data(r, n, m, p, l)
+        }
+        fn get_caller_identity(&self) -> Result<String, ProviderError> {
+            self.0.get_caller_identity()
+        }
+    }
+    let fail_err = run_lightsail_realpath_with_ssh_keys(
+        SharedApi(Arc::clone(&fail_api)),
+        LocalMixedRunner {
+            inner: MockRealpathRunner::new(false),
+            fail_path: Some("/beta".to_owned()),
+        },
+        &harness,
+        &plan,
+        &opts,
+        dummy_keys(),
+    )
+    .unwrap_err();
+    assert!(matches!(fail_err, ProviderError::CommandFailed { .. }));
+    assert_eq!(fail_api.created.lock().unwrap().len(), 2);
+    assert_eq!(fail_api.deleted.lock().unwrap().len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lightsail_realpath_enforces_duration_budget_deadline_with_cleanup_reserve_via_mock_clock() {
+    let dir = temp_dir("duration-deadline");
+    let cfg_path = dir.join("tokio-tune.toml");
+    let profile_path = dir.join("profile.toml");
+    let bin_tar = dir.join("bin.tar");
+    fs::write(&bin_tar, b"dummy-tar").unwrap();
+    fs::write(&profile_path, "schema_version = 2\n").unwrap();
+    fs::write(
+        &cfg_path,
+        r#"
+[target]
+run = "./bin/ref-server --http 10.200.2.2:8080"
+ready = { http = "http://10.200.2.2:8080/healthz" }
+[[workload]]
+name = "http"
+driver = "http1"
+target = "10.200.2.2:8080"
+path = "/echo"
+weight = 1.0
+[[scenario]]
+name = "cross_region"
+netem = { delay = "40ms", jitter = "2ms", loss = "0.02%" }
+[slo]
+p99 = "200ms"
+[lightsail]
+enabled = true
+role_arn = "arn:aws:iam::111122223333:role/tokio-tune-lightsail-runner"
+budget_usd = 10.0
+max_egress_gb = 25.0
+ttl = "4h"
+[[lightsail.topology]]
+name = "use1-hub"
+server = { region = "us-east-1", bundle = "large_3_0" }
+clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_region" }]
+"#,
+    )
+    .unwrap();
+
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let ls_cfg = harness.lightsail.as_ref().unwrap();
+    let plan = build_lightsail_plan(
+        &MockRealpathApi::new(),
+        ls_cfg,
+        &LightsailPlanOptions {
+            run_id: "ls-deadline".to_owned(),
+            run_duration: Duration::from_secs(120),
+            ..LightsailPlanOptions::default()
+        },
+    )
+    .unwrap();
+    let alloc = plan.allocation_for("use1-hub").unwrap();
+    let dummy_keys = || {
+        EphemeralSshKeys::from_pem_material(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest-client\n-----END OPENSSH PRIVATE KEY-----",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestClientKey test",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest-host\n-----END OPENSSH PRIVATE KEY-----",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey test",
+        )
+        .unwrap()
+    };
+
+    // 1. Duration budget <= cleanup_reserve MUST be rejected before provisioning.
+    let mut too_short = LightsailRealpathOptions::new(
+        "ls-deadline",
+        "use1-hub",
+        alloc.allocated_budget_usd,
+        alloc.max_egress_gb,
+        "203.0.113.10".parse::<IpAddr>().unwrap(),
+        bin_tar.clone(),
+    );
+    too_short.profile_path = Some(profile_path.clone());
+    too_short.run_duration_budget = Duration::from_secs(120);
+    too_short.cleanup_reserve = Duration::from_secs(120);
+    let err_short = run_lightsail_realpath_with_ssh_keys_and_clock(
+        MockRealpathApi::new(),
+        MockRealpathRunner::new(false),
+        &harness,
+        &plan,
+        &too_short,
+        dummy_keys(),
+        || Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_short, ProviderError::InvalidInput { ref field, .. } if field == "lightsail.run_duration_budget"),
+        "expected budget <= cleanup_reserve rejection, got {err_short:?}"
+    );
+
+    // 2. Short approved duration (120s total, 30s cleanup reserve => 90s work cutoff)
+    //    exhausted mid-way through default 4 blocks via deterministic mock clock:
+    //    must abort with Timeout BEFORE work exceeds 90s and MUST tear down all
+    //    instances with the full 30s cleanup reserve still remaining.
+    let clock_secs = Arc::new(AtomicU64::new(0));
+    let teardown_at_secs = Arc::new(Mutex::new(None::<u64>));
+    let created_log = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let deleted_log = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let loadgen_calls = Arc::new(AtomicU64::new(0));
+
+    struct ClockedApi {
+        inner: MockRealpathApi,
+        clock_secs: Arc<AtomicU64>,
+        teardown_at_secs: Arc<Mutex<Option<u64>>>,
+        created_log: Arc<Mutex<Vec<(String, String)>>>,
+        deleted_log: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl LightsailApi for ClockedApi {
+        fn get_bundles(&self, r: &str) -> Result<Vec<LightsailBundle>, ProviderError> {
+            self.inner.get_bundles(r)
+        }
+        fn get_regions(&self) -> Result<Vec<String>, ProviderError> {
+            self.inner.get_regions()
+        }
+        fn create_instance(&self, req: &CreateInstanceRequest) -> Result<(), ProviderError> {
+            self.created_log
+                .lock()
+                .unwrap()
+                .push((req.region.clone(), req.instance_name.clone()));
+            self.inner.create_instance(req)
+        }
+        fn get_instance(&self, r: &str, n: &str) -> Result<LightsailInstanceInfo, ProviderError> {
+            self.inner.get_instance(r, n)
+        }
+        fn get_instances(&self, r: &str) -> Result<Vec<LightsailInstanceInfo>, ProviderError> {
+            self.inner.get_instances(r)
+        }
+        fn put_instance_public_ports(
+            &self,
+            r: &str,
+            n: &str,
+            p: &[LightsailPortRule],
+        ) -> Result<(), ProviderError> {
+            self.inner.put_instance_public_ports(r, n, p)
+        }
+        fn delete_instance(&self, r: &str, n: &str) -> Result<(), ProviderError> {
+            let mut slot = self.teardown_at_secs.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(self.clock_secs.load(Ordering::SeqCst));
+            }
+            self.deleted_log
+                .lock()
+                .unwrap()
+                .push((r.to_owned(), n.to_owned()));
+            self.inner.delete_instance(r, n)
+        }
+        fn get_instance_metric_data(
+            &self,
+            r: &str,
+            n: &str,
+            m: &str,
+            p: u32,
+            l: u64,
+        ) -> Result<Vec<MetricDatapoint>, ProviderError> {
+            self.inner.get_instance_metric_data(r, n, m, p, l)
+        }
+        fn get_caller_identity(&self) -> Result<String, ProviderError> {
+            self.inner.get_caller_identity()
+        }
+    }
+
+    struct ClockedRunner {
+        inner: MockRealpathRunner,
+        clock_secs: Arc<AtomicU64>,
+        loadgen_calls: Arc<AtomicU64>,
+    }
+    impl CommandRunner for ClockedRunner {
+        fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+            let remote = req.args.last().map(String::as_str).unwrap_or("");
+            if remote.contains("tokio-tune-loadgen") {
+                self.loadgen_calls.fetch_add(1, Ordering::SeqCst);
+                // Each regime takes 10s on the mock clock.
+                self.clock_secs.fetch_add(10, Ordering::SeqCst);
+            }
+            self.inner.run(req)
+        }
+    }
+
+    let mut deadline_opts = LightsailRealpathOptions::new(
+        "ls-deadline",
+        "use1-hub",
+        alloc.allocated_budget_usd,
+        alloc.max_egress_gb,
+        "203.0.113.10".parse::<IpAddr>().unwrap(),
+        bin_tar,
+    );
+    deadline_opts.profile_path = Some(profile_path);
+    deadline_opts.blocks = 4; // 4 blocks × 2 halves × 3 regimes = 24 regimes (240s > 90s work budget)
+    deadline_opts.run_duration_budget = Duration::from_secs(120);
+    deadline_opts.cleanup_reserve = Duration::from_secs(30);
+    deadline_opts.trial_duration = Duration::from_secs(8);
+    deadline_opts.trial_warmup = Duration::from_secs(2);
+    deadline_opts.ready_poll_interval = Duration::ZERO;
+
+    let clock_reader = Arc::clone(&clock_secs);
+    let err = run_lightsail_realpath_with_ssh_keys_and_clock(
+        ClockedApi {
+            inner: MockRealpathApi::new(),
+            clock_secs: Arc::clone(&clock_secs),
+            teardown_at_secs: Arc::clone(&teardown_at_secs),
+            created_log: Arc::clone(&created_log),
+            deleted_log: Arc::clone(&deleted_log),
+        },
+        ClockedRunner {
+            inner: MockRealpathRunner::new(false),
+            clock_secs: Arc::clone(&clock_secs),
+            loadgen_calls: Arc::clone(&loadgen_calls),
+        },
+        &harness,
+        &plan,
+        &deadline_opts,
+        dummy_keys(),
+        move || Duration::from_secs(clock_reader.load(Ordering::SeqCst)),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, ProviderError::Timeout { ref command, timeout } if command.contains("reserved for cleanup") && timeout == Duration::from_secs(90)),
+        "expected deadline Timeout preserving cleanup reserve, got {err:?}"
+    );
+    let ran_regimes = loadgen_calls.load(Ordering::SeqCst);
+    assert!(
+        ran_regimes > 0 && ran_regimes <= 9,
+        "deadline must halt execution before completing all 24 regimes across 4 blocks (ran {ran_regimes})"
+    );
+    let first_delete = teardown_at_secs
+        .lock()
+        .unwrap()
+        .expect("teardown must run after deadline abort");
+    assert!(
+        first_delete <= 90,
+        "teardown started at {first_delete}s, violating the 30s cleanup reserve inside 120s budget"
+    );
+    let created = created_log.lock().unwrap();
+    let deleted = deleted_log.lock().unwrap();
+    assert_eq!(created.len(), 2);
+    for inst in created.iter() {
+        assert!(
+            deleted.contains(inst),
+            "every provisioned instance must be deleted on deadline abort: {inst:?}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
