@@ -1,0 +1,13 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyNewLightsailInstancesOnMonthlyBudgetBreach",
+      "Effect": "Deny",
+      "Action": [
+        "lightsail:CreateInstances"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
