@@ -53,9 +53,10 @@ p99 = "180ms"
 max_error_rate = "1%"
 
 [objective]
-# 350us absolute floor accommodates single-shard (df=3) 2-vCPU GitHub Actions
-# scheduling jitter on ~2ms LAN latency while keeping a tight 5% WAN bound.
-equivalence_margin = { rel = "5%", abs = "350us" }
+# 500us absolute floor accommodates single-shard (df=3) 2-vCPU GitHub Actions
+# scheduling jitter on ~2ms LAN idle p99 (~500 requests in 5s PR smoke trials)
+# while keeping a tight 5% WAN bound. The library default remains 3% / 50us.
+equivalence_margin = { rel = "5%", abs = "500us" }
 # With nanosecond `/proc/self/task/*/schedstat` CPU accounting, 1.08 absorbs
 # modest cloud-VM hypervisor noise while cleanly rejecting busy-polling (+38%).
 cpu_guard_idle = 1.08

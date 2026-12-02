@@ -2205,7 +2205,7 @@ fn verify_peak_p99_respects_equivalence_margin_for_sub_margin_jitter() {
         sub_out.report_markdown
     );
 
-    // Case 2: +500us (+23%) on 2.15ms LAN peak exceeds 350us margin -> fails closed.
+    // Case 2: +750us (+35%) on 2.15ms LAN peak exceeds 500us margin -> fails closed.
     let reg_dir = dir.join("reg");
     fs::create_dir_all(&reg_dir).unwrap();
     let reg_file = reg_dir.join("confirm-0-X64.jsonl");
@@ -2218,7 +2218,7 @@ fn verify_peak_p99_respects_equivalence_margin_for_sub_margin_jitter() {
         ] {
             for pair_idx in 0..4usize {
                 let (base_p99, cand_p99) = match (scen, regime) {
-                    ("lan", Regime::Peak) => (2_150_000, 2_650_000),
+                    ("lan", Regime::Peak) => (2_150_000, 2_900_000),
                     ("cross_region", _) => (180_000_000, 120_000_000),
                     _ => (2_150_000, 2_150_000),
                 };
@@ -2268,6 +2268,236 @@ fn verify_peak_p99_respects_equivalence_margin_for_sub_margin_jitter() {
     assert!(
         !reg_out.report.overall_passed,
         "above-margin peak p99 regression must fail verify"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_two_shard_median_consensus_and_lan_retrans_rate_floor() {
+    use cargo_tokio_tune::pipeline::{
+        COMMITTED_CANDIDATE_ID, EmitOptions, PlanOptions, build_plan, run_emit,
+    };
+    use tokio_tune_probe::TransportCountersDelta;
+
+    let root = repo_root();
+    let cfg_path = root.join("tuning/ref-server/tokio-tune.toml");
+    let profile_path = root.join("tuning/ref-server/profile.toml");
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let dir = temp_dir("median-consensus-retrans-rate");
+
+    let plan = build_plan(
+        &harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            service: Some("ref-server".to_owned()),
+            run_id: "median-rate-1".to_owned(),
+            shards: 2,
+            confirm_shards: Some(2),
+            runners: vec!["ubuntu-24.04".to_owned()],
+            points: None,
+            seed: 0,
+            profile_path: Some(profile_path.clone()),
+            expected_connections: 1_000,
+            min_shards_per_class: 1,
+            top_k: 4,
+            confirm_replicates: 4,
+        },
+    )
+    .unwrap();
+
+    let netns_with = |retrans: u64, out_segs: u64| {
+        let mut deltas = BTreeMap::new();
+        for key in [
+            "UdpRcvbufErrors",
+            "UdpSndbufErrors",
+            "UdpInErrors",
+            "TcpInSegs",
+        ] {
+            deltas.insert(key.to_owned(), 0);
+        }
+        deltas.insert("TcpOutSegs".to_owned(), out_segs);
+        deltas.insert("TcpRetransSegs".to_owned(), retrans);
+        Some(TransportCountersDelta {
+            before_netns_inode: Some("net:[1]".to_owned()),
+            after_netns_inode: Some("net:[1]".to_owned()),
+            netns_verified: true,
+            netns_mismatch: false,
+            deltas,
+            missing_counters: Vec::new(),
+            regressed_counters: Vec::new(),
+            parse_errors: Vec::new(),
+            complete: true,
+        })
+    };
+
+    let fp = fp_intel();
+
+    // Case 1: 2-shard class where 7/8 cross_region moderate pairs win by -10ms
+    // and 1 pair hits a +75ms WAN retransmit outlier, plus sub-0.1% (0.02%)
+    // LAN RACK-TLP excess retransmits -> passes verify.
+    let pass_dir = dir.join("pass");
+    fs::create_dir_all(&pass_dir).unwrap();
+    let mut pass_files = Vec::new();
+    for shard_idx in 0..2usize {
+        let sid = format!("shard-{shard_idx}-X64");
+        let file = pass_dir.join(format!("confirm-{shard_idx}-X64.jsonl"));
+        for scen in ["lan", "cross_region"] {
+            for regime in [
+                Regime::Idle,
+                Regime::Moderate,
+                Regime::Peak,
+                Regime::Overload,
+            ] {
+                for pair_idx in 0..4usize {
+                    let (base_p99, cand_p99) = match (scen, regime) {
+                        ("cross_region", Regime::Moderate) if shard_idx == 1 && pair_idx == 3 => {
+                            (164_000_000, 239_000_000)
+                        }
+                        ("cross_region", Regime::Moderate) => (164_000_000, 152_000_000),
+                        ("cross_region", _) => (180_000_000, 110_000_000),
+                        _ => (2_200_000, 2_190_000),
+                    };
+                    // 0.02% LAN excess retransmits (6 excess / 30,000 segs per trial).
+                    let (b_ret, c_ret) = if scen == "lan" && regime == Regime::Peak {
+                        (5, 11)
+                    } else {
+                        (0, 0)
+                    };
+                    let mut base = make_trial(
+                        &sid,
+                        "baseline",
+                        true,
+                        &fp,
+                        scen,
+                        regime,
+                        Some(pair_idx),
+                        base_p99,
+                        1_000.0,
+                        Some(0.0),
+                        TrialStatus::Valid,
+                    );
+                    base.run_id = "median-rate-1".to_owned();
+                    base.server_netns = netns_with(0, 30_000);
+                    base.client_netns = netns_with(b_ret, 30_000);
+
+                    let mut cand = make_trial(
+                        &sid,
+                        COMMITTED_CANDIDATE_ID,
+                        false,
+                        &fp,
+                        scen,
+                        regime,
+                        Some(pair_idx),
+                        cand_p99,
+                        1_000.0,
+                        Some(0.0),
+                        TrialStatus::Valid,
+                    );
+                    cand.run_id = "median-rate-1".to_owned();
+                    cand.server_netns = netns_with(0, 30_000);
+                    cand.client_netns = netns_with(c_ret, 30_000);
+
+                    append_trial_jsonl(&file, &base).unwrap();
+                    append_trial_jsonl(&file, &cand).unwrap();
+                }
+            }
+        }
+        pass_files.push(file);
+    }
+    let mut pass_opts = EmitOptions::new(PipelineMode::Verify, "ref-server");
+    pass_opts.confirm_files = pass_files;
+    pass_opts.profile_path = Some(profile_path.clone());
+    let pass_out = run_emit(&harness, &plan, &pass_opts).unwrap();
+    assert!(
+        pass_out.report.overall_passed,
+        "7/8 WAN wins with 1 outlier and 0.02% LAN RACK-TLP jitter must pass verify:\n{}",
+        pass_out.report_markdown
+    );
+
+    // Case 2: >=0.1% (0.2%) LAN excess retransmits (60 excess / 30,000 segs) fails verify.
+    let fail_dir = dir.join("fail");
+    fs::create_dir_all(&fail_dir).unwrap();
+    let mut fail_files = Vec::new();
+    for shard_idx in 0..2usize {
+        let sid = format!("shard-{shard_idx}-X64");
+        let file = fail_dir.join(format!("confirm-{shard_idx}-X64.jsonl"));
+        for scen in ["lan", "cross_region"] {
+            for regime in [
+                Regime::Idle,
+                Regime::Moderate,
+                Regime::Peak,
+                Regime::Overload,
+            ] {
+                for pair_idx in 0..4usize {
+                    let (b_ret, c_ret) = if scen == "lan" && regime == Regime::Peak {
+                        (5, 65)
+                    } else {
+                        (0, 0)
+                    };
+                    let mut base = make_trial(
+                        &sid,
+                        "baseline",
+                        true,
+                        &fp,
+                        scen,
+                        regime,
+                        Some(pair_idx),
+                        if scen == "lan" {
+                            2_200_000
+                        } else {
+                            180_000_000
+                        },
+                        1_000.0,
+                        Some(0.0),
+                        TrialStatus::Valid,
+                    );
+                    base.run_id = "median-rate-1".to_owned();
+                    base.server_netns = netns_with(0, 30_000);
+                    base.client_netns = netns_with(b_ret, 30_000);
+
+                    let mut cand = make_trial(
+                        &sid,
+                        COMMITTED_CANDIDATE_ID,
+                        false,
+                        &fp,
+                        scen,
+                        regime,
+                        Some(pair_idx),
+                        if scen == "lan" {
+                            2_200_000
+                        } else {
+                            110_000_000
+                        },
+                        1_000.0,
+                        Some(0.0),
+                        TrialStatus::Valid,
+                    );
+                    cand.run_id = "median-rate-1".to_owned();
+                    cand.server_netns = netns_with(0, 30_000);
+                    cand.client_netns = netns_with(c_ret, 30_000);
+
+                    append_trial_jsonl(&file, &base).unwrap();
+                    append_trial_jsonl(&file, &cand).unwrap();
+                }
+            }
+        }
+        fail_files.push(file);
+    }
+    let mut fail_opts = EmitOptions::new(PipelineMode::Verify, "ref-server");
+    fail_opts.confirm_files = fail_files;
+    fail_opts.profile_path = Some(profile_path);
+    let fail_out = run_emit(&harness, &plan, &fail_opts).unwrap();
+    assert!(
+        !fail_out.report.overall_passed,
+        "0.2% LAN retransmit regression must fail verify"
+    );
+    assert!(
+        fail_out
+            .report_markdown
+            .contains("client.TcpRetransSegs increased in LAN scenario `lan`"),
+        "expected LAN retransmit regression reason:\n{}",
+        fail_out.report_markdown
     );
 
     let _ = fs::remove_dir_all(&dir);

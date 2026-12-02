@@ -5088,14 +5088,40 @@ fn check_low_load_shard_consensus(
     let mut in_margin_shards = 0usize;
 
     for spairs in by_shard.values() {
-        let base_p50 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p50_ns as f64));
-        let cand_p50 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p50_ns as f64));
-        let base_p99 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p99_ns as f64));
-        let cand_p99 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p99_ns as f64));
+        let (base_p50, diff_p50, base_p99, diff_p99) = if spairs.len() >= 3 {
+            let b50s: Vec<f64> = spairs
+                .iter()
+                .map(|(b, _)| b.latency.p50_ns as f64)
+                .collect();
+            let d50s: Vec<f64> = spairs
+                .iter()
+                .map(|(b, c)| c.latency.p50_ns as f64 - b.latency.p50_ns as f64)
+                .collect();
+            let b99s: Vec<f64> = spairs
+                .iter()
+                .map(|(b, _)| b.latency.p99_ns as f64)
+                .collect();
+            let d99s: Vec<f64> = spairs
+                .iter()
+                .map(|(b, c)| c.latency.p99_ns as f64 - b.latency.p99_ns as f64)
+                .collect();
+            (
+                median_f64(&b50s),
+                median_f64(&d50s),
+                median_f64(&b99s),
+                median_f64(&d99s),
+            )
+        } else {
+            let b50 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p50_ns as f64));
+            let c50 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p50_ns as f64));
+            let b99 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p99_ns as f64));
+            let c99 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p99_ns as f64));
+            (b50, c50 - b50, b99, c99 - b99)
+        };
 
         let m50 = margin.margin_ns(base_p50);
         let m99 = margin.margin_ns(base_p99);
-        if (cand_p50 - base_p50) <= m50 && (cand_p99 - base_p99) <= m99 {
+        if diff_p50 <= m50 && diff_p99 <= m99 {
             in_margin_shards += 1;
         }
     }
@@ -5407,8 +5433,12 @@ fn evaluate_pair_slice_network_health(
                 .unwrap_or(0.0)
         };
         let excess_retrans = cand_sum - base_sum;
-        let excess_rate = (excess_retrans as f64) / (cand_out_segs.max(1) as f64);
-        let nontrivial_increase = mean >= 1.0 || excess_rate >= 0.0005;
+        let nontrivial_increase = if cand_out_segs > 0 {
+            let excess_rate = (excess_retrans as f64) / (cand_out_segs as f64);
+            mean >= 1.0 && excess_rate >= 0.001
+        } else {
+            mean >= 1.0
+        };
         if p_increase < alpha && nontrivial_increase {
             violations.push(format!(
                 "{ns_label}.TcpRetransSegs increased in LAN scenario `{scen}`: candidate={cand_sum} > baseline={base_sum} (paired p={p_increase:.4} < {alpha})"
