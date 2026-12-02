@@ -340,6 +340,7 @@ fn sample_tune_report_and_fit() -> (EmitReport, FitResult) {
                 PathBuf::from("report.md"),
             ],
         }),
+        realpath_validation: None,
         notes: vec!["emitted class-specific sysctl companion for Intel and AMD".to_owned()],
     };
 

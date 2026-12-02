@@ -958,6 +958,7 @@ receive_window = ["bdp", "bdp * 2", "bdp * 4"]
         written_files: Vec::new(),
         ingested_files: Vec::new(),
         tune_bundle: None,
+        realpath_validation: None,
         notes: Vec::new(),
     };
 

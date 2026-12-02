@@ -3540,6 +3540,15 @@ pub struct EmitOptions {
     pub workflow_run: Option<String>,
     /// Hard-fail if any expected confirm shard in `plan.json` is missing.
     pub strict_shards: bool,
+    /// Optional directory containing `realpath-*.json` artifacts from Lightsail
+    /// real-path confirmation (§10.6–§10.8).
+    pub realpath_dir: Option<PathBuf>,
+    /// Optional explicit list of `realpath-*.json` artifacts.
+    pub realpath_files: Vec<PathBuf>,
+    /// Optional precomputed `calibration.json` produced by `cargo tokio-tune calibrate`.
+    /// When omitted and real-path artifacts contain path probes, calibration is
+    /// derived automatically from those probes.
+    pub calibration_path: Option<PathBuf>,
 }
 
 impl EmitOptions {
@@ -3561,6 +3570,9 @@ impl EmitOptions {
             git_rev: None,
             workflow_run: None,
             strict_shards: false,
+            realpath_dir: None,
+            realpath_files: Vec::new(),
+            calibration_path: None,
         }
     }
 }
@@ -3713,6 +3725,83 @@ pub fn run_emit(
         .iter()
         .map(|s| (s.name.as_str(), s.is_lan()))
         .collect();
+
+    // Optional §10.6–§10.8 real-path validation artifacts & netem calibration.
+    let mut rp_paths: BTreeSet<PathBuf> = opts.realpath_files.iter().cloned().collect();
+    if let Some(ref rp_dir) = opts.realpath_dir {
+        let discovered = crate::realpath::discover_realpath_files(rp_dir).map_err(|e| {
+            PipelineError::InvalidInput {
+                field: "realpath_dir".to_owned(),
+                reason: e.to_string(),
+            }
+        })?;
+        rp_paths.extend(discovered);
+    }
+    let realpath_bundle: Option<crate::realpath::RealpathEvaluationBundle> = if rp_paths.is_empty()
+    {
+        None
+    } else {
+        let mut rp_artifacts = Vec::with_capacity(rp_paths.len());
+        for p in &rp_paths {
+            let art = crate::realpath::RealpathRunArtifact::from_file(p).map_err(|e| {
+                PipelineError::InvalidInput {
+                    field: "realpath".to_owned(),
+                    reason: e.to_string(),
+                }
+            })?;
+            if art.run_id != plan.run_id {
+                return Err(PipelineError::Integrity {
+                    reason: format!(
+                        "realpath artifact `{}` run_id `{}` does not match plan.json run_id `{}`",
+                        p.display(),
+                        art.run_id,
+                        plan.run_id
+                    ),
+                });
+            }
+            rp_artifacts.push(art);
+        }
+        let bundle =
+            crate::realpath::evaluate_realpath_artifacts(harness, &rp_artifacts).map_err(|e| {
+                PipelineError::InvalidInput {
+                    field: "realpath".to_owned(),
+                    reason: e.to_string(),
+                }
+            })?;
+        Some(bundle)
+    };
+
+    let calibration_opt: Option<crate::realpath::CalibrationReport> =
+        if let Some(ref cal_path) = opts.calibration_path {
+            let cal = crate::realpath::CalibrationReport::from_file(cal_path).map_err(|e| {
+                PipelineError::InvalidInput {
+                    field: "calibration".to_owned(),
+                    reason: e.to_string(),
+                }
+            })?;
+            Some(cal)
+        } else if let Some(ref bundle) = realpath_bundle {
+            let all_probes: Vec<_> = bundle
+                .artifacts
+                .iter()
+                .flat_map(|a| a.probes.iter().cloned())
+                .collect();
+            if all_probes.is_empty() {
+                None
+            } else {
+                let cal = crate::realpath::calibrate_scenarios_from_probes(harness, &all_probes)
+                    .map_err(|e| PipelineError::InvalidInput {
+                        field: "calibration".to_owned(),
+                        reason: e.to_string(),
+                    })?;
+                Some(cal)
+            }
+        } else {
+            None
+        };
+
+    let mut vetoed_candidates: Vec<crate::realpath::VetoedCandidateNotice> = Vec::new();
+    let mut free_tier_losses_accum: BTreeMap<String, Vec<f64>> = BTreeMap::new();
 
     let mut by_class: BTreeMap<String, Vec<&TrialRecord>> = BTreeMap::new();
     for (_, rec) in &records {
@@ -3978,13 +4067,21 @@ pub fn run_emit(
                         });
                         msg
                     });
+                let rp_verify_veto = realpath_bundle
+                    .as_ref()
+                    .and_then(|b| b.candidates.get(COMMITTED_CANDIDATE_ID))
+                    .filter(|ev| ev.vetoed);
+
                 let verdict = if !coh_errors.is_empty() {
                     ClassVerdict::CoherenceFailed
                 } else if eval.min_valid_pairs < harness.objective.min_pairs
                     || shard_gap_reason.is_some()
                 {
                     ClassVerdict::InsufficientCoverage
-                } else if !eval.all_guards_passed || eval.any_significant_regression {
+                } else if !eval.all_guards_passed
+                    || eval.any_significant_regression
+                    || rp_verify_veto.is_some()
+                {
                     ClassVerdict::Regressed
                 } else {
                     ClassVerdict::Verified
@@ -3994,11 +4091,23 @@ pub fn run_emit(
                 if !eval.failure_reasons.is_empty()
                     || !coh_errors.is_empty()
                     || shard_gap_reason.is_some()
+                    || rp_verify_veto.is_some()
                 {
                     let mut reasons = eval.failure_reasons;
                     reasons.extend(coh_errors.iter().cloned());
                     if let Some(gap_reason) = shard_gap_reason {
                         reasons.push(gap_reason);
+                    }
+                    if let Some(rp_ev) = rp_verify_veto {
+                        for r in &rp_ev.veto_reasons {
+                            reasons.push(format!("real-path regression: {r}"));
+                        }
+                        vetoed_candidates.push(crate::realpath::VetoedCandidateNotice {
+                            host_class: host_class.clone(),
+                            candidate_id: COMMITTED_CANDIDATE_ID.to_owned(),
+                            resolution: "verify gate failed (real-path regression)".to_owned(),
+                            reasons: rp_ev.veto_reasons.clone(),
+                        });
                     }
                     rejected.push(RejectedCandidateSummary {
                         candidate_id: COMMITTED_CANDIDATE_ID.to_owned(),
@@ -4220,12 +4329,40 @@ pub fn run_emit(
                     });
                 }
 
+                // Collect free-tier loss scores across all evaluated candidates for
+                // §10.8 Kendall τ-b sim-to-real rank correlation.
+                for ranked_cand in &ranking.ranked {
+                    free_tier_losses_accum
+                        .entry(ranked_cand.candidate_id.clone())
+                        .or_default()
+                        .push(ranked_cand.mean_loss);
+                }
+                for (cid, ev) in &evaluated {
+                    if !free_tier_losses_accum.contains_key(cid) {
+                        let ratios: Vec<f64> = ev
+                            .ranking_scores
+                            .iter()
+                            .filter(|s| s.baseline_peak_p99_ns > 0.0)
+                            .map(|s| s.peak_p99_ns / s.baseline_peak_p99_ns)
+                            .collect();
+                        if !ratios.is_empty() {
+                            let mean = ratios.iter().sum::<f64>() / (ratios.len() as f64);
+                            free_tier_losses_accum
+                                .entry(cid.clone())
+                                .or_default()
+                                .push(mean);
+                        }
+                    }
+                }
+
                 // Choose the top ranked eligible candidate ONLY if it meets the
                 // configured paired replicate AND independent shard coverage
                 // thresholds (`min_pairs` and `min_shards_per_class`), beats
                 // baseline (`mean_loss < 1.0`), improves significantly in at
-                // least one required scenario, and has zero significant regressions.
+                // least one required scenario, has zero significant regressions,
+                // AND is NOT vetoed by real-path validation (§10.7).
                 let mut chosen: Option<&PairedCandidateEvaluation> = None;
+                let mut pending_vetoes: Vec<(String, Vec<String>)> = Vec::new();
                 for ranked_cand in &ranking.ranked {
                     let eval = &evaluated[&ranked_cand.candidate_id];
                     if eval.min_valid_pairs < harness.objective.min_pairs {
@@ -4260,6 +4397,24 @@ pub fn run_emit(
                         continue;
                     }
                     if ranked_cand.mean_loss < 1.0 && eval.any_significant_improvement {
+                        if let Some(rp_ev) = realpath_bundle
+                            .as_ref()
+                            .and_then(|b| b.candidates.get(&eval.candidate_id))
+                            && rp_ev.vetoed
+                        {
+                            let mut v_reasons = Vec::with_capacity(rp_ev.veto_reasons.len());
+                            for r in &rp_ev.veto_reasons {
+                                v_reasons.push(format!("vetoed by real-path validation: {r}"));
+                            }
+                            rejected.push(RejectedCandidateSummary {
+                                candidate_id: eval.candidate_id.clone(),
+                                knobs: eval.knobs.clone(),
+                                reasons: v_reasons,
+                            });
+                            pending_vetoes
+                                .push((eval.candidate_id.clone(), rp_ev.veto_reasons.clone()));
+                            continue;
+                        }
                         chosen = Some(eval);
                         break;
                     }
@@ -4270,6 +4425,22 @@ pub fn run_emit(
                             "no statistically significant improvement over baseline (mean_loss={:.4})",
                             ranked_cand.mean_loss
                         )],
+                    });
+                }
+
+                for (vetoed_cid, veto_reasons) in pending_vetoes {
+                    let resolution = match chosen {
+                        Some(replacement) => format!("downgraded to {}", replacement.candidate_id),
+                        None => "downgraded to keep_defaults".to_owned(),
+                    };
+                    notes.push(format!(
+                        "{host_class}: free-tier winner `{vetoed_cid}` vetoed by real-path validation ({resolution})"
+                    ));
+                    vetoed_candidates.push(crate::realpath::VetoedCandidateNotice {
+                        host_class: host_class.clone(),
+                        candidate_id: vetoed_cid,
+                        resolution,
+                        reasons: veto_reasons,
                     });
                 }
 
@@ -4399,6 +4570,14 @@ pub fn run_emit(
                 && per_class_reports
                     .values()
                     .all(|cls| cls.verdict.passes_verify());
+            let realpath_validation = realpath_bundle.as_ref().map(|b| {
+                b.build_summary(
+                    COMMITTED_CANDIDATE_ID,
+                    &BTreeMap::new(),
+                    vetoed_candidates.clone(),
+                    calibration_opt.as_ref(),
+                )
+            });
             let mut report = EmitReport {
                 schema_version: PIPELINE_SCHEMA_VERSION,
                 service: opts.service.clone(),
@@ -4413,6 +4592,7 @@ pub fn run_emit(
                 per_class: per_class_reports,
                 written_files: Vec::new(),
                 tune_bundle: carried_tune_bundle,
+                realpath_validation,
                 notes,
             };
             let report_md = render_emit_report_md(&report);
@@ -4495,6 +4675,29 @@ pub fn run_emit(
                 && missing_shards.is_empty()
                 && coverage_gaps.is_empty();
 
+            let free_tier_losses: BTreeMap<String, f64> = free_tier_losses_accum
+                .iter()
+                .filter(|(_, vals)| !vals.is_empty())
+                .map(|(cid, vals)| (cid.clone(), vals.iter().sum::<f64>() / (vals.len() as f64)))
+                .collect();
+            let primary_selected_id = per_class_reports
+                .values()
+                .find(|c| c.verdict == ClassVerdict::Adopt)
+                .map(|c| c.selected_candidate_id.as_str())
+                .unwrap_or(BASELINE_CANDIDATE_ID);
+            let realpath_validation = realpath_bundle.as_ref().map(|b| {
+                b.build_summary(
+                    primary_selected_id,
+                    &free_tier_losses,
+                    vetoed_candidates.clone(),
+                    calibration_opt.as_ref(),
+                )
+            });
+            let validated_on = realpath_validation
+                .as_ref()
+                .map(crate::realpath::build_validated_on_entries)
+                .unwrap_or_default();
+
             let confirmed_classes: Vec<String> = per_class_reports
                 .values()
                 .filter(|c| !c.shards_observed.is_empty())
@@ -4507,7 +4710,7 @@ pub fn run_emit(
                 classes: confirmed_classes.clone(),
                 scenarios: plan.scenarios.clone(),
                 workflow_run: opts.workflow_run.clone(),
-                validated_on: Vec::new(),
+                validated_on,
             };
             // Synthesize `profile.toml` starting from the measured untuned
             // defaults profile (`baseline_defaults_profile`) overlaid with each
@@ -4774,6 +4977,7 @@ pub fn run_emit(
                 per_class: per_class_reports,
                 written_files: Vec::new(),
                 tune_bundle: None,
+                realpath_validation,
                 notes,
             };
 
@@ -4788,6 +4992,29 @@ pub fn run_emit(
                 let profile_path = out_dir.join("profile.toml");
                 write_regular_file_nofollow(&profile_path, profile_toml.as_bytes())?;
                 report.written_files.push(profile_path);
+
+                // If real-path calibration detected scenario drift, emit the
+                // proposed `calibrated-tokio-tune.toml` and `calibration.diff`
+                // into the same bundle so the PR updates `[[scenario]]` (§10.7).
+                if let Some(ref cal) = calibration_opt
+                    && cal.any_drift
+                {
+                    let updated_harness =
+                        crate::realpath::apply_calibration_to_harness(harness, cal);
+                    let cal_toml = toml::to_string_pretty(&updated_harness).map_err(|e| {
+                        PipelineError::InvalidInput {
+                            field: "calibration".to_owned(),
+                            reason: format!("failed to serialize calibrated tokio-tune.toml: {e}"),
+                        }
+                    })?;
+                    let cal_toml_path = out_dir.join("calibrated-tokio-tune.toml");
+                    write_regular_file_nofollow(&cal_toml_path, cal_toml.as_bytes())?;
+                    report.written_files.push(cal_toml_path);
+
+                    let cal_diff_path = out_dir.join("calibration.diff");
+                    write_regular_file_nofollow(&cal_diff_path, cal.unified_diff.as_bytes())?;
+                    report.written_files.push(cal_diff_path);
+                }
 
                 // Write base companion sysctl/99-<svc>.conf, 3-bucket k8s YAML,
                 // host-notes.md (including class-specific companion deployment
@@ -5036,6 +5263,8 @@ fn is_retirable_bundle_rel_path(rel: &Path, prev_service: &str) -> bool {
             };
             name == "k8s-unsafe-sysctls.yaml"
                 || name == "k8s-node-sysctls.yaml"
+                || name == "calibrated-tokio-tune.toml"
+                || name == "calibration.diff"
                 || (name.ends_with(".yaml")
                     && (name.starts_with("k8s-sysctls.")
                         || name.starts_with("k8s-unsafe-sysctls.")

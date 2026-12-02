@@ -821,6 +821,11 @@ pub fn render_report_summary_md(report: &EmitReport, opts: &ReportSummaryOptions
         out.push('\n');
     }
 
+    if let Some(ref rp) = report.realpath_validation {
+        out.push_str(&render_realpath_validation_md(rp));
+        out.push('\n');
+    }
+
     // §9.5 Transferability caveats table.
     out.push_str(
         "### Transferability caveats (`docs/design.md` §9.5)\n\n\
@@ -849,6 +854,145 @@ pub fn render_report_summary_md(report: &EmitReport, opts: &ReportSummaryOptions
             footer_parts.push(format!("🔀 {pr}"));
         }
         let _ = writeln!(out, "{}", footer_parts.join(" · "));
+    }
+
+    out
+}
+
+/// Render the §10.8 **Real-path validation** Markdown section for
+/// `GITHUB_STEP_SUMMARY` and `report.md`.
+#[must_use]
+pub fn render_realpath_validation_md(rp: &crate::realpath::RealpathValidationSummary) -> String {
+    use crate::realpath::{RealpathVerdict, format_ms_compact, format_pct_compact};
+
+    let mut out = String::new();
+    for topo in &rp.topologies {
+        let provider_label = if topo.provider.eq_ignore_ascii_case("lightsail") {
+            "Lightsail".to_owned()
+        } else {
+            sanitize_md_inline(&topo.provider)
+        };
+        let topo_label = sanitize_md_inline(&topo.topology);
+        let cost_suffix = topo
+            .cost_usd
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .map(|c| format!(" · ${c:.2}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "### 🌍 Real-path validation ({provider_label} · {topo_label}{cost_suffix})\n"
+        );
+        let _ = writeln!(
+            out,
+            "| Path | RTT p50 / loss | Peak p99 baseline → tuned | Low-load | Verdict |"
+        );
+        let _ = writeln!(out, "|---|---|---|---|---|");
+        for path in &topo.paths {
+            let path_label = if path.same_region {
+                format!("{} (same region)", sanitize_md_inline(&path.to_region))
+            } else {
+                format!("→ {}", sanitize_md_inline(&path.to_region))
+            };
+            let rtt_loss = format!(
+                "{} / {}",
+                format_ms_compact(path.rtt_p50_ms),
+                format_pct_compact(path.loss_pct)
+            );
+            let peak_cell = match (path.baseline_peak_p99_ns, path.candidate_peak_p99_ns) {
+                (Some(base_ns), Some(cand_ns)) if base_ns > 0.0 => {
+                    let rel = path
+                        .peak_p99_rel_change
+                        .unwrap_or((cand_ns - base_ns) / base_ns);
+                    let pct_suffix = if rel.abs() >= 0.01 {
+                        format!(" ({})", format_rel_pct(rel))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{} → {} ms{pct_suffix}",
+                        format_ms(base_ns),
+                        format_ms(cand_ns)
+                    )
+                }
+                _ => "—".to_owned(),
+            };
+            let low_load = if path.low_load_equivalent {
+                "➖ equivalent"
+            } else {
+                "❌ not equivalent"
+            };
+            let verdict = match path.verdict {
+                RealpathVerdict::Adopt => "✅",
+                RealpathVerdict::KeepDefaults => "➖",
+                RealpathVerdict::VetoedRegression => "❌ vetoed",
+                RealpathVerdict::InsufficientData => "⚠️ insufficient",
+            };
+            let _ = writeln!(
+                out,
+                "| {path_label} | {rtt_loss} | {peak_cell} | {low_load} | {verdict} |"
+            );
+        }
+        out.push('\n');
+    }
+
+    if let Some(ref kt) = rp.kendall_tau {
+        let low_note = if kt.low_agreement {
+            " ⚠️ low agreement — free-tier emulation needs calibration"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "**Sim-to-real agreement:** Kendall τ = {:.2} across top-{} candidates (free-tier rank vs real-path rank){low_note}",
+            kt.tau, kt.common_candidates
+        );
+    }
+
+    if !rp.calibration_lines.is_empty() {
+        let joined: Vec<String> = rp
+            .calibration_lines
+            .iter()
+            .map(|l| sanitize_md_inline(l))
+            .collect();
+        let _ = writeln!(out, "**Netem calibration drift:** {}", joined.join("; "));
+    }
+
+    if rp.total_blocks > 0 {
+        if rp.voided_blocks > 0 && !rp.voided_breakdown.is_empty() {
+            let parts: Vec<String> = rp
+                .voided_breakdown
+                .iter()
+                .map(|(bucket, count)| format!("{count} {}", sanitize_md_inline(bucket)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "**Voided blocks:** {} / {} ({})",
+                rp.voided_blocks,
+                rp.total_blocks,
+                parts.join(", ")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "**Voided blocks:** {} / {}",
+                rp.voided_blocks, rp.total_blocks
+            );
+        }
+    }
+
+    if !rp.vetoed_candidates.is_empty() {
+        let _ = writeln!(out, "\n**Real-path vetoes (downgraded):**");
+        for v in &rp.vetoed_candidates {
+            let reasons: Vec<String> = v.reasons.iter().map(|r| sanitize_md_inline(r)).collect();
+            let _ = writeln!(
+                out,
+                "- {} ({}): {} — {}",
+                format_code_span(&v.candidate_id),
+                format_code_span(&v.host_class),
+                sanitize_md_inline(&v.resolution),
+                reasons.join("; ")
+            );
+        }
     }
 
     out
