@@ -150,6 +150,17 @@ for jname, job in jobs.items():
             errors.append(
                 f"{prod_path}: `confirm` job must not hard-code `prod-confirm-bin-X64` (breaks ARM64 larger runners)"
             )
+        plan_has_explicit_arch = False
+        for step in job.get("steps") or []:
+            run_s = str(step.get("run") or "") if isinstance(step, dict) else ""
+            if "cargo-tokio-tune plan" in run_s:
+                plan_block = run_s.split("cargo-tokio-tune plan", 1)[1].split("cargo-tokio-tune confirm", 1)[0]
+                if '--runner-arch "$RUNNER_ARCH_TOKEN"' in plan_block:
+                    plan_has_explicit_arch = True
+        if not plan_has_explicit_arch:
+            errors.append(
+                f"{prod_path}: `confirm` job must pass `--runner-arch \"$RUNNER_ARCH_TOKEN\"` into `cargo-tokio-tune plan` so custom ARM64 runner labels produce matching ARM64 shards"
+            )
         if "--ca-cert ./.tokio-tune-work/ca.pem" not in confirm_text:
             errors.append(
                 f"{prod_path}: `confirm` job must pass `--ca-cert ./.tokio-tune-work/ca.pem` so Quinn workloads can verify the generated CA"

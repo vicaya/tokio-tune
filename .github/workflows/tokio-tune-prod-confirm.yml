@@ -258,6 +258,7 @@ jobs:
             --min-shards-per-class 1 \
             --confirm-replicates "$REPLICATES" \
             --runner "$PLAN_RUNNER_LABEL" \
+            --runner-arch "$RUNNER_ARCH_TOKEN" \
             --profile "$PROFILE" \
             --out plan.json > /dev/null
 

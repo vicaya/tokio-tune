@@ -780,6 +780,29 @@ fn static_security_check_confirms_zero_pull_request_triggers_on_prod_confirm_wor
         "checker must reject omitting ubuntu-24.04-arm from build matrix"
     );
 
+    // H. Omitting `--runner-arch "$RUNNER_ARCH_TOKEN"` from `plan` -> MUST FAIL!
+    let bad_plan_no_arch = dir.join("bad-prod-plan-no-arch.yml");
+    fs::write(
+        &bad_plan_no_arch,
+        prod_raw.replacen(
+            "            --runner \"$PLAN_RUNNER_LABEL\" \\\n            --runner-arch \"$RUNNER_ARCH_TOKEN\" \\",
+            "            --runner \"$PLAN_RUNNER_LABEL\" \\",
+            1,
+        ),
+    )
+    .unwrap();
+    assert!(
+        !Command::new("sh")
+            .arg(&script)
+            .arg(&bad_plan_no_arch)
+            .arg(&pr_wf)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "checker must reject omitting --runner-arch from cargo-tokio-tune plan"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -895,6 +918,184 @@ sys.exit(1)
         "unexpected self-hosted outputs: {outputs}"
     );
     assert!(outputs.contains("plan_runner_label=tokio-tune-prod-confirm"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prod_confirm_plan_honors_explicit_runner_arch_for_custom_arm64_label() {
+    use cargo_tokio_tune::cli::run_with_args;
+    use cargo_tokio_tune::pipeline::{PlanManifest, validate_shard_output_path};
+
+    let dir = temp_dir("prod-large-arm64");
+    let cfg_path = dir.join("tokio-tune.toml");
+    let profile_path = dir.join("profile.toml");
+    let plan_arm64_path = dir.join("plan-arm64.json");
+    let plan_inferred_path = dir.join("plan-inferred.json");
+
+    fs::write(
+        &cfg_path,
+        r#"
+[target]
+run = "./bin/ref-server --http 10.200.2.2:8080"
+ready = { http = "http://10.200.2.2:8080/healthz" }
+[[workload]]
+name = "http"
+driver = "http1"
+target = "10.200.2.2:8080"
+path = "/echo"
+weight = 1.0
+[[scenario]]
+name = "lan"
+netem = { delay = "1ms" }
+[slo]
+p99 = "50ms"
+"#,
+    )
+    .unwrap();
+    fs::write(&profile_path, "schema_version = 2\n").unwrap();
+
+    // 1. Custom label `prod-large` on an ARM64 larger runner with explicit `--runner-arch ARM64`:
+    //    must retain `prod-large` as metadata while generating `shard-0-ARM64` and `confirm-0-ARM64.jsonl`.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "plan",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--mode",
+            "verify",
+            "--service",
+            "ref-server",
+            "--run-id",
+            "prod-arm64-1",
+            "--shards",
+            "1",
+            "--min-shards-per-class",
+            "1",
+            "--confirm-replicates",
+            "6",
+            "--runner",
+            "prod-large",
+            "--runner-arch",
+            "ARM64",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--out",
+            plan_arm64_path.to_str().unwrap(),
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+
+    let plan = PlanManifest::from_file(&plan_arm64_path).unwrap();
+    assert_eq!(plan.runners, vec!["prod-large".to_owned()]);
+    assert_eq!(plan.matrix.runner, vec!["prod-large".to_owned()]);
+    assert_eq!(plan.expected_confirm_shards.len(), 1);
+    let exp = &plan.expected_confirm_shards[0];
+    assert_eq!(
+        exp.runner, "prod-large",
+        "custom runner label must be retained as metadata"
+    );
+    assert_eq!(exp.arch, "ARM64");
+    assert_eq!(exp.shard_id, "shard-0-ARM64");
+    assert_eq!(exp.expected_file, "confirm-0-ARM64.jsonl");
+
+    // Subsequent `confirm --shard 0 --runner-arch ARM64 --out confirm-0-ARM64.jsonl` validates cleanly!
+    let validated_shard_id = validate_shard_output_path(
+        "confirm",
+        0,
+        "ARM64",
+        &plan.expected_confirm_shards,
+        Some(Path::new("confirm-0-ARM64.jsonl")),
+    )
+    .unwrap();
+    assert_eq!(validated_shard_id, "shard-0-ARM64");
+
+    // 2. Contrast: without `--runner-arch`, `prod-large` infers X64 and rejects `confirm-0-ARM64.jsonl`.
+    out.clear();
+    err.clear();
+    run_with_args(
+        [
+            "cargo-tokio-tune",
+            "plan",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--mode",
+            "verify",
+            "--service",
+            "ref-server",
+            "--run-id",
+            "prod-arm64-2",
+            "--shards",
+            "1",
+            "--min-shards-per-class",
+            "1",
+            "--confirm-replicates",
+            "6",
+            "--runner",
+            "prod-large",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--out",
+            plan_inferred_path.to_str().unwrap(),
+        ],
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let inferred = PlanManifest::from_file(&plan_inferred_path).unwrap();
+    assert_eq!(inferred.expected_confirm_shards[0].arch, "X64");
+    assert!(
+        validate_shard_output_path(
+            "confirm",
+            0,
+            "ARM64",
+            &inferred.expected_confirm_shards,
+            Some(Path::new("confirm-0-ARM64.jsonl")),
+        )
+        .is_err(),
+        "without explicit --runner-arch, ARM64 confirm on prod-large is rejected by inferred X64 plan"
+    );
+
+    // 3. Ambiguous `--runner-arch` combined with multiple `--runner` labels must fail closed.
+    out.clear();
+    err.clear();
+    let multi_err = run_with_args(
+        [
+            "cargo-tokio-tune",
+            "plan",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--mode",
+            "verify",
+            "--service",
+            "ref-server",
+            "--run-id",
+            "prod-arm64-3",
+            "--shards",
+            "1",
+            "--runner",
+            "ubuntu-24.04",
+            "--runner",
+            "ubuntu-24.04-arm",
+            "--runner-arch",
+            "ARM64",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--out",
+            dir.join("never.json").to_str().unwrap(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert!(
+        multi_err.is_err(),
+        "passing --runner-arch with multiple --runner labels must be rejected"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

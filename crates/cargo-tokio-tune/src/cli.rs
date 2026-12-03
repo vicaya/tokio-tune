@@ -602,6 +602,12 @@ pub struct PlanArgs {
     #[arg(long = "runner", value_delimiter = ',')]
     pub runners: Vec<String>,
 
+    /// Explicit canonical architecture token (e.g. `X64` or `ARM64` from
+    /// GitHub Actions `runner.arch`) for a single custom `--runner` label while
+    /// preserving the custom label as metadata.
+    #[arg(long)]
+    pub runner_arch: Option<String>,
+
     /// Base (`tune`) or committed (`verify`, required) `profile.toml`.
     #[arg(short, long)]
     pub profile: Option<PathBuf>,
@@ -2126,6 +2132,7 @@ fn run_plan_cmd<W: Write>(args: PlanArgs, stdout: &mut W) -> Result<(), CliError
         shards: args.shards,
         confirm_shards: args.confirm_shards,
         runners: args.runners,
+        runner_arch: args.runner_arch,
         points: args.points,
         seed: args.seed,
         profile_path: args.profile,
