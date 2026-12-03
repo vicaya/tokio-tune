@@ -483,6 +483,7 @@ impl TrialExecutor for PruningSimExecutor {
                 verified_active: true,
                 observed_packets: completed,
             }),
+            ebpf_cid_evidence: None,
             host_steal_pct: Some(0.0),
             status: TrialStatus::Valid,
             timestamp_unix_ms: 1_700_000_000_000,

@@ -1917,6 +1917,10 @@ pub struct TrialRecord {
     /// Client endpoint `tc -s qdisc show` verification proof (§7.2, §8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_qdisc: Option<TrialQdiscProof>,
+    /// Listener-specific eBPF `BPF_PROG_TYPE_SK_REUSEPORT` QUIC CID-steering
+    /// evidence captured during confirmation (`None` when not probed, §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ebpf_cid_evidence: Option<crate::topology::EbpfCidProbeResult>,
     /// Flat map of candidate knob settings (`"<section>.<knob>"` or sysctl key → value).
     #[serde(default)]
     pub knobs: BTreeMap<String, KnobValue>,

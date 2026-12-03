@@ -425,6 +425,7 @@ impl TrialExecutor for SyntheticExecutor {
                 verified_active: true,
                 observed_packets: 256,
             }),
+            ebpf_cid_evidence: None,
             knobs: req.knobs.clone(),
             status,
             timestamp_unix_ms: 1_700_000_000_000 + self.call_counter as u64,
@@ -2160,6 +2161,7 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
             verified_active: true,
             observed_packets: 256,
         }),
+        ebpf_cid_evidence: None,
         knobs,
         status: TrialStatus::Valid,
         timestamp_unix_ms: 1_700_000_000_000,
@@ -2941,6 +2943,7 @@ receive_window = "bdp"
                             client_netns: Some(clean_netns_delta(0, 0)),
                             server_qdisc: None,
                             client_qdisc: None,
+                            ebpf_cid_evidence: None,
                             knobs: rec_knobs,
                             status: TrialStatus::Valid,
                             timestamp_unix_ms: 1_700_000_000_000,
@@ -4003,6 +4006,7 @@ max_buf_size = "32KiB"
                                     client_netns: Some(clean_netns_delta(0, 0)),
                                     server_qdisc: None,
                                     client_qdisc: None,
+                                    ebpf_cid_evidence: None,
                                     knobs: rec_knobs,
                                     status: TrialStatus::Valid,
                                     timestamp_unix_ms: 1_700_000_000_000,
@@ -4378,6 +4382,7 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
                                 client_netns: Some(clean_netns_delta(0, 0)),
                                 server_qdisc: None,
                                 client_qdisc: None,
+                                ebpf_cid_evidence: None,
                                 knobs: rec_knobs,
                                 status: TrialStatus::Valid,
                                 timestamp_unix_ms: 1_700_000_000_000,
@@ -4504,6 +4509,7 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
                 client_netns: Some(clean_netns_delta(0, 0)),
                 server_qdisc: None,
                 client_qdisc: None,
+                ebpf_cid_evidence: None,
                 knobs: BTreeMap::new(),
                 status: TrialStatus::Valid,
                 timestamp_unix_ms: 1_700_000_000_000,
@@ -4615,6 +4621,7 @@ fn round4_review_invariants_same_shard_fit_tune_verify_tune_retire_and_confirm_p
                 client_netns: Some(clean_netns_delta(0, 0)),
                 server_qdisc: None,
                 client_qdisc: None,
+                ebpf_cid_evidence: None,
                 knobs: knobs.clone(),
                 status: TrialStatus::Valid,
                 timestamp_unix_ms: 1_700_000_000_000,
@@ -4838,6 +4845,7 @@ fn round4_review_invariants_same_shard_fit_tune_verify_tune_retire_and_confirm_p
                                 client_netns: Some(clean_netns_delta(0, 0)),
                                 server_qdisc: None,
                                 client_qdisc: None,
+                                ebpf_cid_evidence: None,
                                 knobs: rec_knobs,
                                 status: TrialStatus::Valid,
                                 timestamp_unix_ms: 1_700_000_000_000,
@@ -5496,6 +5504,7 @@ send_window = "bdp"
                             client_netns: Some(clean_netns_delta(0, 0)),
                             server_qdisc: None,
                             client_qdisc: None,
+                            ebpf_cid_evidence: None,
                             knobs: knobs.clone(),
                             status: TrialStatus::Valid,
                             timestamp_unix_ms: 1_700_000_000_000,
@@ -6153,6 +6162,7 @@ net.core.somaxconn = 4096
                             client_netns: Some(clean_netns_delta(0, 0)),
                             server_qdisc: None,
                             client_qdisc: None,
+                            ebpf_cid_evidence: None,
                             knobs: BTreeMap::new(),
                             status: TrialStatus::Valid,
                             timestamp_unix_ms: 1_700_000_000_000,
@@ -7263,6 +7273,7 @@ net.core.netdev_max_backlog = 24576
                         verified_active: true,
                         observed_packets: 256,
                     }),
+                    ebpf_cid_evidence: None,
                     knobs: if is_base {
                         BTreeMap::new()
                     } else {
@@ -8308,7 +8319,10 @@ fn round9_review_invariants_legacy_plan_hash_filter_and_explored_unconfirmed_cla
 #[test]
 fn round10_review_invariants_baseline_defaults_profile_and_per_shard_replicate_caps() {
     let dir = temp_dir("round10-invariants");
-    let harness = HarnessConfig::from_toml_str(SAMPLE_TUNE_HARNESS).unwrap();
+    let mut harness = HarnessConfig::from_toml_str(SAMPLE_TUNE_HARNESS).unwrap();
+    // `tuned_multi_section` below intentionally configures `quinn.public.endpoints = 4`
+    // with `reuse_port = true` to verify multi-section baseline stripping & emit.
+    harness.topology.allow_unsafe_reuseport_migration = true;
     let cfg_path = dir.join("tokio-tune.toml");
     fs::write(&cfg_path, SAMPLE_TUNE_HARNESS).unwrap();
     let intel = fp_intel();

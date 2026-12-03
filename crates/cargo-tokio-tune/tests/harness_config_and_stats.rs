@@ -231,6 +231,7 @@ fn make_trial_record(candidate_id: &str, is_baseline: bool, regime: Regime) -> T
         client_netns: Some(make_complete_delta("net:[1002]", 0, 0, 1, Some(0), Some(0))),
         server_qdisc: None,
         client_qdisc: None,
+        ebpf_cid_evidence: None,
         knobs,
         status: TrialStatus::Valid,
         timestamp_unix_ms: 1_764_000_000_000,

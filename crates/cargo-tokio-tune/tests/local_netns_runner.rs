@@ -374,6 +374,7 @@ fn make_clean_observation() -> TrialAttemptObservation {
         nstat_client_before: Some(make_nstat_map(500, 500, 2, 100, 100, 0)),
         nstat_client_after: Some(make_nstat_map(1500, 1500, 2, 500, 500, 0)),
         loadgen_reports: vec![make_clean_loadgen_report(1000.0, Some(0.35))],
+        ebpf_cid_evidence: None,
     }
 }
 

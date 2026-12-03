@@ -3856,6 +3856,8 @@ pub fn run_emit(
     let mut adopted_by_class: BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)> =
         BTreeMap::new();
     let mut class_qdisc_proofs: BTreeMap<String, VerifiedQdisc> = BTreeMap::new();
+    let mut class_ebpf_samples: BTreeMap<String, Vec<Option<crate::topology::EbpfCidProbeResult>>> =
+        BTreeMap::new();
     let mut class_cpu_guard_passed: BTreeMap<String, bool> = BTreeMap::new();
     let mut class_page_sizes: BTreeMap<String, Option<u64>> = BTreeMap::new();
     let mut observed_fps_by_class: BTreeMap<String, Vec<HostFingerprint>> = BTreeMap::new();
@@ -4065,7 +4067,7 @@ pub fn run_emit(
                 if let Some(ref mut vq) = committed_searched.searched.default_qdisc {
                     *vq = summarize_verified_qdisc_for_trials(&vq.qdisc, committed_recs);
                 }
-                let (coh_errors, coh_warnings, _) = check_profile_coherence(
+                let (mut coh_errors, mut coh_warnings, _) = check_profile_coherence(
                     &committed_or_base,
                     &representative_fp,
                     opts,
@@ -4076,6 +4078,46 @@ pub fn run_emit(
                     committed_searched.searched,
                     committed_searched.keep_kernel_defaults,
                 )?;
+                let verify_quinn_endpoints: BTreeMap<String, usize> = committed_or_base
+                    .resolve(&representative_fp)
+                    .ok()
+                    .map(|res| {
+                        res.quinn
+                            .into_iter()
+                            .map(|(sec, q)| (sec, q.endpoints.unwrap_or(1)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let verify_max_endpoints =
+                    verify_quinn_endpoints.values().copied().max().unwrap_or(1);
+                let verify_required_listeners = crate::topology::resolve_required_quic_listeners(
+                    &harness.workloads,
+                    "0.0.0.0",
+                    &verify_quinn_endpoints,
+                    false,
+                );
+                let verify_ebpf_samples: Vec<Option<&crate::topology::EbpfCidProbeResult>> =
+                    committed_recs
+                        .iter()
+                        .filter(|r| matches!(r.status, TrialStatus::Valid))
+                        .map(|r| r.ebpf_cid_evidence.as_ref())
+                        .collect();
+                let verify_ebpf_probe = crate::topology::summarize_ebpf_cid_evidence_for_listeners(
+                    &verify_ebpf_samples,
+                    harness.topology.ebpf_cid_program.as_deref(),
+                    &verify_required_listeners,
+                    verify_max_endpoints,
+                );
+                let topo_guard =
+                    crate::topology::evaluate_profile_topology_safety_with_required_sockets(
+                        &committed_or_base,
+                        &harness.topology,
+                        &[representative_fp.cpus],
+                        verify_ebpf_probe.as_ref(),
+                        Some(verify_max_endpoints),
+                    );
+                coh_errors.extend(topo_guard.errors);
+                coh_warnings.extend(topo_guard.warnings);
 
                 let complete_shards = eval.complete_shards;
                 let shard_gap_reason =
@@ -4502,13 +4544,21 @@ pub fn run_emit(
                         );
                         class_cpu_guard_passed
                             .insert(host_class.clone(), win.idle_cpu_guard_passed);
+                        let win_recs = cand_records_by_id
+                            .get(&win.candidate_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        class_ebpf_samples.insert(
+                            host_class.clone(),
+                            win_recs
+                                .iter()
+                                .filter(|r| matches!(r.status, TrialStatus::Valid))
+                                .map(|r| r.ebpf_cid_evidence.clone())
+                                .collect(),
+                        );
                         if let Some(KnobValue::String(q)) =
                             win.knobs.get("sysctl.net.core.default_qdisc")
                         {
-                            let win_recs = cand_records_by_id
-                                .get(&win.candidate_id)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
                             class_qdisc_proofs.insert(
                                 host_class.clone(),
                                 summarize_verified_qdisc_for_trials(q, win_recs),
@@ -4796,6 +4846,130 @@ pub fn run_emit(
                 promote_shared_profile,
                 meta,
             )?;
+            let observed_vcpus: Vec<usize> = per_class_reports
+                .values()
+                .map(|r| r.host_fingerprint.cpus)
+                .collect();
+            let mut emitted_max_endpoints = 1usize;
+            for qcfg in emitted_profile.quinn.values() {
+                emitted_max_endpoints = emitted_max_endpoints.max(qcfg.endpoints.unwrap_or(1));
+                for ov in &qcfg.when {
+                    if let Some(ep) = ov.endpoints {
+                        emitted_max_endpoints = emitted_max_endpoints.max(ep);
+                    }
+                }
+            }
+            let mut tune_ebpf_probe: Option<crate::topology::EbpfCidProbeResult> = None;
+            if emitted_max_endpoints > 1 {
+                let mut verified_best: Option<crate::topology::EbpfCidProbeResult> = None;
+                let mut first_failure: Option<crate::topology::EbpfCidProbeResult> = None;
+                let mut any_missing_class = false;
+                let mut any_multi_class = false;
+
+                for (cls_name, cls_rep) in &per_class_reports {
+                    let cls_quinn_endpoints: BTreeMap<String, usize> = emitted_profile
+                        .resolve(&cls_rep.host_fingerprint)
+                        .ok()
+                        .map(|res| {
+                            res.quinn
+                                .into_iter()
+                                .map(|(sec, q)| (sec, q.endpoints.unwrap_or(1)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let cls_max_endpoints =
+                        cls_quinn_endpoints.values().copied().max().unwrap_or(1);
+                    if cls_max_endpoints > 1 {
+                        any_multi_class = true;
+                        let cls_required_listeners =
+                            crate::topology::resolve_required_quic_listeners(
+                                &harness.workloads,
+                                "0.0.0.0",
+                                &cls_quinn_endpoints,
+                                false,
+                            );
+                        let cls_samples: Vec<Option<&crate::topology::EbpfCidProbeResult>> =
+                            match class_ebpf_samples.get(cls_name) {
+                                Some(samples) => samples.iter().map(Option::as_ref).collect(),
+                                None => vec![None],
+                            };
+                        match crate::topology::summarize_ebpf_cid_evidence_for_listeners(
+                            &cls_samples,
+                            harness.topology.ebpf_cid_program.as_deref(),
+                            &cls_required_listeners,
+                            cls_max_endpoints,
+                        ) {
+                            None => any_missing_class = true,
+                            Some(summary) => {
+                                let ok = summary.has_listener_verified_proof(
+                                    harness.topology.ebpf_cid_program.as_deref(),
+                                ) && summary.listener_socket_count.unwrap_or(0)
+                                    >= cls_max_endpoints;
+                                if ok {
+                                    let replace = verified_best.as_ref().is_none_or(|b| {
+                                        summary.listener_socket_count.unwrap_or(0)
+                                            > b.listener_socket_count.unwrap_or(0)
+                                    });
+                                    if replace {
+                                        verified_best = Some(summary);
+                                    }
+                                } else if first_failure.is_none() {
+                                    first_failure = Some(summary);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                tune_ebpf_probe = if let Some(fail) = first_failure {
+                    Some(fail)
+                } else if any_missing_class {
+                    None
+                } else if any_multi_class {
+                    verified_best
+                } else {
+                    let mut fallback_endpoints: BTreeMap<String, usize> = BTreeMap::new();
+                    for (sec, qcfg) in &emitted_profile.quinn {
+                        let mut ep = qcfg.endpoints.unwrap_or(1);
+                        for ov in &qcfg.when {
+                            if let Some(w_ep) = ov.endpoints {
+                                ep = ep.max(w_ep);
+                            }
+                        }
+                        fallback_endpoints.insert(sec.clone(), ep);
+                    }
+                    let fallback_listeners = crate::topology::resolve_required_quic_listeners(
+                        &harness.workloads,
+                        "0.0.0.0",
+                        &fallback_endpoints,
+                        false,
+                    );
+                    let fallback_samples: Vec<Option<&crate::topology::EbpfCidProbeResult>> =
+                        class_ebpf_samples
+                            .values()
+                            .flat_map(|s| s.iter().map(Option::as_ref))
+                            .collect();
+                    crate::topology::summarize_ebpf_cid_evidence_for_listeners(
+                        &fallback_samples,
+                        harness.topology.ebpf_cid_program.as_deref(),
+                        &fallback_listeners,
+                        emitted_max_endpoints,
+                    )
+                };
+            }
+            let topo_guard = crate::topology::evaluate_profile_topology_safety(
+                &emitted_profile,
+                &harness.topology,
+                &observed_vcpus,
+                tune_ebpf_probe.as_ref(),
+            );
+            if !topo_guard.passed {
+                return Err(PipelineError::InvalidInput {
+                    field: "topology.reuseport".to_owned(),
+                    reason: topo_guard.errors.join("; "),
+                });
+            }
+            notes.extend(topo_guard.warnings.iter().cloned());
 
             // Choose the base bundle's target page size from observed worker
             // page sizes (preferring 4 KiB when mixed with larger page sizes so
@@ -5048,8 +5222,11 @@ pub fn run_emit(
                 // and live qdisc replacement instructions whenever class
                 // companions are emitted), and any class-specific companions
                 // using symlink-safe `write_regular_file_nofollow`.
-                let host_notes_md =
+                let mut host_notes_md =
                     render_bundle_host_notes_md(&bundle, &opts.service, &class_bundles);
+                if !topo_guard.advisory_notes_md.is_empty() {
+                    host_notes_md.push_str(&topo_guard.advisory_notes_md);
+                }
                 let mut sysctl_files: Vec<(PathBuf, &[u8])> = vec![
                     (
                         out_dir.join(format!("sysctl/99-{}.conf", opts.service)),

@@ -311,6 +311,7 @@ where
             client_netns: clean_netns(),
             server_qdisc,
             client_qdisc,
+            ebpf_cid_evidence: None,
             knobs: req.knobs.clone(),
             status: TrialStatus::Valid,
             timestamp_unix_ms: 1_700_000_000_000,
