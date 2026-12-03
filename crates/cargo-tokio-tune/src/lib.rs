@@ -10,5 +10,6 @@ pub mod lightsail;
 pub mod netns_runner;
 pub mod pipeline;
 pub mod provider;
+pub mod realpath;
 pub mod stats;
 pub mod sysctl;

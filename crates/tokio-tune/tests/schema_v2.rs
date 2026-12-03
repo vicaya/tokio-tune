@@ -850,3 +850,35 @@ fn profile_discovery_prefers_env_then_embedded_then_errors() {
 
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn validated_on_optional_pmtu_preserves_missing_and_accepts_numeric_profiles() {
+    let src = r#"
+schema_version = 2
+
+[[meta.validated_on]]
+provider = "lightsail"
+topology = "use1-hub"
+paths = [
+  { to = "eu-west-1", rtt_p50 = "68ms", loss = "0.01%", pmtu = 1500, verdict = "adopt" },
+  { to = "ap-northeast-1", rtt_p50 = "147ms", loss = "0.03%", verdict = "adopt" },
+]
+"#;
+    let prof = Profile::from_toml_str(src).unwrap();
+    let paths = &prof.meta.as_ref().unwrap().validated_on[0].paths;
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[0].pmtu, Some(1500));
+    assert_eq!(paths[1].pmtu, None);
+
+    // Round-trip serialization must keep `pmtu = 1500` on measured paths and omit `pmtu` when None.
+    let rendered = toml::to_string(&prof).unwrap();
+    let reparsed = Profile::from_toml_str(&rendered).unwrap();
+    let re_paths = &reparsed.meta.as_ref().unwrap().validated_on[0].paths;
+    assert_eq!(re_paths[0].pmtu, Some(1500));
+    assert_eq!(re_paths[1].pmtu, None);
+    assert_eq!(
+        rendered.matches("pmtu").count(),
+        1,
+        "missing PMTU must not be serialized as a fabricated numeric value:\n{rendered}"
+    );
+}

@@ -109,8 +109,9 @@ pub struct ValidatedPath {
     pub rtt_p50: DurationSpec,
     /// Measured packet loss rate.
     pub loss: Percent,
-    /// Measured path MTU in bytes.
-    pub pmtu: u16,
+    /// Measured path MTU in bytes, if DF-bit path MTU probing succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmtu: Option<u16>,
     /// Adoption verdict (e.g. `"adopt"`, `"keep_defaults"`, `"reject"`).
     pub verdict: String,
 }
@@ -687,7 +688,9 @@ fn validate_meta(meta: &Meta) -> Result<(), Error> {
                     reason: "rtt_p50 must be greater than zero".to_owned(),
                 });
             }
-            if path.pmtu < 576 {
+            if let Some(pmtu) = path.pmtu
+                && pmtu < 576
+            {
                 return Err(Error::Validation {
                     field: format!("{p_prefix}.pmtu"),
                     reason: "pmtu must be at least 576 bytes".to_owned(),

@@ -48,6 +48,10 @@ use crate::pipeline::{
     validate_safe_identifier, validate_shard_output_path, write_regular_file_nofollow,
 };
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
+use crate::realpath::{
+    RealpathRunArtifact, apply_calibration_to_harness, calibrate_scenarios_from_probes,
+    discover_realpath_files,
+};
 use crate::stats::{
     Regime, StatsError, append_trial_jsonl_to_writer, open_trial_jsonl_append_nofollow,
     read_trials_jsonl,
@@ -172,6 +176,9 @@ pub enum Command {
     /// the approval summary (`docs/design.md` §10.5, §10.7).
     #[command(name = "lightsail-plan")]
     LightsailPlan(LightsailPlanArgs),
+    /// Compare measured real-path probe statistics against `[[scenario]]` netem
+    /// settings and propose calibrated scenario updates (`docs/design.md` §10.7, §10.8).
+    Calibrate(CalibrateArgs),
     /// Internal readiness probe helper invoked inside `netns: server`.
     #[command(name = "internal-probe-ready", hide = true)]
     InternalProbeReady(InternalProbeReadyArgs),
@@ -901,6 +908,19 @@ pub struct EmitArgs {
     #[arg(long)]
     pub strict_shards: bool,
 
+    /// Optional directory containing `realpath-*.json` artifacts from Lightsail
+    /// real-path confirmation (§10.6–§10.8).
+    #[arg(long)]
+    pub realpath_dir: Option<PathBuf>,
+
+    /// Explicit `realpath-*.json` files to ingest (repeatable).
+    #[arg(long = "realpath")]
+    pub realpath_files: Vec<PathBuf>,
+
+    /// Optional `calibration.json` produced by `cargo tokio-tune calibrate`.
+    #[arg(long)]
+    pub calibration: Option<PathBuf>,
+
     /// Emit machine-readable JSON (`EmitReport`) instead of Markdown to stdout.
     #[arg(long)]
     pub json: bool,
@@ -996,6 +1016,39 @@ pub struct LightsailPlanArgs {
     /// while still completing the free-tier emit job, §10.7).
     #[arg(long)]
     pub skip_over_budget: bool,
+}
+
+/// Arguments for `cargo tokio-tune calibrate` (`docs/design.md` §10.7, §10.8).
+#[derive(Debug, Args)]
+pub struct CalibrateArgs {
+    /// Path to `tokio-tune.toml` harness configuration containing `[[scenario]]`.
+    #[arg(short, long)]
+    pub config: PathBuf,
+
+    /// Directory containing downloaded `realpath-*.json` artifacts.
+    #[arg(long)]
+    pub realpath_dir: Option<PathBuf>,
+
+    /// Explicit `realpath-*.json` files containing measured path probes (repeatable).
+    #[arg(long = "realpath")]
+    pub realpath_files: Vec<PathBuf>,
+
+    /// Path to write structured `calibration.json` report (default `"calibration.json"`).
+    #[arg(short, long, default_value = "calibration.json")]
+    pub out: PathBuf,
+
+    /// Optional output path to write the updated `tokio-tune.toml` with calibrated
+    /// `[[scenario]]` entries (only written when drift is detected or always if requested).
+    #[arg(long)]
+    pub write_config: Option<PathBuf>,
+
+    /// Optional output path to write the human-readable scenario diff.
+    #[arg(long)]
+    pub diff_out: Option<PathBuf>,
+
+    /// Emit machine-readable JSON (`CalibrationReport`) instead of diff/summary to stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Hidden helper arguments for `cargo-tokio-tune internal-probe-ready`.
@@ -1155,6 +1208,7 @@ where
         Command::Emit(args) => run_emit_cmd(args, stdout, stderr),
         Command::Summary(args) => run_summary_cmd(args, stdout),
         Command::LightsailPlan(args) => run_lightsail_plan_cmd(args, stdout, stderr),
+        Command::Calibrate(args) => run_calibrate_cmd(args, stdout),
         Command::InternalProbeReady(args) => run_internal_probe_ready(args),
         Command::InternalProbeSnapshot(args) => run_internal_probe_snapshot(args, stdout),
         Command::InternalProbeSocketCleanup(args) => {
@@ -2367,6 +2421,9 @@ fn run_emit_cmd<W1: Write, W2: Write>(
     opts.git_rev = args.git_rev;
     opts.workflow_run = args.workflow_run;
     opts.strict_shards = args.strict_shards;
+    opts.realpath_dir = args.realpath_dir;
+    opts.realpath_files = args.realpath_files;
+    opts.calibration_path = args.calibration;
 
     let outcome = run_emit(&harness, &plan, &opts)?;
     for missing in &outcome.report.missing_shards {
@@ -2584,6 +2641,53 @@ fn run_lightsail_plan_cmd<W1: Write, W2: Write>(
 
     if !args.skip_over_budget {
         plan.enforce_budget()?;
+    }
+    Ok(())
+}
+
+fn run_calibrate_cmd<W: Write>(args: CalibrateArgs, stdout: &mut W) -> Result<(), CliError> {
+    let harness = HarnessConfig::from_file(&args.config)?;
+    let mut paths: std::collections::BTreeSet<PathBuf> = args.realpath_files.into_iter().collect();
+    if let Some(ref dir) = args.realpath_dir {
+        paths.extend(discover_realpath_files(dir)?);
+    }
+    if paths.is_empty() {
+        return Err(CliError::Provider(ProviderError::InvalidInput {
+            field: "realpath".to_owned(),
+            reason: "calibrate requires at least one `--realpath <file>` or `--realpath-dir <dir>` artifact".to_owned(),
+        }));
+    }
+    let mut probes = Vec::new();
+    for p in &paths {
+        let art = RealpathRunArtifact::from_file(p)?;
+        probes.extend(art.probes);
+    }
+    let report = calibrate_scenarios_from_probes(&harness, &probes)?;
+    report.write_to_file(&args.out)?;
+
+    if let Some(ref diff_path) = args.diff_out {
+        write_regular_file_nofollow(diff_path, report.unified_diff.as_bytes())?;
+    }
+    if let Some(ref cfg_out) = args.write_config {
+        let updated = apply_calibration_to_harness(&harness, &report);
+        let toml_str = toml::to_string_pretty(&updated).map_err(|e| {
+            CliError::Provider(ProviderError::Telemetry {
+                reason: format!("serialize calibrated tokio-tune.toml: {e}"),
+            })
+        })?;
+        write_regular_file_nofollow(cfg_out, toml_str.as_bytes())?;
+    }
+
+    if args.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else if report.any_drift {
+        write!(stdout, "{}", report.unified_diff)?;
+    } else {
+        writeln!(
+            stdout,
+            "all {} probed scenario(s) within calibration tolerance",
+            report.entries.len()
+        )?;
     }
     Ok(())
 }

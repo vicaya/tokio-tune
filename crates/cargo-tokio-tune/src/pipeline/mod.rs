@@ -66,8 +66,9 @@ pub use stages::{
 };
 pub use summary::{
     KnobEffect, ReportSummaryOptions, ShardSummaryOptions, compute_knob_effects, escape_html_text,
-    format_pr_ref, render_missing_shard_summary_md, render_report_summary_md,
-    render_shard_summary_md, sanitize_https_url, sanitize_md_cell, sanitize_md_inline,
+    format_pr_ref, render_missing_shard_summary_md, render_realpath_validation_md,
+    render_report_summary_md, render_shard_summary_md, sanitize_https_url, sanitize_md_cell,
+    sanitize_md_inline,
 };
 pub use surrogate::{
     FittedSurrogate, KnobImportance, SpaceCodec, SurrogateConfig, SurrogateKind,
@@ -954,6 +955,10 @@ pub struct EmitReport {
     /// directory).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tune_bundle: Option<TuneBundleInventory>,
+    /// Optional real-path validation summary (§10.8) populated when
+    /// `realpath-*.json` artifacts were ingested by `emit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realpath_validation: Option<crate::realpath::RealpathValidationSummary>,
     /// Top-level diagnostic notes or warnings.
     #[serde(default)]
     pub notes: Vec<String>,
