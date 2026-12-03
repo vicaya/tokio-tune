@@ -404,17 +404,7 @@ pub struct MaterializedCandidate {
 /// files from writing arbitrary host-wide kernel sysctls (such as
 /// `kernel.modprobe` or `kernel.core_pattern`) under privileged `--sudo`/root
 /// execution.
-pub const ALLOWED_SEARCHED_SYSCTLS: &[&str] = &[
-    "net.core.default_qdisc",
-    "net.ipv4.tcp_congestion_control",
-    "net.ipv4.tcp_notsent_lowat",
-    "net.ipv4.tcp_slow_start_after_idle",
-    "net.ipv4.tcp_autocorking",
-    "net.core.busy_poll",
-    "net.core.busy_read",
-    "net.core.netdev_max_backlog",
-    "net.core.netdev_budget",
-];
+pub const ALLOWED_SEARCHED_SYSCTLS: &[&str] = crate::harness_config::SEARCHED_SYSCTL_KEYS;
 
 /// Apply a flat map of candidate knobs (`tokio.<sec>.<knob>`, `quinn.<sec>.<knob>`,
 /// `h2.<sec>.<knob>`, `http1.<sec>.<knob>`, `socket.<sec>.<knob>`, `sysctl.<key>`)
@@ -527,11 +517,19 @@ fn validate_searched_sysctl_knob(
                 ),
             }),
         },
-        "net.ipv4.tcp_notsent_lowat"
-        | "net.core.busy_poll"
-        | "net.core.busy_read"
-        | "net.core.netdev_max_backlog"
-        | "net.core.netdev_budget" => Ok(knob_as_u32(field, value)?.to_string()),
+        "net.ipv4.tcp_notsent_lowat" | "net.core.busy_poll" | "net.core.busy_read" => {
+            Ok(knob_as_u32(field, value)?.to_string())
+        }
+        "net.core.netdev_max_backlog" | "net.core.netdev_budget" => {
+            let parsed = knob_as_u32(field, value)?;
+            if parsed == 0 {
+                return Err(PipelineError::InvalidInput {
+                    field: field.to_owned(),
+                    reason: format!("`{sys_key}` must be >= 1"),
+                });
+            }
+            Ok(parsed.to_string())
+        }
         "net.ipv4.tcp_slow_start_after_idle" | "net.ipv4.tcp_autocorking" => match value {
             KnobValue::Bool(b) => Ok(if *b { "1" } else { "0" }.to_owned()),
             KnobValue::Int(0) => Ok("0".to_owned()),

@@ -49,10 +49,11 @@ use crate::stats::{AbOrder, Regime, StatsError, TrialRecord, open_regular_file_n
 use crate::sysctl::{DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError, validate_service_name};
 
 pub use sobol::{
-    MaterializedCandidate, SearchDimension, SobolGenerator, apply_knobs_to_profile,
-    effective_host_match_for_confirmed_profile, exact_host_match_for_fingerprint,
-    extract_profile_knobs_for_host, flatten_search_space, map_unit_to_knob, sample_sobol_design,
-    sha256_hex, synthesize_emitted_profile, synthesize_emitted_profile_with_matches,
+    ALLOWED_SEARCHED_SYSCTLS, MaterializedCandidate, SearchDimension, SobolGenerator,
+    apply_knobs_to_profile, effective_host_match_for_confirmed_profile,
+    exact_host_match_for_fingerprint, extract_profile_knobs_for_host, flatten_search_space,
+    map_unit_to_knob, sample_sobol_design, sha256_hex, synthesize_emitted_profile,
+    synthesize_emitted_profile_with_matches,
 };
 pub use stages::{
     CommittedSearchedSysctls, ConfirmOptions, ConfirmOutcome, EmitOptions, EmitOutcome,

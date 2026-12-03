@@ -473,6 +473,16 @@ impl TrialExecutor for PruningSimExecutor {
             server_cpu_secs: Some(cpu_secs),
             server_netns: clean_netns(),
             client_netns: clean_netns(),
+            server_qdisc: Some(cargo_tokio_tune::stats::TrialQdiscProof {
+                qdisc: req.qdisc.clone(),
+                verified_active: true,
+                observed_packets: completed,
+            }),
+            client_qdisc: Some(cargo_tokio_tune::stats::TrialQdiscProof {
+                qdisc: req.qdisc.clone(),
+                verified_active: true,
+                observed_packets: completed,
+            }),
             host_steal_pct: Some(0.0),
             status: TrialStatus::Valid,
             timestamp_unix_ms: 1_700_000_000_000,

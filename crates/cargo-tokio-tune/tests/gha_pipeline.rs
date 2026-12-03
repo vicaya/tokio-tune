@@ -31,8 +31,8 @@ use cargo_tokio_tune::provider::{
     ProviderError, TopologySpec,
 };
 use cargo_tokio_tune::stats::{
-    AbOrder, LatencyPercentiles, Regime, TRIAL_SCHEMA_VERSION, TrialRecord, TrialStatus,
-    append_trial_jsonl, read_trials_jsonl,
+    AbOrder, LatencyPercentiles, Regime, TRIAL_SCHEMA_VERSION, TrialQdiscProof, TrialRecord,
+    TrialStatus, append_trial_jsonl, read_trials_jsonl,
 };
 use cargo_tokio_tune::sysctl::{DEFAULT_EXPECTED_CONNECTIONS, HostKernelCaps};
 
@@ -415,6 +415,16 @@ impl TrialExecutor for SyntheticExecutor {
             completed_requests: 10_000,
             server_netns: Some(clean_netns_delta(0, 0)),
             client_netns: Some(clean_netns_delta(0, 0)),
+            server_qdisc: Some(TrialQdiscProof {
+                qdisc: req.qdisc.clone(),
+                verified_active: true,
+                observed_packets: 256,
+            }),
+            client_qdisc: Some(TrialQdiscProof {
+                qdisc: req.qdisc.clone(),
+                verified_active: true,
+                observed_packets: 256,
+            }),
             knobs: req.knobs.clone(),
             status,
             timestamp_unix_ms: 1_700_000_000_000 + self.call_counter as u64,
@@ -2134,6 +2144,22 @@ fn stages_searched_sysctls_multi_class_floors_global_fallback_and_guards() {
         completed_requests: 10_000,
         server_netns: Some(clean_netns_delta(0, udp_err)),
         client_netns: Some(clean_netns_delta(0, 0)),
+        server_qdisc: Some(TrialQdiscProof {
+            qdisc: match knobs.get("sysctl.net.core.default_qdisc") {
+                Some(KnobValue::String(q)) => q.clone(),
+                _ => "fq".to_owned(),
+            },
+            verified_active: true,
+            observed_packets: 256,
+        }),
+        client_qdisc: Some(TrialQdiscProof {
+            qdisc: match knobs.get("sysctl.net.core.default_qdisc") {
+                Some(KnobValue::String(q)) => q.clone(),
+                _ => "fq".to_owned(),
+            },
+            verified_active: true,
+            observed_packets: 256,
+        }),
         knobs,
         status: TrialStatus::Valid,
         timestamp_unix_ms: 1_700_000_000_000,
@@ -2913,6 +2939,8 @@ receive_window = "bdp"
                             completed_requests: 10_000,
                             server_netns: Some(clean_netns_delta(0, 0)),
                             client_netns: Some(clean_netns_delta(0, 0)),
+                            server_qdisc: None,
+                            client_qdisc: None,
                             knobs: rec_knobs,
                             status: TrialStatus::Valid,
                             timestamp_unix_ms: 1_700_000_000_000,
@@ -3973,6 +4001,8 @@ max_buf_size = "32KiB"
                                     completed_requests: 10_000,
                                     server_netns: Some(clean_netns_delta(0, 0)),
                                     client_netns: Some(clean_netns_delta(0, 0)),
+                                    server_qdisc: None,
+                                    client_qdisc: None,
                                     knobs: rec_knobs,
                                     status: TrialStatus::Valid,
                                     timestamp_unix_ms: 1_700_000_000_000,
@@ -4346,6 +4376,8 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
                                 completed_requests: 10_000,
                                 server_netns: Some(clean_netns_delta(0, 0)),
                                 client_netns: Some(clean_netns_delta(0, 0)),
+                                server_qdisc: None,
+                                client_qdisc: None,
                                 knobs: rec_knobs,
                                 status: TrialStatus::Valid,
                                 timestamp_unix_ms: 1_700_000_000_000,
@@ -4470,6 +4502,8 @@ fn round3_review_invariants_affinity_fingerprint_exact_match_manifest_retire_and
                 completed_requests: 10_000,
                 server_netns: Some(clean_netns_delta(0, 0)),
                 client_netns: Some(clean_netns_delta(0, 0)),
+                server_qdisc: None,
+                client_qdisc: None,
                 knobs: BTreeMap::new(),
                 status: TrialStatus::Valid,
                 timestamp_unix_ms: 1_700_000_000_000,
@@ -4579,6 +4613,8 @@ fn round4_review_invariants_same_shard_fit_tune_verify_tune_retire_and_confirm_p
                 completed_requests: 10_000,
                 server_netns: Some(clean_netns_delta(0, 0)),
                 client_netns: Some(clean_netns_delta(0, 0)),
+                server_qdisc: None,
+                client_qdisc: None,
                 knobs: knobs.clone(),
                 status: TrialStatus::Valid,
                 timestamp_unix_ms: 1_700_000_000_000,
@@ -4800,6 +4836,8 @@ fn round4_review_invariants_same_shard_fit_tune_verify_tune_retire_and_confirm_p
                                 completed_requests: 10_000,
                                 server_netns: Some(clean_netns_delta(0, 0)),
                                 client_netns: Some(clean_netns_delta(0, 0)),
+                                server_qdisc: None,
+                                client_qdisc: None,
                                 knobs: rec_knobs,
                                 status: TrialStatus::Valid,
                                 timestamp_unix_ms: 1_700_000_000_000,
@@ -5456,6 +5494,8 @@ send_window = "bdp"
                             completed_requests: 10_000,
                             server_netns: Some(clean_netns_delta(0, 0)),
                             client_netns: Some(clean_netns_delta(0, 0)),
+                            server_qdisc: None,
+                            client_qdisc: None,
                             knobs: knobs.clone(),
                             status: TrialStatus::Valid,
                             timestamp_unix_ms: 1_700_000_000_000,
@@ -6111,6 +6151,8 @@ net.core.somaxconn = 4096
                             completed_requests: 5_000,
                             server_netns: Some(clean_netns_delta(0, 0)),
                             client_netns: Some(clean_netns_delta(0, 0)),
+                            server_qdisc: None,
+                            client_qdisc: None,
                             knobs: BTreeMap::new(),
                             status: TrialStatus::Valid,
                             timestamp_unix_ms: 1_700_000_000_000,
@@ -7211,6 +7253,16 @@ net.core.netdev_max_backlog = 24576
                     completed_requests: 5_000,
                     server_netns: Some(clean_netns_delta(0, 0)),
                     client_netns: Some(clean_netns_delta(0, 0)),
+                    server_qdisc: Some(TrialQdiscProof {
+                        qdisc: "fq".to_owned(),
+                        verified_active: true,
+                        observed_packets: 256,
+                    }),
+                    client_qdisc: Some(TrialQdiscProof {
+                        qdisc: "fq".to_owned(),
+                        verified_active: true,
+                        observed_packets: 256,
+                    }),
                     knobs: if is_base {
                         BTreeMap::new()
                     } else {

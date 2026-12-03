@@ -2094,8 +2094,8 @@ fn parse_searched_sysctl_conf_str(
                 out.qdisc = Some(val.to_owned());
                 out.searched.default_qdisc = Some(VerifiedQdisc {
                     qdisc: val.to_owned(),
-                    verified_active: true,
-                    observed_packets: Some(1),
+                    verified_active: false,
+                    observed_packets: None,
                 });
             }
             "net.ipv4.tcp_congestion_control" => {
@@ -3739,6 +3739,8 @@ pub fn run_emit(
     let mut coverage_gaps = Vec::new();
     let mut adopted_by_class: BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)> =
         BTreeMap::new();
+    let mut class_qdisc_proofs: BTreeMap<String, VerifiedQdisc> = BTreeMap::new();
+    let mut class_cpu_guard_passed: BTreeMap<String, bool> = BTreeMap::new();
     let mut class_page_sizes: BTreeMap<String, Option<u64>> = BTreeMap::new();
     let mut observed_fps_by_class: BTreeMap<String, Vec<HostFingerprint>> = BTreeMap::new();
 
@@ -3944,6 +3946,9 @@ pub fn run_emit(
                     plan.service.as_deref(),
                 )?;
                 committed_searched.searched.cpu_guard_passed = Some(eval.idle_cpu_guard_passed);
+                if let Some(ref mut vq) = committed_searched.searched.default_qdisc {
+                    *vq = summarize_verified_qdisc_for_trials(&vq.qdisc, committed_recs);
+                }
                 let (coh_errors, coh_warnings, _) = check_profile_coherence(
                     &committed_or_base,
                     &representative_fp,
@@ -4297,6 +4302,20 @@ pub fn run_emit(
                             host_class.clone(),
                             (representative_fp.clone(), win.knobs.clone()),
                         );
+                        class_cpu_guard_passed
+                            .insert(host_class.clone(), win.idle_cpu_guard_passed);
+                        if let Some(KnobValue::String(q)) =
+                            win.knobs.get("sysctl.net.core.default_qdisc")
+                        {
+                            let win_recs = cand_records_by_id
+                                .get(&win.candidate_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            class_qdisc_proofs.insert(
+                                host_class.clone(),
+                                summarize_verified_qdisc_for_trials(q, win_recs),
+                            );
+                        }
                         (
                             ClassVerdict::Adopt,
                             win.candidate_id.clone(),
@@ -4466,13 +4485,15 @@ pub fn run_emit(
 
             // Only promote shared knobs/sysctls into the unconditional base
             // profile and base `99-<svc>.conf` when EVERY known class (across
-            // both explore and confirm) adopted and NO planned confirm shard is
+            // both explore and confirm) adopted with full confirmation coverage
+            // (`coverage_gaps.is_empty()`) and NO planned confirm shard is
             // missing. Otherwise keep the base profile/sysctls untouched for
             // non-adopting or unconfirmed classes and scope all adopted settings
             // strictly to exact full-class `[[...when]]` blocks and
             // `sysctl/99-<svc>.<class>.conf` companions.
-            let promote_shared_to_base =
-                adopted_by_class.len() == per_class_reports.len() && missing_shards.is_empty();
+            let promote_shared_to_base = adopted_by_class.len() == per_class_reports.len()
+                && missing_shards.is_empty()
+                && coverage_gaps.is_empty();
 
             let confirmed_classes: Vec<String> = per_class_reports
                 .values()
@@ -4574,6 +4595,8 @@ pub fn run_emit(
             let (shared_searched, per_class_searched) = extract_searched_sysctls_by_class(
                 &adopted_by_class,
                 &per_class_reports,
+                &class_qdisc_proofs,
+                &class_cpu_guard_passed,
                 promote_shared_to_base,
             )?;
             let mut all_coherence_errors = Vec::new();
@@ -4704,7 +4727,7 @@ pub fn run_emit(
                     .get(host_class)
                     .is_some_and(|cls_derived| cls_derived != &base_derived);
                 if promote_shared_to_base
-                    && cls_searched == shared_searched
+                    && searched_sysctls_values_equal(&cls_searched, &shared_searched)
                     && !derived_differs
                     && !needs_page_size_companion
                 {
@@ -6553,9 +6576,149 @@ fn parse_searched_u8_flag(key: &str, val: &KnobValue) -> Result<u8, PipelineErro
     }
 }
 
+/// Aggregate trial-level `tc -s qdisc show` packet-counter proofs across all
+/// valid confirmation trials for a candidate (`docs/design.md` §7.2, §8).
+///
+/// Fails closed (`verified_active: false`, `observed_packets: Some(0)`) if:
+/// - there are zero valid confirmation trials,
+/// - ANY valid trial omits `server_qdisc` or `client_qdisc`,
+/// - ANY valid trial reports `verified_active == false`, mismatched `qdisc`, or
+///   `observed_packets == 0` on either `server_qdisc` or `client_qdisc`.
+fn summarize_verified_qdisc_for_trials(
+    expected_qdisc: &str,
+    candidate_trials: &[&TrialRecord],
+) -> VerifiedQdisc {
+    let mut valid_count = 0usize;
+    let mut all_verified = true;
+    let mut total_server_packets = 0u64;
+    let mut min_failed_packets = u64::MAX;
+
+    for rec in candidate_trials {
+        if !matches!(rec.status, TrialStatus::Valid) {
+            continue;
+        }
+        valid_count += 1;
+        match rec.server_qdisc.as_ref() {
+            Some(srv)
+                if srv.qdisc == expected_qdisc
+                    && srv.verified_active
+                    && srv.observed_packets > 0 =>
+            {
+                total_server_packets = total_server_packets.saturating_add(srv.observed_packets);
+            }
+            Some(srv) => {
+                all_verified = false;
+                min_failed_packets = min_failed_packets.min(srv.observed_packets);
+            }
+            None => {
+                all_verified = false;
+                min_failed_packets = 0;
+            }
+        }
+        match rec.client_qdisc.as_ref() {
+            Some(cli)
+                if cli.qdisc == expected_qdisc
+                    && cli.verified_active
+                    && cli.observed_packets > 0 => {}
+            Some(cli) => {
+                all_verified = false;
+                min_failed_packets = min_failed_packets.min(cli.observed_packets);
+            }
+            None => {
+                all_verified = false;
+                min_failed_packets = 0;
+            }
+        }
+    }
+
+    if valid_count > 0 && all_verified && total_server_packets > 0 {
+        VerifiedQdisc {
+            qdisc: expected_qdisc.to_owned(),
+            verified_active: true,
+            observed_packets: Some(total_server_packets),
+        }
+    } else {
+        let obs = if valid_count == 0 || min_failed_packets == u64::MAX {
+            0
+        } else {
+            min_failed_packets
+        };
+        VerifiedQdisc {
+            qdisc: expected_qdisc.to_owned(),
+            verified_active: false,
+            observed_packets: Some(obs),
+        }
+    }
+}
+
+/// Compare ONLY the effective kernel sysctl values of two [`SearchedSysctls`]
+/// bundles (ignoring packet counter totals and evidence/rejection comments) so
+/// adopting classes with identical searched sysctls do not spuriously fork
+/// duplicate `sysctl/99-<svc>.<class>.conf` files.
+fn searched_sysctls_values_equal(a: &SearchedSysctls, b: &SearchedSysctls) -> bool {
+    a.default_qdisc.as_ref().map(|q| q.qdisc.as_str())
+        == b.default_qdisc.as_ref().map(|q| q.qdisc.as_str())
+        && a.tcp_congestion_control == b.tcp_congestion_control
+        && a.tcp_notsent_lowat == b.tcp_notsent_lowat
+        && a.tcp_slow_start_after_idle == b.tcp_slow_start_after_idle
+        && a.tcp_autocorking == b.tcp_autocorking
+        && a.busy_poll == b.busy_poll
+        && a.busy_read == b.busy_read
+        && a.netdev_max_backlog == b.netdev_max_backlog
+        && a.netdev_budget == b.netdev_budget
+}
+
+fn extract_busy_poll_rejected_reason(rejected: &[RejectedCandidateSummary]) -> Option<String> {
+    for rej in rejected {
+        let has_busy_poll = matches!(
+            rej.knobs.get("sysctl.net.core.busy_poll"),
+            Some(KnobValue::Int(v)) if *v > 0
+        );
+        let has_busy_read = matches!(
+            rej.knobs.get("sysctl.net.core.busy_read"),
+            Some(KnobValue::Int(v)) if *v > 0
+        );
+        if (has_busy_poll || has_busy_read)
+            && let Some(reason) = rej
+                .reasons
+                .iter()
+                .find(|r| r.to_ascii_lowercase().contains("cpu"))
+        {
+            return Some(reason.clone());
+        }
+    }
+    None
+}
+
+fn format_searched_evidence_comment(cls: &ClassEmitReport) -> Option<String> {
+    let mut parts = Vec::new();
+    for scen in &cls.scenarios {
+        if let Some(rel) = scen.peak_p99_rel_change
+            && rel.is_finite()
+        {
+            let pct = rel * 100.0;
+            let sign = if pct >= 0.0 { "+" } else { "" };
+            let eq = if scen.low_load_equivalent {
+                "low-load equivalent"
+            } else {
+                "low-load check failed"
+            };
+            parts.push(format!("{} peak p99 {sign}{pct:.1}% ({eq})", scen.scenario));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
 fn parse_searched_sysctls_map(
     sysctls: &BTreeMap<String, KnobValue>,
+    verified_qdisc: Option<&VerifiedQdisc>,
+    cpu_guard_passed: Option<bool>,
     busy_poll_rejected_reason: Option<&str>,
+    evidence_comment: Option<&str>,
 ) -> Result<SearchedSysctls, PipelineError> {
     let mut searched = SearchedSysctls {
         busy_poll_rejected_reason: busy_poll_rejected_reason.map(str::to_owned),
@@ -6565,16 +6728,21 @@ fn parse_searched_sysctls_map(
         return Ok(searched);
     }
 
-    searched.cpu_guard_passed = Some(true);
+    searched.evidence_comment = evidence_comment.map(str::to_owned);
+    searched.cpu_guard_passed = cpu_guard_passed;
     for (key, val) in sysctls {
         match key.as_str() {
             "net.core.default_qdisc" => match val {
                 KnobValue::String(q) => {
-                    searched.default_qdisc = Some(VerifiedQdisc {
-                        qdisc: q.clone(),
-                        verified_active: true,
-                        observed_packets: Some(1),
-                    });
+                    let proof = match verified_qdisc {
+                        Some(vq) if vq.qdisc == *q => vq.clone(),
+                        _ => VerifiedQdisc {
+                            qdisc: q.clone(),
+                            verified_active: false,
+                            observed_packets: Some(0),
+                        },
+                    };
+                    searched.default_qdisc = Some(proof);
                 }
                 _ => {
                     return Err(PipelineError::InvalidInput {
@@ -6633,18 +6801,20 @@ fn parse_searched_sysctls_map(
 fn extract_searched_sysctls_by_class(
     adopted_by_class: &BTreeMap<String, (HostFingerprint, BTreeMap<String, KnobValue>)>,
     reports: &BTreeMap<String, ClassEmitReport>,
+    class_qdisc_proofs: &BTreeMap<String, VerifiedQdisc>,
+    class_cpu_guard_passed: &BTreeMap<String, bool>,
     promote_shared_to_base: bool,
 ) -> Result<(SearchedSysctls, BTreeMap<String, SearchedSysctls>), PipelineError> {
-    // Record rejected busy_poll reason if any class rejected busy_poll > 0.
-    let mut busy_poll_rejected_reason = None;
-    for cls in reports.values() {
-        for rej in &cls.rejected {
-            if let Some(KnobValue::Int(bp)) = rej.knobs.get("sysctl.net.core.busy_poll")
-                && *bp > 0
-                && let Some(reason) = rej.reasons.iter().find(|r| r.contains("idle CPU"))
-            {
-                busy_poll_rejected_reason = Some(reason.clone());
+    // Record rejected busy_poll / busy_read reason per class (and globally for
+    // the shared base bundle) from both explore/fit and confirm rejections.
+    let mut global_busy_poll_rejected_reason = None;
+    let mut per_class_busy_poll_rejected: BTreeMap<String, String> = BTreeMap::new();
+    for (host_class, cls) in reports {
+        if let Some(reason) = extract_busy_poll_rejected_reason(&cls.rejected) {
+            if global_busy_poll_rejected_reason.is_none() {
+                global_busy_poll_rejected_reason = Some(reason.clone());
             }
+            per_class_busy_poll_rejected.insert(host_class.clone(), reason);
         }
     }
 
@@ -6659,13 +6829,27 @@ fn extract_searched_sysctls_by_class(
                 class_sys.insert(sk.to_owned(), v.clone());
             }
         }
-        let parsed = parse_searched_sysctls_map(&class_sys, busy_poll_rejected_reason.as_deref())?;
+        let cls_bp_reason = per_class_busy_poll_rejected
+            .get(host_class)
+            .map(String::as_str)
+            .or(global_busy_poll_rejected_reason.as_deref());
+        let cls_evidence = reports
+            .get(host_class)
+            .and_then(format_searched_evidence_comment);
+        let parsed = parse_searched_sysctls_map(
+            &class_sys,
+            class_qdisc_proofs.get(host_class),
+            class_cpu_guard_passed.get(host_class).copied(),
+            cls_bp_reason,
+            cls_evidence.as_deref(),
+        )?;
         per_class_raw.insert(host_class.clone(), class_sys);
         per_class_searched.insert(host_class.clone(), parsed);
     }
 
     // Only promote identical sysctls into the shared base `99-<svc>.conf` when
-    // every observed class adopted and no planned shard is missing.
+    // every observed class adopted with full coverage and no planned shard is
+    // missing.
     let mut shared_raw: BTreeMap<String, KnobValue> = BTreeMap::new();
     if promote_shared_to_base && !per_class_raw.is_empty() {
         for sk in &all_sys_keys {
@@ -6689,8 +6873,56 @@ fn extract_searched_sysctls_by_class(
         }
     }
 
-    let shared_searched =
-        parse_searched_sysctls_map(&shared_raw, busy_poll_rejected_reason.as_deref())?;
+    let shared_qdisc_proof = match shared_raw.get("net.core.default_qdisc") {
+        Some(KnobValue::String(q)) => {
+            let mut all_ok = !adopted_by_class.is_empty();
+            let mut total_packets = 0u64;
+            for host_class in adopted_by_class.keys() {
+                match class_qdisc_proofs.get(host_class) {
+                    Some(vq)
+                        if vq.qdisc == *q
+                            && vq.verified_active
+                            && vq.observed_packets.is_some_and(|p| p > 0) =>
+                    {
+                        total_packets =
+                            total_packets.saturating_add(vq.observed_packets.unwrap_or(0));
+                    }
+                    _ => {
+                        all_ok = false;
+                    }
+                }
+            }
+            Some(VerifiedQdisc {
+                qdisc: q.clone(),
+                verified_active: all_ok && total_packets > 0,
+                observed_packets: Some(if all_ok { total_packets } else { 0 }),
+            })
+        }
+        _ => None,
+    };
+
+    let shared_cpu_guard = if adopted_by_class.is_empty() {
+        None
+    } else {
+        Some(
+            adopted_by_class
+                .keys()
+                .all(|c| class_cpu_guard_passed.get(c).copied() == Some(true)),
+        )
+    };
+    let shared_evidence = adopted_by_class
+        .keys()
+        .next()
+        .and_then(|c| reports.get(c))
+        .and_then(format_searched_evidence_comment);
+
+    let shared_searched = parse_searched_sysctls_map(
+        &shared_raw,
+        shared_qdisc_proof.as_ref(),
+        shared_cpu_guard,
+        global_busy_poll_rejected_reason.as_deref(),
+        shared_evidence.as_deref(),
+    )?;
     Ok((shared_searched, per_class_searched))
 }
 

@@ -38,6 +38,19 @@ pub const DERIVED_SYSCTL_KEYS: &[&str] = &[
     "net.core.optmem_max",
 ];
 
+/// Empirical kernel networking sysctls permitted under `[space.sysctl]` (§7.1).
+pub const SEARCHED_SYSCTL_KEYS: &[&str] = &[
+    "net.core.default_qdisc",
+    "net.ipv4.tcp_congestion_control",
+    "net.ipv4.tcp_notsent_lowat",
+    "net.ipv4.tcp_slow_start_after_idle",
+    "net.ipv4.tcp_autocorking",
+    "net.core.busy_poll",
+    "net.core.busy_read",
+    "net.core.netdev_max_backlog",
+    "net.core.netdev_budget",
+];
+
 const KNOWN_TOKIO_KNOBS: &[&str] = &[
     "worker_threads",
     "max_blocking_threads",
