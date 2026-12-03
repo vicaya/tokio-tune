@@ -3903,8 +3903,8 @@ impl<R: CommandRunner> Provider for LocalNetns<R> {
         })
     }
 
-    fn fingerprint(&self, _node: &NodeHandle) -> Result<HostFingerprint, ProviderError> {
-        Ok(HostFingerprint::detect())
+    fn fingerprint(&self, node: &NodeHandle) -> Result<HostFingerprint, ProviderError> {
+        Ok(HostFingerprint::detect_for_cpus(&node.allowed_cpus))
     }
 
     fn exec(&self, node: &NodeHandle, cmd: &ExecRequest) -> Result<ExecOutput, ProviderError> {
@@ -5860,6 +5860,7 @@ pub fn evaluate_trial_observation(
         is_baseline: spec.is_baseline,
         host_class: host_fp.class_id(),
         host_fingerprint: host_fp.clone(),
+        host_page_size_bytes: crate::sysctl::HostKernelCaps::detect_page_size(),
         scenario: spec.scenario_name.clone(),
         regime: spec.regime,
         pair_index: spec.pair_index,

@@ -1839,6 +1839,11 @@ pub struct TrialRecord {
     pub host_class: String,
     /// Full host fingerprint collected on the trial VM.
     pub host_fingerprint: HostFingerprint,
+    /// Base kernel page size in bytes detected on the trial worker (e.g. `4096`
+    /// on x86_64 or `65536` on 64 KiB-page ARM64 nodes), used by `emit` to
+    /// derive exact page-denominated sysctls such as `net.ipv4.udp_mem`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_page_size_bytes: Option<u64>,
     /// Scenario name (e.g. `"lan"`, `"cross_region"`).
     pub scenario: String,
     /// Load regime under test.
@@ -1904,6 +1909,17 @@ impl TrialRecord {
                 "run_id, shard_id, candidate_id, host_class, and scenario must be non-empty"
                     .to_owned(),
             );
+        }
+        if let Some(ps) = self.host_page_size_bytes
+            && !((crate::sysctl::MIN_PAGE_SIZE_BYTES..=crate::sysctl::MAX_PAGE_SIZE_BYTES)
+                .contains(&ps)
+                && ps.is_power_of_two())
+        {
+            return Err(format!(
+                "invalid host_page_size_bytes {ps} (expected power of two in {}..={})",
+                crate::sysctl::MIN_PAGE_SIZE_BYTES,
+                crate::sysctl::MAX_PAGE_SIZE_BYTES
+            ));
         }
         if !self.offered_rps.is_finite() || self.offered_rps < 0.0 {
             return Err(format!("invalid offered_rps {}", self.offered_rps));

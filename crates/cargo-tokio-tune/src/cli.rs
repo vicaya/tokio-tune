@@ -33,6 +33,13 @@ use crate::netns_runner::{
     split_qdisc_and_sysctls, stat_owned_unix_socket, validate_qdisc_name,
     validate_supported_ready_probe,
 };
+use crate::pipeline::{
+    ConfirmOptions, DEFAULT_CONFIRM_REPLICATES, DEFAULT_MIN_SHARDS_PER_CLASS, DEFAULT_TOP_K,
+    EmitOptions, ExploreOptions, FitOptions, FitResult, GhaRunner, GhaRunnerMetadata,
+    LocalNetnsExecutor, PipelineError, PipelineMode, PlanManifest, PlanOptions, build_plan,
+    normalize_runner_arch, run_confirm, run_emit, run_explore, run_fit, validate_safe_identifier,
+    validate_shard_output_path,
+};
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
 use crate::stats::{
     Regime, StatsError, append_trial_jsonl_to_writer, open_trial_jsonl_append_nofollow,
@@ -69,6 +76,18 @@ pub enum CliError {
     /// Statistical evaluation or `trials-*.jsonl` I/O error.
     #[error(transparent)]
     Stats(#[from] StatsError),
+
+    /// CI fan-out pipeline error (`plan`/`explore`/`fit`/`confirm`/`emit`).
+    #[error(transparent)]
+    Pipeline(#[from] PipelineError),
+
+    /// `emit --mode verify` failed due to a class regression, insufficient
+    /// coverage, or §7.2 coherence check failure.
+    #[error("verify gate failed: {reason}")]
+    VerifyFailed {
+        /// Summary of failing host classes and reasons.
+        reason: String,
+    },
 
     /// Failed to read or parse `--searched-json`.
     #[error("failed to load searched sysctls from {}: {reason}", path.display())]
@@ -118,6 +137,24 @@ pub enum Command {
     /// Execute a single local 3-netns trial against a target configured in
     /// `tokio-tune.toml` (`docs/design.md` §8, §11).
     Run(RunArgs),
+    /// Generate a deterministic Sobol experimental design and shard matrix
+    /// (`tune` mode) or a confirm-only verification manifest (`verify` mode)
+    /// (`docs/design.md` §9.3, §9.4).
+    Plan(PlanArgs),
+    /// Execute an exploration shard (`tune` mode only), writing
+    /// `trials-<shard>-<arch>.jsonl` (`docs/design.md` §9.3, §9.4).
+    Explore(ExploreArgs),
+    /// Ingest `trials-*.jsonl`, cross-check against `plan.json`, bucket by
+    /// host class `{vendor, model, vCPU, arch}`, and emit top-K candidates
+    /// (`tune` mode only, `docs/design.md` §9.2–§9.4).
+    Fit(FitArgs),
+    /// Execute paired A/B/A/B confirmation trials (`confirm-<shard>-<arch>.jsonl`)
+    /// across all regimes × scenarios (`docs/design.md` §9.3, §9.4, §9.6).
+    Confirm(ConfirmArgs),
+    /// Evaluate §6.2 guards and §7.2 coherence checks on `confirm-*.jsonl`,
+    /// emitting `tuning/<svc>/` (`tune` mode) or gating CI on regressions
+    /// without emitting a replacement profile (`verify` mode, §9.4, §9.6).
+    Emit(EmitArgs),
     /// Internal readiness probe helper invoked inside `netns: server`.
     #[command(name = "internal-probe-ready", hide = true)]
     InternalProbeReady(InternalProbeReadyArgs),
@@ -465,6 +502,366 @@ pub struct RunArgs {
     pub dry_run: bool,
 }
 
+/// CLI pipeline mode (`tune` or `verify`, §9.4 / §9.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliPipelineMode {
+    /// Full search (`plan` -> `explore` -> `fit` -> `confirm` -> `emit` bundle).
+    Tune,
+    /// Confirm-only regression gate evaluating committed `profile.toml` vs defaults.
+    Verify,
+}
+
+impl From<CliPipelineMode> for PipelineMode {
+    fn from(m: CliPipelineMode) -> Self {
+        match m {
+            CliPipelineMode::Tune => Self::Tune,
+            CliPipelineMode::Verify => Self::Verify,
+        }
+    }
+}
+
+/// Arguments for `cargo tokio-tune plan`.
+#[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Path to `tokio-tune.toml` harness configuration.
+    #[arg(short, long)]
+    pub config: PathBuf,
+
+    /// Pipeline operating mode (`tune` or `verify`, default `verify`).
+    #[arg(long, value_enum, default_value_t = CliPipelineMode::Verify)]
+    pub mode: CliPipelineMode,
+
+    /// Optional service identity (Kubernetes DNS-1123 label, e.g. `"api-server"`)
+    /// pinned into `plan.json` so `confirm` and `emit` evaluate the same
+    /// companion sysctl bundle (auto-discovered in `verify` mode when `sysctl/`
+    /// contains a single unique service).
+    #[arg(short, long)]
+    pub service: Option<String>,
+
+    /// Unique run identifier stamped into `plan.json` (defaults to `GITHUB_RUN_ID` or `"local-run"`).
+    #[arg(long)]
+    pub run_id: Option<String>,
+
+    /// Number of fan-out shards (`explore` shards in `tune`, `confirm` shards in `verify`).
+    #[arg(long, default_value_t = 6)]
+    pub shards: usize,
+
+    /// Optional explicit confirm shard count in `tune` mode (defaults to `--shards`).
+    #[arg(long)]
+    pub confirm_shards: Option<usize>,
+
+    /// Number of Sobol quasi-random design points in `tune` mode.
+    #[arg(long)]
+    pub points: Option<usize>,
+
+    /// Deterministic Sobol seed (default `0`).
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+
+    /// Ephemeral GitHub-hosted runner labels (repeatable or comma-separated;
+    /// defaults to `ubuntu-24.04`, `ubuntu-24.04-arm`).
+    #[arg(long = "runner", value_delimiter = ',')]
+    pub runners: Vec<String>,
+
+    /// Base (`tune`) or committed (`verify`, required) `profile.toml`.
+    #[arg(short, long)]
+    pub profile: Option<PathBuf>,
+
+    /// Expected concurrent connections used consistently across `explore`,
+    /// `confirm`, and `emit` for `net.ipv4.udp_mem` derivation and HTTP/2 memory
+    /// checks.
+    #[arg(long, default_value_t = DEFAULT_EXPECTED_CONNECTIONS)]
+    pub expected_conns: u64,
+
+    /// Minimum distinct shards/runs per host class before reporting a coverage gap.
+    #[arg(long, default_value_t = DEFAULT_MIN_SHARDS_PER_CLASS)]
+    pub min_shards_per_class: usize,
+
+    /// Number of top-K candidates promoted per host class in `fit`.
+    #[arg(long, default_value_t = DEFAULT_TOP_K)]
+    pub top_k: usize,
+
+    /// Planned maximum paired A/B/B/A replicates per `(candidate, scenario, regime)`
+    /// executed by each confirm shard (default `4`).
+    #[arg(long, default_value_t = DEFAULT_CONFIRM_REPLICATES)]
+    pub confirm_replicates: usize,
+
+    /// Path to write `plan.json` manifest (default `"plan.json"`).
+    #[arg(short, long, default_value = "plan.json")]
+    pub out: PathBuf,
+
+    /// Emit `matrix=<compact JSON>` to stdout suitable for `>> "$GITHUB_OUTPUT"` (§9.4).
+    #[arg(long)]
+    pub gha_output: bool,
+}
+
+/// Shared timing, rate calibration, local 3-netns execution, and dry-run flags
+/// used by both `cargo tokio-tune explore` and `cargo tokio-tune confirm`.
+#[derive(Debug, Args)]
+pub struct NetnsStageArgs {
+    /// Measurement duration per trial.
+    #[arg(long, default_value = "10s")]
+    pub duration: DurationSpec,
+
+    /// Warmup duration per trial.
+    #[arg(long, default_value = "2s")]
+    pub warmup: DurationSpec,
+
+    /// Initial probe rate for baseline knee calibration (req/s).
+    #[arg(long, default_value_t = 1000.0)]
+    pub initial_rate: f64,
+
+    /// Maximum probe rate for baseline knee calibration (req/s).
+    #[arg(long, default_value_t = 50_000.0)]
+    pub max_rate: f64,
+
+    /// Short ASCII prefix for namespace and veth names (default `"tt"`).
+    #[arg(long, default_value = DEFAULT_NETNS_PREFIX)]
+    pub prefix: String,
+
+    /// Link MTU in bytes (default `1500`).
+    #[arg(long, default_value_t = 1500)]
+    pub mtu: u16,
+
+    /// Prefix privileged `ip`/`tc`/`sysctl` commands with `sudo -n`.
+    #[arg(long)]
+    pub sudo: bool,
+
+    /// Drop privileges inside `ip netns exec` to explicit non-root `UID:GID`.
+    #[arg(long, value_name = "UID:GID")]
+    pub run_as: Option<String>,
+
+    /// Explicitly permit running trial workloads as UID 0 in isolated root-only containers.
+    #[arg(long)]
+    pub allow_root_workload: bool,
+
+    /// Optional explicit path to `tokio-tune-loadgen` executable.
+    #[arg(long)]
+    pub loadgen_bin: Option<PathBuf>,
+
+    /// Optional PEM CA certificate path forwarded to `quinn` workloads (`--ca-cert`).
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Optional application-layer byte cap split across workloads (`--max-bytes`).
+    #[arg(long)]
+    pub max_bytes: Option<ByteSize>,
+
+    /// Maximum allowed host CPU steal percentage before discarding a trial (default `2.0`).
+    #[arg(long, default_value_t = 2.0)]
+    pub max_steal_pct: f64,
+
+    /// Maximum allowed loadgen CPU saturation percentage before discarding a trial (default `80.0`).
+    #[arg(long, default_value_t = 80.0)]
+    pub max_loadgen_cpu_pct: f64,
+
+    /// Maximum re-queues for contaminated trials (default `2`).
+    #[arg(long, default_value_t = 2)]
+    pub max_retries: usize,
+
+    /// Provision the 3-netns topology before executing trials.
+    #[arg(long)]
+    pub provision: bool,
+
+    /// Tear down the 3-netns topology after finishing (even on error).
+    #[arg(long)]
+    pub teardown: bool,
+
+    /// Validate plan + shard assignment and print execution summary without running trials.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Arguments for `cargo tokio-tune explore` (`tune` mode only).
+#[derive(Debug, Args)]
+pub struct ExploreArgs {
+    /// Path to `tokio-tune.toml` harness configuration.
+    #[arg(short, long)]
+    pub config: PathBuf,
+
+    /// Path to `plan.json` manifest produced by `plan`.
+    #[arg(long, default_value = "plan.json")]
+    pub plan: PathBuf,
+
+    /// 0-indexed explore shard to execute.
+    #[arg(long)]
+    pub shard: usize,
+
+    /// Optional explicit runner architecture token (defaults to `RUNNER_ARCH` or host arch).
+    #[arg(long)]
+    pub runner_arch: Option<String>,
+
+    /// Optional explicit base `profile.toml`.
+    #[arg(short, long)]
+    pub profile: Option<PathBuf>,
+
+    /// Output JSONL path (defaults to `trials-<shard>-<arch>.jsonl`).
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Shared trial timing, netns execution, and dry-run arguments.
+    #[command(flatten)]
+    pub netns: NetnsStageArgs,
+}
+
+/// Arguments for `cargo tokio-tune fit` (`tune` mode only).
+#[derive(Debug, Args)]
+pub struct FitArgs {
+    /// Path to `tokio-tune.toml` harness configuration.
+    #[arg(short, long)]
+    pub config: PathBuf,
+
+    /// Path to `plan.json` manifest produced by `plan`.
+    #[arg(long, default_value = "plan.json")]
+    pub plan: PathBuf,
+
+    /// Directory containing downloaded `trials-*.jsonl` artifacts.
+    #[arg(long)]
+    pub trials_dir: Option<PathBuf>,
+
+    /// Explicit `trials-*.jsonl` files to ingest (repeatable).
+    #[arg(long = "trials")]
+    pub trials_files: Vec<PathBuf>,
+
+    /// Override top-K candidates retained per host class.
+    #[arg(long)]
+    pub top_k: Option<usize>,
+
+    /// Hard-fail if any planned explore shard is missing.
+    #[arg(long)]
+    pub strict_shards: bool,
+
+    /// Path to write `fit.json` (default `"fit.json"`).
+    #[arg(short, long, default_value = "fit.json")]
+    pub out: PathBuf,
+
+    /// Emit full `fit.json` to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `cargo tokio-tune confirm`.
+#[derive(Debug, Args)]
+pub struct ConfirmArgs {
+    /// Path to `tokio-tune.toml` harness configuration.
+    #[arg(short, long)]
+    pub config: PathBuf,
+
+    /// Path to `plan.json` manifest produced by `plan`.
+    #[arg(long, default_value = "plan.json")]
+    pub plan: PathBuf,
+
+    /// Path to `fit.json` (`tune` mode only; disallowed in `verify` mode).
+    #[arg(long)]
+    pub fit: Option<PathBuf>,
+
+    /// 0-indexed confirm shard to execute.
+    #[arg(long)]
+    pub shard: usize,
+
+    /// Optional explicit runner architecture token (defaults to `RUNNER_ARCH` or host arch).
+    #[arg(long)]
+    pub runner_arch: Option<String>,
+
+    /// Paired A/B/B/A replicates per candidate in this shard (defaults to
+    /// `plan.confirm_replicates`, must be `1..=plan.confirm_replicates`).
+    #[arg(long)]
+    pub replicates: Option<usize>,
+
+    /// Base (`tune`) or committed (`verify`) `profile.toml`.
+    #[arg(short, long)]
+    pub profile: Option<PathBuf>,
+
+    /// Also run paired candidate-vs-baseline knee calibration (`Regime::Knee`).
+    #[arg(long)]
+    pub measure_knee: bool,
+
+    /// Output JSONL path (defaults to `confirm-<shard>-<arch>.jsonl`).
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Shared trial timing, netns execution, and dry-run arguments.
+    #[command(flatten)]
+    pub netns: NetnsStageArgs,
+}
+
+/// Arguments for `cargo tokio-tune emit`.
+#[derive(Debug, Args)]
+pub struct EmitArgs {
+    /// Path to `tokio-tune.toml` harness configuration.
+    #[arg(short, long)]
+    pub config: PathBuf,
+
+    /// Path to `plan.json` manifest produced by `plan`.
+    #[arg(long, default_value = "plan.json")]
+    pub plan: PathBuf,
+
+    /// Pipeline operating mode (`tune` or `verify`, must match `plan.json`).
+    #[arg(long, value_enum)]
+    pub mode: CliPipelineMode,
+
+    /// Service name used for `tuning/<svc>/`, `99-<svc>.conf`, and Kubernetes
+    /// metadata (defaults to `plan.json` pinned `service` if set, otherwise
+    /// `"service"`).
+    #[arg(short, long)]
+    pub service: Option<String>,
+
+    /// Directory containing downloaded `confirm-*.jsonl` artifacts.
+    #[arg(long)]
+    pub confirm_dir: Option<PathBuf>,
+
+    /// Explicit `confirm-*.jsonl` files to ingest (repeatable).
+    #[arg(long = "confirm")]
+    pub confirm_files: Vec<PathBuf>,
+
+    /// Path to `fit.json` (required in `tune` mode; disallowed in `verify` mode).
+    #[arg(long)]
+    pub fit: Option<PathBuf>,
+
+    /// Base (`tune`) or committed (`verify`) `profile.toml`.
+    #[arg(short, long)]
+    pub profile: Option<PathBuf>,
+
+    /// Output directory (defaults to `tuning/<svc>/` in `tune` mode; optional
+    /// report-only directory in `verify` mode).
+    #[arg(short, long)]
+    pub out_dir: Option<PathBuf>,
+
+    /// Target Kubernetes version (`<major>.<minor>`) for safe sysctl allowlist.
+    #[arg(long, default_value_t = K8sVersion::DEFAULT)]
+    pub k8s_version: K8sVersion,
+
+    /// Optional explicit target Linux kernel version for off-host sysctl planning.
+    #[arg(long, value_parser = parse_target_kernel)]
+    pub target_kernel: Option<Version>,
+
+    /// Optional explicit expected concurrent connections (inherits `plan.json`
+    /// `expected_connections` when omitted; must match `plan.json` if specified).
+    #[arg(long)]
+    pub expected_conns: Option<u64>,
+
+    /// Probe live host `/proc/sys` kernel capabilities (available congestion
+    /// control algorithms, kernel version, page size) during §7.2 coherence checks.
+    #[arg(long)]
+    pub check_host: bool,
+
+    /// Optional git revision recorded in `[meta]` and report headers.
+    #[arg(long)]
+    pub git_rev: Option<String>,
+
+    /// Optional CI workflow run URL recorded in `[meta]` and report headers.
+    #[arg(long)]
+    pub workflow_run: Option<String>,
+
+    /// Hard-fail if any planned confirm shard is missing.
+    #[arg(long)]
+    pub strict_shards: bool,
+
+    /// Emit machine-readable JSON (`EmitReport`) instead of Markdown to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Hidden helper arguments for `cargo-tokio-tune internal-probe-ready`.
 #[derive(Debug, Args)]
 pub struct InternalProbeReadyArgs {
@@ -615,6 +1012,11 @@ where
         Command::Sysctl(args) => run_sysctl(args, stdout, stderr),
         Command::Env(args) => run_env(args, stdout),
         Command::Run(args) => run_trial_cmd(args, stdout, stderr),
+        Command::Plan(args) => run_plan_cmd(args, stdout),
+        Command::Explore(args) => run_explore_cmd(args, stdout, stderr),
+        Command::Fit(args) => run_fit_cmd(args, stdout, stderr),
+        Command::Confirm(args) => run_confirm_cmd(args, stdout, stderr),
+        Command::Emit(args) => run_emit_cmd(args, stdout, stderr),
         Command::InternalProbeReady(args) => run_internal_probe_ready(args),
         Command::InternalProbeSnapshot(args) => run_internal_probe_snapshot(args, stdout),
         Command::InternalProbeSocketCleanup(args) => {
@@ -1017,37 +1419,8 @@ fn run_trial_cmd<W1: Write, W2: Write>(
     topology.mtu = args.mtu;
     topology.validate()?;
 
-    let privilege_policy = match (args.run_as.as_deref(), args.allow_root_workload) {
-        (Some(_), true) => {
-            return Err(CliError::Provider(ProviderError::InvalidInput {
-                field: "run_as".to_owned(),
-                reason: "`--run-as` and `--allow-root-workload` cannot be used together".to_owned(),
-            }));
-        }
-        (Some(spec), false) => {
-            let Some((uid_s, gid_s)) = spec.split_once(':') else {
-                return Err(CliError::Provider(ProviderError::InvalidInput {
-                    field: "run_as".to_owned(),
-                    reason: format!("expected numeric `UID:GID`, got `{spec}`"),
-                }));
-            };
-            let uid = uid_s.trim().parse::<u32>().map_err(|_| {
-                CliError::Provider(ProviderError::InvalidInput {
-                    field: "run_as".to_owned(),
-                    reason: format!("invalid numeric UID in `{spec}`"),
-                })
-            })?;
-            let gid = gid_s.trim().parse::<u32>().map_err(|_| {
-                CliError::Provider(ProviderError::InvalidInput {
-                    field: "run_as".to_owned(),
-                    reason: format!("invalid numeric GID in `{spec}`"),
-                })
-            })?;
-            WorkloadPrivilegePolicy::DropTo { uid, gid }
-        }
-        (None, true) => WorkloadPrivilegePolicy::AllowRoot,
-        (None, false) => WorkloadPrivilegePolicy::DropToInvoker,
-    };
+    let privilege_policy =
+        parse_privilege_policy(args.run_as.as_deref(), args.allow_root_workload)?;
 
     let provider = LocalNetns::new(LocalNetnsConfig {
         prefix: args.prefix.clone(),
@@ -1376,5 +1749,506 @@ fn run_internal_lock<W1: Write, W2: Write>(
         let _ = writeln!(stderr, "LOCK_CONFLICT: {reason}");
     }
     res?;
+    Ok(())
+}
+
+fn parse_privilege_policy(
+    run_as: Option<&str>,
+    allow_root_workload: bool,
+) -> Result<WorkloadPrivilegePolicy, CliError> {
+    match (run_as, allow_root_workload) {
+        (Some(_), true) => Err(CliError::Provider(ProviderError::InvalidInput {
+            field: "run_as".to_owned(),
+            reason: "`--run-as` and `--allow-root-workload` cannot be used together".to_owned(),
+        })),
+        (Some(spec), false) => {
+            let Some((uid_s, gid_s)) = spec.split_once(':') else {
+                return Err(CliError::Provider(ProviderError::InvalidInput {
+                    field: "run_as".to_owned(),
+                    reason: format!("expected numeric `UID:GID`, got `{spec}`"),
+                }));
+            };
+            let uid = uid_s.trim().parse::<u32>().map_err(|_| {
+                CliError::Provider(ProviderError::InvalidInput {
+                    field: "run_as".to_owned(),
+                    reason: format!("invalid numeric UID in `{spec}`"),
+                })
+            })?;
+            let gid = gid_s.trim().parse::<u32>().map_err(|_| {
+                CliError::Provider(ProviderError::InvalidInput {
+                    field: "run_as".to_owned(),
+                    reason: format!("invalid numeric GID in `{spec}`"),
+                })
+            })?;
+            Ok(WorkloadPrivilegePolicy::DropTo { uid, gid })
+        }
+        (None, true) => Ok(WorkloadPrivilegePolicy::AllowRoot),
+        (None, false) => Ok(WorkloadPrivilegePolicy::DropToInvoker),
+    }
+}
+
+fn run_plan_cmd<W: Write>(args: PlanArgs, stdout: &mut W) -> Result<(), CliError> {
+    let harness = HarnessConfig::from_file(&args.config)?;
+    let gha_meta = GhaRunnerMetadata::from_env();
+    let run_id = args
+        .run_id
+        .or(gha_meta.github_run_id)
+        .unwrap_or_else(|| "local-run".to_owned());
+    let opts = PlanOptions {
+        mode: args.mode.into(),
+        service: args.service,
+        run_id,
+        shards: args.shards,
+        confirm_shards: args.confirm_shards,
+        runners: args.runners,
+        points: args.points,
+        seed: args.seed,
+        profile_path: args.profile,
+        expected_connections: args.expected_conns,
+        min_shards_per_class: args.min_shards_per_class,
+        top_k: args.top_k,
+        confirm_replicates: args.confirm_replicates,
+    };
+    let manifest = build_plan(&harness, &opts)?;
+    manifest.write_to_file(&args.out)?;
+    if args.gha_output {
+        let matrix_json = serde_json::to_string(&manifest.matrix)?;
+        writeln!(stdout, "matrix={matrix_json}")?;
+    } else {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&manifest)?)?;
+    }
+    Ok(())
+}
+
+fn validate_netns_stage(netns: &NetnsStageArgs) -> Result<ContaminationThresholds, CliError> {
+    if netns.duration.is_zero() {
+        return Err(CliError::Provider(ProviderError::InvalidInput {
+            field: "duration".to_owned(),
+            reason: "measurement duration must be > 0".to_owned(),
+        }));
+    }
+    if !netns.initial_rate.is_finite() || netns.initial_rate <= 0.0 {
+        return Err(CliError::Provider(ProviderError::InvalidInput {
+            field: "initial_rate".to_owned(),
+            reason: "initial_rate must be finite and > 0".to_owned(),
+        }));
+    }
+    if !netns.max_rate.is_finite() || netns.max_rate < netns.initial_rate {
+        return Err(CliError::Provider(ProviderError::InvalidInput {
+            field: "max_rate".to_owned(),
+            reason: "max_rate must be finite and >= initial_rate".to_owned(),
+        }));
+    }
+    let contamination = ContaminationThresholds {
+        max_steal_ratio: netns.max_steal_pct / 100.0,
+        max_loadgen_cpu_utilization: netns.max_loadgen_cpu_pct / 100.0,
+    };
+    contamination.validate()?;
+    Ok(contamination)
+}
+
+fn with_live_netns_executor<W, T, F>(
+    harness: &HarnessConfig,
+    run_id: &str,
+    netns: NetnsStageArgs,
+    contamination: ContaminationThresholds,
+    stderr: &mut W,
+    run_stage: F,
+) -> Result<T, CliError>
+where
+    W: Write,
+    F: FnOnce(&mut LocalNetnsExecutor<'_>) -> Result<T, PipelineError>,
+{
+    let privilege_policy =
+        parse_privilege_policy(netns.run_as.as_deref(), netns.allow_root_workload)?;
+    let current_uid_gid = detect_current_uid_gid();
+    let resolved_drop_to = resolve_workload_uid_gid_for_mode(
+        privilege_policy,
+        current_uid_gid,
+        detect_sudo_uid_gid(),
+        netns.sudo,
+    )?;
+    let _ = BarrierPrivilegePlan::resolve(current_uid_gid, resolved_drop_to, netns.sudo)?;
+
+    let allowed = detect_host_allowed_cpus();
+    let (server_cpus, client_cpus) = harness
+        .target
+        .server_cpus
+        .partition_for_allowed_cpus(&allowed)?;
+    let mut topology = TopologySpec::new(
+        run_id.to_owned(),
+        server_cpus,
+        client_cpus,
+        harness.scenarios[0].clone(),
+    );
+    topology.prefix = netns.prefix.clone();
+    topology.mtu = netns.mtu;
+    topology.validate()?;
+
+    let gha_runner = GhaRunner::new(LocalNetnsConfig {
+        prefix: netns.prefix,
+        mtu: netns.mtu,
+        use_sudo: netns.sudo,
+        privilege_policy,
+        lock_dir: select_lock_dir(netns.sudo),
+        ..LocalNetnsConfig::default()
+    })?;
+    let (nodes, _prefix_lease) = if netns.provision {
+        let nodes = gha_runner.provision(&topology)?;
+        let lease = gha_runner
+            .inner()
+            .adopt_prefix_lease(&topology.prefix, &topology.run_id)?;
+        (nodes, lease)
+    } else {
+        gha_runner.inner().attach_existing_topology(&topology)?
+    };
+
+    let mut executor = LocalNetnsExecutor::new(
+        &gha_runner,
+        nodes,
+        netns.loadgen_bin,
+        netns.ca_cert,
+        netns.max_bytes.map(ByteSize::as_bytes),
+        contamination,
+        netns.max_retries,
+    );
+    let stage_res = run_stage(&mut executor);
+    if netns.teardown
+        && let Err(td_err) = gha_runner.teardown(run_id)
+    {
+        writeln!(stderr, "warning: teardown failed: {td_err}")?;
+    }
+    drop(_prefix_lease);
+    Ok(stage_res?)
+}
+
+fn run_explore_cmd<W1: Write, W2: Write>(
+    args: ExploreArgs,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<(), CliError> {
+    let harness = HarnessConfig::from_file(&args.config)?;
+    let plan = PlanManifest::from_file(&args.plan)?;
+    if plan.mode != PipelineMode::Tune {
+        return Err(CliError::Pipeline(PipelineError::ModeViolation {
+            reason: "`explore` is only allowed in `tune` mode (verify mode skips explore and fit)"
+                .to_owned(),
+        }));
+    }
+    let assignment = plan.explore_shards.get(args.shard).ok_or_else(|| {
+        CliError::Pipeline(PipelineError::InvalidInput {
+            field: "shard".to_owned(),
+            reason: format!(
+                "shard {} out of range (plan has {} explore shards)",
+                args.shard,
+                plan.explore_shards.len()
+            ),
+        })
+    })?;
+    let contamination = validate_netns_stage(&args.netns)?;
+    let gha_meta = GhaRunnerMetadata::from_env();
+    let runner_arch = args
+        .runner_arch
+        .as_deref()
+        .map(normalize_runner_arch)
+        .unwrap_or(gha_meta.runner_arch);
+    let out_path = args
+        .out
+        .unwrap_or_else(|| PathBuf::from(format!("trials-{}-{runner_arch}.jsonl", args.shard)));
+    let _ = validate_shard_output_path(
+        "explore",
+        args.shard,
+        &runner_arch,
+        &plan.expected_explore_shards,
+        Some(&out_path),
+    )?;
+
+    if args.netns.dry_run {
+        let summary = serde_json::json!({
+            "dry_run": true,
+            "stage": "explore",
+            "run_id": plan.run_id,
+            "shard": args.shard,
+            "runner_arch": runner_arch,
+            "scenarios": harness.scenario_names(),
+            "candidates": assignment.candidates.iter().map(|c| c.candidate_id.as_str()).collect::<Vec<_>>(),
+            "out": out_path.display().to_string(),
+        });
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
+        return Ok(());
+    }
+
+    let opts = ExploreOptions {
+        shard: args.shard,
+        runner_arch,
+        base_profile: args.profile,
+        duration: args.netns.duration.as_duration(),
+        warmup: args.netns.warmup.as_duration(),
+        initial_rate_rps: args.netns.initial_rate,
+        max_rate_rps: args.netns.max_rate,
+        fixed_knee_rps: BTreeMap::new(),
+        out_path: Some(out_path.clone()),
+    };
+    let outcome = with_live_netns_executor(
+        &harness,
+        &plan.run_id,
+        args.netns,
+        contamination,
+        stderr,
+        |executor| run_explore(&harness, &plan, &opts, executor),
+    )?;
+    let summary = serde_json::json!({
+        "stage": "explore",
+        "run_id": plan.run_id,
+        "shard_id": outcome.shard_id,
+        "host_class": outcome.host_class,
+        "out": out_path.display().to_string(),
+        "records_written": outcome.records.len(),
+        "calibrated_knees": outcome.calibrated_knees,
+    });
+    writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
+    Ok(())
+}
+
+fn run_fit_cmd<W1: Write, W2: Write>(
+    args: FitArgs,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<(), CliError> {
+    let harness = HarnessConfig::from_file(&args.config)?;
+    let plan = PlanManifest::from_file(&args.plan)?;
+    let opts = FitOptions {
+        trials_dir: args.trials_dir,
+        trials_files: args.trials_files,
+        top_k: args.top_k,
+        strict_shards: args.strict_shards,
+        out_path: Some(args.out.clone()),
+    };
+    let fit = run_fit(&harness, &plan, &opts)?;
+    for missing in &fit.missing_shards {
+        writeln!(
+            stderr,
+            "warning: missing planned explore shard {} ({} on {})",
+            missing.shard_id, missing.expected_file, missing.runner
+        )?;
+    }
+    for gap in &fit.coverage_gaps {
+        writeln!(stderr, "warning: coverage gap: {}", gap.message)?;
+    }
+    if args.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&fit)?)?;
+    } else {
+        writeln!(
+            stdout,
+            "Fit complete for run `{}`: {} valid trials ({} discarded), {} host class(es), {} missing shard(s) -> {}",
+            fit.run_id,
+            fit.total_valid_trials,
+            fit.total_discarded_trials,
+            fit.per_class.len(),
+            fit.missing_shards.len(),
+            args.out.display()
+        )?;
+    }
+    Ok(())
+}
+
+fn run_confirm_cmd<W1: Write, W2: Write>(
+    args: ConfirmArgs,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<(), CliError> {
+    let harness = HarnessConfig::from_file(&args.config)?;
+    let plan = PlanManifest::from_file(&args.plan)?;
+    let fit_opt = match args.fit.as_deref() {
+        Some(p) => {
+            if plan.mode == PipelineMode::Verify {
+                return Err(CliError::Pipeline(PipelineError::ModeViolation {
+                    reason: "`confirm` in verify mode must not accept `--fit`; verify evaluates only the committed profile.toml".to_owned(),
+                }));
+            }
+            Some(FitResult::from_file(p)?)
+        }
+        None => None,
+    };
+    if args.shard >= plan.confirm_shard_count {
+        return Err(CliError::Pipeline(PipelineError::InvalidInput {
+            field: "shard".to_owned(),
+            reason: format!(
+                "confirm shard {} out of range (plan has {} confirm shards)",
+                args.shard, plan.confirm_shard_count
+            ),
+        }));
+    }
+    let replicates = args.replicates.unwrap_or(plan.confirm_replicates);
+    if replicates == 0 || replicates > plan.confirm_replicates {
+        return Err(CliError::Pipeline(PipelineError::InvalidInput {
+            field: "replicates".to_owned(),
+            reason: format!(
+                "replicates must be in 1..={} (matching plan.confirm_replicates), got {replicates}",
+                plan.confirm_replicates
+            ),
+        }));
+    }
+    let contamination = validate_netns_stage(&args.netns)?;
+    let gha_meta = GhaRunnerMetadata::from_env();
+    let runner_arch = args
+        .runner_arch
+        .as_deref()
+        .map(normalize_runner_arch)
+        .unwrap_or(gha_meta.runner_arch);
+    let out_path = args
+        .out
+        .unwrap_or_else(|| PathBuf::from(format!("confirm-{}-{runner_arch}.jsonl", args.shard)));
+    let _ = validate_shard_output_path(
+        "confirm",
+        args.shard,
+        &runner_arch,
+        &plan.expected_confirm_shards,
+        Some(&out_path),
+    )?;
+
+    if args.netns.dry_run {
+        let summary = serde_json::json!({
+            "dry_run": true,
+            "stage": "confirm",
+            "mode": plan.mode,
+            "run_id": plan.run_id,
+            "shard": args.shard,
+            "runner_arch": runner_arch,
+            "replicates": replicates,
+            "measure_knee": args.measure_knee,
+            "scenarios": harness.scenario_names(),
+            "out": out_path.display().to_string(),
+        });
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
+        return Ok(());
+    }
+
+    let opts = ConfirmOptions {
+        shard: args.shard,
+        runner_arch,
+        replicates,
+        profile_path: args.profile,
+        duration: args.netns.duration.as_duration(),
+        warmup: args.netns.warmup.as_duration(),
+        initial_rate_rps: args.netns.initial_rate,
+        max_rate_rps: args.netns.max_rate,
+        fixed_knee_rps: BTreeMap::new(),
+        measure_knee: args.measure_knee,
+        out_path: Some(out_path.clone()),
+    };
+    let outcome = with_live_netns_executor(
+        &harness,
+        &plan.run_id,
+        args.netns,
+        contamination,
+        stderr,
+        |executor| run_confirm(&harness, &plan, fit_opt.as_ref(), &opts, executor),
+    )?;
+    let summary = serde_json::json!({
+        "stage": "confirm",
+        "mode": plan.mode,
+        "run_id": plan.run_id,
+        "shard_id": outcome.shard_id,
+        "host_class": outcome.host_class,
+        "out": out_path.display().to_string(),
+        "evaluated_candidates": outcome.evaluated_candidates,
+        "used_global_fallback": outcome.used_global_fallback,
+        "records_written": outcome.records.len(),
+    });
+    writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
+    Ok(())
+}
+
+fn run_emit_cmd<W1: Write, W2: Write>(
+    args: EmitArgs,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<(), CliError> {
+    let harness = HarnessConfig::from_file(&args.config)?;
+    let plan = PlanManifest::from_file(&args.plan)?;
+    let mode: PipelineMode = args.mode.into();
+    let service = args
+        .service
+        .or_else(|| plan.service.clone())
+        .unwrap_or_else(|| "service".to_owned());
+    let out_dir = match (mode, args.out_dir) {
+        (_, Some(dir)) => Some(dir),
+        (PipelineMode::Tune, None) => {
+            validate_safe_identifier("service", &service)?;
+            Some(PathBuf::from("tuning").join(&service))
+        }
+        (PipelineMode::Verify, None) => None,
+    };
+    let mut opts = EmitOptions::new(mode, service);
+    opts.confirm_dir = args.confirm_dir;
+    opts.confirm_files = args.confirm_files;
+    opts.fit_path = args.fit;
+    opts.profile_path = args.profile;
+    opts.out_dir = out_dir;
+    opts.k8s_version = args.k8s_version;
+    opts.target_kernel = args.target_kernel;
+    opts.expected_connections = args.expected_conns;
+    if args.check_host {
+        opts.host_caps = HostKernelCaps::detect();
+    }
+    opts.git_rev = args.git_rev;
+    opts.workflow_run = args.workflow_run;
+    opts.strict_shards = args.strict_shards;
+
+    let outcome = run_emit(&harness, &plan, &opts)?;
+    for missing in &outcome.report.missing_shards {
+        writeln!(
+            stderr,
+            "warning: missing planned confirm shard {} ({} on {})",
+            missing.shard_id, missing.expected_file, missing.runner
+        )?;
+    }
+    for gap in &outcome.report.coverage_gaps {
+        writeln!(stderr, "warning: coverage gap: {}", gap.message)?;
+    }
+    if args.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&outcome.report)?)?;
+    } else {
+        write!(stdout, "{}", outcome.report_markdown)?;
+    }
+
+    if mode == PipelineMode::Verify && !outcome.report.overall_passed {
+        let mut parts = Vec::new();
+        let failing: Vec<String> = outcome
+            .report
+            .per_class
+            .values()
+            .filter(|c| !c.verdict.passes_verify())
+            .map(|c| format!("{} ({:?})", c.host_class, c.verdict))
+            .collect();
+        if !failing.is_empty() {
+            parts.push(format!("class failures: {}", failing.join(", ")));
+        }
+        if !outcome.report.missing_shards.is_empty() {
+            let missing: Vec<&str> = outcome
+                .report
+                .missing_shards
+                .iter()
+                .map(|m| m.shard_id.as_str())
+                .collect();
+            parts.push(format!("missing confirm shard(s): {}", missing.join(", ")));
+        }
+        if !outcome.report.coverage_gaps.is_empty() {
+            let gaps: Vec<&str> = outcome
+                .report
+                .coverage_gaps
+                .iter()
+                .map(|g| g.message.as_str())
+                .collect();
+            parts.push(format!("coverage gaps: {}", gaps.join("; ")));
+        }
+        let reason = if parts.is_empty() {
+            "no confirm trial records were evaluated".to_owned()
+        } else {
+            parts.join("; ")
+        };
+        return Err(CliError::VerifyFailed { reason });
+    }
     Ok(())
 }
