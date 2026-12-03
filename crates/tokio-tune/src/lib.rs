@@ -3,13 +3,20 @@
 
 pub mod error;
 pub mod expr;
+pub mod host;
 pub mod loader;
+pub mod resolve;
 pub mod schema;
 pub mod units;
 
 pub use error::Error;
 pub use expr::{AutoOr, Bounds, ByteExpr, CountExpr, EvalContext, EvaluatedValue};
+pub use host::HostFingerprint;
 pub use loader::{ENV_PROFILE_PATH, ProfileSource};
+pub use resolve::{
+    MatchedRule, ResolvedExpr, ResolvedH2, ResolvedHttp1, ResolvedProfile, ResolvedQuinn,
+    ResolvedRuntime, ResolvedSocket,
+};
 pub use schema::{
     AckFrequencyConfig, AckFrequencySetting, CongestionControl, H2Config, H2Override, HostMatch,
     Http1Config, Http1Override, MAX_H2_MAX_FRAME_SIZE, MAX_QUIC_INITIAL_MTU, MIN_H2_MAX_FRAME_SIZE,

@@ -108,8 +108,8 @@ Every implementation PR should satisfy the following before merge:
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
 | **P0.1** | Convert repository to multi-crate Cargo workspace and update CI | `antigravity/setup-workspace` | F1, F2 | 🔄 In Progress | [#4](https://github.com/vicaya/tokio-tune/pull/4) |
-| **P0.2** | Profile v2 TOML schema, unit/BDP expression engine, and loader | `antigravity/core-schema-expr` | P0.1 | 🔄 In Progress | — |
-| **P0.3** | Linux host fingerprinting and `when` override resolver | `*/core-host-fingerprint` | P0.2 | ⬜ Planned | — |
+| **P0.2** | Profile v2 TOML schema, unit/BDP expression engine, and loader | `antigravity/core-schema-expr` | P0.1 | 🔄 In Progress | [#5](https://github.com/vicaya/tokio-tune/pull/5) |
+| **P0.3** | Linux host fingerprinting and `when` override resolver | `antigravity/core-host-fingerprint` | P0.2 | 🔄 In Progress | — |
 | **P0.4** | Tokio runtime builder, socket option applicator/verifier, and `explain` | `*/core-runtime-sockets` | P0.3 | ⬜ Planned | — |
 | **P0.5** | `tokio-tune-macros` (`#[tokio_tune::main]`) | `*/tokio-tune-macros` | P0.4 | ⬜ Planned | — |
 
