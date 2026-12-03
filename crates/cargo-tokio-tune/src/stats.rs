@@ -6,9 +6,10 @@
 //! `#![forbid(unsafe_code)]` and zero external numerical dependencies.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tokio_tune::HostFingerprint;
@@ -1933,49 +1934,304 @@ impl TrialRecord {
     }
 }
 
-/// Append a single [`TrialRecord`] as one newline-terminated JSON line to `path`.
-pub fn append_trial_jsonl(path: &Path, record: &TrialRecord) -> Result<(), StatsError> {
-    if let Err(reason) = record.validate() {
-        return Err(invalid_input("record", reason));
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+#[derive(Debug, Clone)]
+enum PathStep {
+    Normal(OsString),
+    Parent,
+}
+
+fn split_output_path_components(
+    path: &Path,
+) -> Result<(bool, Vec<PathStep>, OsString), StatsError> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.is_empty()
+        || raw.ends_with(b"/")
+        || raw.ends_with(b"/.")
+        || raw.ends_with(b"/..")
+        || raw == b"."
+        || raw == b".."
     {
-        fs::create_dir_all(parent).map_err(|source| StatsError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
+        return Err(invalid_input(
+            "out",
+            format!(
+                "output path `{}` must end with a regular file name",
+                path.display()
+            ),
+        ));
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+
+    let mut is_absolute = false;
+    let mut steps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => is_absolute = true,
+            Component::CurDir => {}
+            Component::ParentDir => steps.push(PathStep::Parent),
+            Component::Normal(name) => steps.push(PathStep::Normal(name.to_os_string())),
+            Component::Prefix(_) => {
+                return Err(invalid_input(
+                    "out",
+                    format!("unsupported path prefix in `{}`", path.display()),
+                ));
+            }
+        }
+    }
+
+    let Some(PathStep::Normal(file_name)) = steps.pop() else {
+        return Err(invalid_input(
+            "out",
+            format!(
+                "output path `{}` must end with a regular file name",
+                path.display()
+            ),
+        ));
+    };
+    Ok((is_absolute, steps, file_name))
+}
+
+#[cfg(target_os = "linux")]
+fn open_dir_nofollow_linux(
+    target: &Path,
+    full_path_for_err: &Path,
+) -> Result<fs::File, StatsError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // `O_PATH` pins the directory dentry without requiring read (list)
+    // permission, supporting search-only (`0111`) ancestors and
+    // write-and-search-only (`0300`) output directories while still enforcing
+    // `O_DIRECTORY | O_NOFOLLOW` atomically in the kernel.
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(target)
         .map_err(|source| StatsError::Io {
+            path: full_path_for_err.to_path_buf(),
+            source,
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn step_dir_nofollow_linux(
+    parent: &fs::File,
+    name: &OsStr,
+    create_missing: bool,
+    full_path_for_err: &Path,
+) -> Result<fs::File, StatsError> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut proc_child = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
+    proc_child.push(name);
+    match open_dir_nofollow_linux(&proc_child, full_path_for_err) {
+        Ok(dir) => Ok(dir),
+        Err(StatsError::Io { source, .. })
+            if create_missing && source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            match fs::create_dir(&proc_child) {
+                Ok(()) => {}
+                Err(mk_err) if mk_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(mk_err) => {
+                    return Err(StatsError::Io {
+                        path: full_path_for_err.to_path_buf(),
+                        source: mk_err,
+                    });
+                }
+            }
+            open_dir_nofollow_linux(&proc_child, full_path_for_err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Open (or create) a regular output file without traversing symlinks in **any**
+/// path component (neither ancestor directories nor the final filename), and
+/// verify the resulting descriptor refers to a regular file (never a FIFO,
+/// socket, directory, or device node).
+///
+/// On Linux this walks every component through pinned `O_DIRECTORY | O_NOFOLLOW`
+/// directory descriptors (`/proc/self/fd/<fd>/<component>`) before opening the
+/// final basename with `O_NOFOLLOW | O_NONBLOCK`, making ancestor creation and
+/// file opening immune to pre-existing symlinks and concurrent symlink swaps.
+pub(crate) fn open_regular_file_nofollow(
+    path: &Path,
+    append: bool,
+) -> Result<fs::File, StatsError> {
+    let (is_absolute, parent_steps, file_name) = split_output_path_components(path)?;
+
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let anchor = if is_absolute {
+            Path::new("/")
+        } else {
+            Path::new(".")
+        };
+        let mut dir_file = open_dir_nofollow_linux(anchor, path)?;
+        for step in &parent_steps {
+            dir_file = match step {
+                PathStep::Normal(name) => step_dir_nofollow_linux(&dir_file, name, true, path)?,
+                PathStep::Parent => {
+                    step_dir_nofollow_linux(&dir_file, OsStr::new(".."), false, path)?
+                }
+            };
+        }
+
+        let mut proc_file = PathBuf::from(format!("/proc/self/fd/{}", dir_file.as_raw_fd()));
+        proc_file.push(&file_name);
+        let mut opts = OpenOptions::new();
+        opts.create(true);
+        if append {
+            opts.append(true);
+        } else {
+            opts.write(true);
+        }
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let opened = opts.open(&proc_file).map_err(|source| StatsError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+        drop(dir_file);
+        opened?
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let file = {
+        let mut cur = if is_absolute {
+            PathBuf::from("/")
+        } else {
+            PathBuf::new()
+        };
+        for step in &parent_steps {
+            match step {
+                PathStep::Normal(name) => {
+                    cur.push(name);
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                                return Err(StatsError::Io {
+                                    path: path.to_path_buf(),
+                                    source: std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        format!(
+                                            "refusing to traverse non-directory or symlink component `{}`",
+                                            cur.display()
+                                        ),
+                                    ),
+                                });
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            fs::create_dir(&cur).map_err(|source| StatsError::Io {
+                                path: path.to_path_buf(),
+                                source,
+                            })?;
+                        }
+                        Err(source) => {
+                            return Err(StatsError::Io {
+                                path: path.to_path_buf(),
+                                source,
+                            });
+                        }
+                    }
+                }
+                PathStep::Parent => cur.push(".."),
+            }
+        }
+        cur.push(&file_name);
+        let mut opts = OpenOptions::new();
+        opts.create(true);
+        if append {
+            opts.append(true);
+        } else {
+            opts.write(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        opts.open(&cur).map_err(|source| StatsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+    };
+
+    let meta = file.metadata().map_err(|source| StatsError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(invalid_input(
+            "out",
+            format!(
+                "refusing to write trial JSONL to non-regular file `{}`",
+                path.display()
+            ),
+        ));
+    }
+    if !append {
+        file.set_len(0).map_err(|source| StatsError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+    }
+    Ok(file)
+}
+
+/// Open (or create) a JSONL output file for appending without following a
+/// symlink in any path component (ancestor directories or final filename), and
+/// verify the resulting descriptor refers to a regular file (never a FIFO,
+/// socket, or device node).
+///
+/// Callers launching untrusted or dropped-privilege workloads should call this
+/// **before** spawning any workload process and then write records through
+/// [`append_trial_jsonl_to_writer`] using the pinned [`fs::File`] handle so a
+/// post-spawn symlink swap anywhere along `path` cannot redirect writes.
+pub fn open_trial_jsonl_append_nofollow(path: &Path) -> Result<fs::File, StatsError> {
+    open_regular_file_nofollow(path, true)
+}
+
+/// Validate and write a single [`TrialRecord`] as one newline-terminated JSON
+/// line to an already-open writer (such as a [`fs::File`] pinned by
+/// [`open_trial_jsonl_append_nofollow`]).
+pub fn append_trial_jsonl_to_writer<W: Write>(
+    writer: &mut W,
+    path_for_err: &Path,
+    record: &TrialRecord,
+) -> Result<(), StatsError> {
+    if let Err(reason) = record.validate() {
+        return Err(invalid_input("record", reason));
+    }
     let line = serde_json::to_string(record).map_err(|e| invalid_input("record", e.to_string()))?;
-    writeln!(file, "{line}").map_err(|source| StatsError::Io {
-        path: path.to_path_buf(),
+    writeln!(writer, "{line}").map_err(|source| StatsError::Io {
+        path: path_for_err.to_path_buf(),
+        source,
+    })?;
+    writer.flush().map_err(|source| StatsError::Io {
+        path: path_for_err.to_path_buf(),
         source,
     })?;
     Ok(())
 }
 
-/// Overwrite `path` with a slice of [`TrialRecord`]s in JSONL format.
+/// Append a single [`TrialRecord`] as one newline-terminated JSON line to `path`
+/// without following a symlink in any path component.
+pub fn append_trial_jsonl(path: &Path, record: &TrialRecord) -> Result<(), StatsError> {
+    if let Err(reason) = record.validate() {
+        return Err(invalid_input("record", reason));
+    }
+    let mut file = open_trial_jsonl_append_nofollow(path)?;
+    append_trial_jsonl_to_writer(&mut file, path, record)
+}
+
+/// Overwrite `path` with a slice of [`TrialRecord`]s in JSONL format without
+/// following symlinks in any path component.
 pub fn write_trials_jsonl(path: &Path, records: &[TrialRecord]) -> Result<(), StatsError> {
     for (idx, rec) in records.iter().enumerate() {
         if let Err(reason) = rec.validate() {
             return Err(invalid_input(format!("records[{idx}]"), reason));
         }
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| StatsError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
     }
     let mut out = String::new();
     for rec in records {
@@ -1984,7 +2240,13 @@ pub fn write_trials_jsonl(path: &Path, records: &[TrialRecord]) -> Result<(), St
         out.push_str(&line);
         out.push('\n');
     }
-    fs::write(path, out).map_err(|source| StatsError::Io {
+    let mut file = open_regular_file_nofollow(path, false)?;
+    file.write_all(out.as_bytes())
+        .map_err(|source| StatsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.flush().map_err(|source| StatsError::Io {
         path: path.to_path_buf(),
         source,
     })?;

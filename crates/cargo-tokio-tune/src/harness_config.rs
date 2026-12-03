@@ -733,6 +733,11 @@ pub struct WorkloadSpec {
     /// Optional explicit target address/URI override.
     #[serde(default)]
     pub target: Option<String>,
+    /// Optional TLS server name / IP SAN used for QUIC certificate verification
+    /// (`tokio-tune-loadgen --server-name`). Defaults to the target host/IP when
+    /// omitted for `quinn` workloads.
+    #[serde(default)]
+    pub server_name: Option<String>,
     /// Optional payload size range (e.g. `"1KiB..64KiB"`).
     #[serde(default)]
     pub payload: Option<PayloadSpec>,
@@ -805,8 +810,17 @@ impl WorkloadSpec {
                 format!("target `{target}` must not contain whitespace"),
             ));
         }
+        if let Some(ref server_name) = self.server_name
+            && server_name.chars().any(char::is_whitespace)
+        {
+            return Err(validation_err(
+                format!("{prefix}.server_name"),
+                format!("server_name `{server_name}` must not contain whitespace"),
+            ));
+        }
         for (sub, opt) in [
             ("target", self.target.as_deref()),
+            ("server_name", self.server_name.as_deref()),
             ("proto", self.proto.as_deref()),
             ("method", self.method.as_deref()),
             ("path", self.path.as_deref()),

@@ -121,8 +121,23 @@ fn run() -> Result<(), String> {
             info.probe_unix_path
         );
 
-        let _ = tokio::signal::ctrl_c().await;
+        wait_for_shutdown_signal().await;
         handle.shutdown().await;
         Ok(())
     })
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

@@ -40,7 +40,10 @@ pub use external::{
     ExternalCommand, ExternalRunSpec, ExternalSummary, ExternalTool, build_command, parse_ghz_json,
     parse_h2load_output, parse_oha_json, run_external_command,
 };
-pub use histogram::{DEFAULT_MAX_LATENCY_NS, DEFAULT_SIG_DIGITS, HdrHistogram, LatencySummary};
+pub use histogram::{
+    DEFAULT_MAX_LATENCY_NS, DEFAULT_SIG_DIGITS, HdrHistogram, LatencySummary,
+    SparseLatencyHistogram,
+};
 pub use payload::PayloadRange;
 pub use scheduler::{
     ArrivalMode, ByteAccountingScope, LoadConfig, LoadReport, LoadgenTelemetry, RequestOutcome,
