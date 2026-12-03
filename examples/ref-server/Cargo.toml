@@ -1,0 +1,38 @@
+[package]
+name = "tokio-tune-ref-server"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Minimal multi-protocol reference service (QUIC, gRPC, HTTP/1.1 + probe) configured via tokio-tune"
+
+[[bin]]
+name = "ref-server"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tune.workspace = true
+tokio-tune-hyper.workspace = true
+tokio-tune-probe.workspace = true
+tokio-tune-quinn.workspace = true
+tokio-tune-tonic.workspace = true
+tonic.workspace = true
+tower.workspace = true
