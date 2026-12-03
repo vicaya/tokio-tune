@@ -1,10 +1,13 @@
-[package]
-name = "tokio-tune"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "A tokio server tuning helper."
-readme = "README.md"
 license-file = "LICENSE"
+repository = "https://github.com/vicaya/tokio-tune"
 rust-version = "1.100.1"
 
-[dependencies]
+[workspace.lints.rust]
+unsafe_code = "forbid"
