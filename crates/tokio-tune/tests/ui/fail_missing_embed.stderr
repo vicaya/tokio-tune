@@ -1,0 +1,5 @@
+error: embedded profile `tuning/does-not-exist/profile.toml` does not exist
+ --> tests/ui/fail_missing_embed.rs:1:46
+  |
+1 | #[tokio_tune::main(runtime = "main", embed = "tuning/does-not-exist/profile.toml")]
+  |                                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

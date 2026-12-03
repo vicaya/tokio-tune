@@ -1,0 +1,5 @@
+error: #[tokio_tune::main] accepts at most one parameter (`profile: tokio_tune::Profile`)
+ --> tests/ui/fail_too_many_args.rs:2:16
+  |
+2 | async fn entry(_profile: tokio_tune::Profile, _extra: usize) {}
+  |                ^^^^^^^^

@@ -1,0 +1,5 @@
+error: unknown attribute argument; expected `runtime = "..."`, `embed = "..."`, or `crate = ...`
+ --> tests/ui/fail_unknown_attr.rs:1:20
+  |
+1 | #[tokio_tune::main(flavor = "multi_thread")]
+  |                    ^^^^^^

@@ -1,0 +1,5 @@
+error: the `async` keyword is missing from the function declaration
+ --> tests/ui/fail_not_async.rs:2:1
+  |
+2 | fn entry() {}
+  | ^^

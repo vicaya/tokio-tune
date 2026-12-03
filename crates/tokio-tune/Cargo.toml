@@ -8,6 +8,10 @@ license-file.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["macros"]
+macros = ["dep:tokio-tune-macros"]
+
 [dependencies]
 regex.workspace = true
 semver.workspace = true
@@ -15,10 +19,12 @@ serde.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tune-macros = { workspace = true, optional = true }
 toml.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util"] }
+trybuild.workspace = true
 
 [lints]
 workspace = true
