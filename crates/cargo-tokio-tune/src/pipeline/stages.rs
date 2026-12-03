@@ -80,6 +80,11 @@ pub struct PlanOptions {
     /// Ephemeral GitHub-hosted runner labels (defaults to `ubuntu-24.04`,
     /// `ubuntu-24.04-arm`).
     pub runners: Vec<String>,
+    /// Optional explicit canonical runner architecture token (e.g. `"X64"` or
+    /// `"ARM64"` from GitHub Actions `runner.arch`). Valid only when `runners`
+    /// contains a single runner label; preserves the custom label as metadata
+    /// without guessing architecture from the label text.
+    pub runner_arch: Option<String>,
     /// Number of Sobol design points to generate in `tune` mode (default
     /// `max(shards * 4, 16)`).
     pub points: Option<usize>,
@@ -113,6 +118,7 @@ impl Default for PlanOptions {
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
+            runner_arch: None,
             points: None,
             seed: 0,
             profile_path: None,
@@ -205,8 +211,26 @@ fn build_plan_inner(
     } else {
         opts.runners.clone()
     };
+    let explicit_arch = if let Some(ref raw_arch) = opts.runner_arch {
+        if runners.len() != 1 {
+            return Err(PipelineError::InvalidInput {
+                field: "runner_arch".to_owned(),
+                reason: format!(
+                    "`--runner-arch` requires exactly one `--runner` label (got {} runners); omit `--runner-arch` when planning multi-architecture matrices",
+                    runners.len()
+                ),
+            });
+        }
+        let norm = normalize_runner_arch(raw_arch);
+        validate_safe_identifier("runner_arch", &norm)?;
+        Some(norm)
+    } else {
+        None
+    };
+
     let mut seen_runners = BTreeSet::new();
     let mut seen_arches: BTreeMap<String, &str> = BTreeMap::new();
+    let mut runner_arches: Vec<(String, String)> = Vec::with_capacity(runners.len());
     for runner in &runners {
         validate_safe_identifier("runners", runner)?;
         if !seen_runners.insert(runner.as_str()) {
@@ -215,7 +239,9 @@ fn build_plan_inner(
                 reason: format!("duplicate runner label `{runner}`"),
             });
         }
-        let arch = infer_runner_arch(runner);
+        let arch = explicit_arch
+            .clone()
+            .unwrap_or_else(|| infer_runner_arch(runner));
         if let Some(prev) = seen_arches.insert(arch.clone(), runner.as_str()) {
             return Err(PipelineError::InvalidInput {
                 field: "runners".to_owned(),
@@ -224,6 +250,7 @@ fn build_plan_inner(
                 ),
             });
         }
+        runner_arches.push((runner.clone(), arch));
     }
 
     let scenarios = harness.scenario_names();
@@ -261,7 +288,7 @@ fn build_plan_inner(
                 });
             }
             let expected_confirm_shards =
-                build_expected_shards(confirm_shard_count, &runners, "confirm");
+                build_expected_shards(confirm_shard_count, &runner_arches, "confirm");
             let matrix = GhaMatrix {
                 shard: (0..confirm_shard_count).collect(),
                 runner: runners.clone(),
@@ -368,9 +395,10 @@ fn build_plan_inner(
                     reason: "confirm_shards must be >= 1".to_owned(),
                 });
             }
-            let expected_explore_shards = build_expected_shards(opts.shards, &runners, "trials");
+            let expected_explore_shards =
+                build_expected_shards(opts.shards, &runner_arches, "trials");
             let expected_confirm_shards =
-                build_expected_shards(confirm_shard_count, &runners, "confirm");
+                build_expected_shards(confirm_shard_count, &runner_arches, "confirm");
             let matrix = GhaMatrix {
                 shard: (0..opts.shards).collect(),
                 runner: runners.clone(),
@@ -406,19 +434,18 @@ fn build_plan_inner(
 
 fn build_expected_shards(
     shards: usize,
-    runners: &[String],
+    runner_arches: &[(String, String)],
     file_prefix: &str,
 ) -> Vec<ExpectedShard> {
-    let mut out = Vec::with_capacity(shards * runners.len());
+    let mut out = Vec::with_capacity(shards * runner_arches.len());
     for shard in 0..shards {
-        for runner in runners {
-            let arch = infer_runner_arch(runner);
-            let shard_id = canonical_shard_id(shard, &arch);
+        for (runner, arch) in runner_arches {
+            let shard_id = canonical_shard_id(shard, arch);
             let expected_file = format!("{file_prefix}-{shard}-{arch}.jsonl");
             out.push(ExpectedShard {
                 shard,
                 runner: runner.clone(),
-                arch,
+                arch: arch.clone(),
                 shard_id,
                 expected_file,
             });
