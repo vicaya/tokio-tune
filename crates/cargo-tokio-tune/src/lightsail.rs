@@ -726,6 +726,16 @@ pub trait LightsailApi: Send + Sync {
 
     /// Query `sts:GetCallerIdentity` and return the verified 12-digit AWS account ID.
     fn get_caller_identity(&self) -> Result<String, ProviderError>;
+
+    /// Temporarily cap the per-request timeout applied to subsequent outbound
+    /// control-plane requests (`None` restores the implementation default).
+    ///
+    /// Implementations backed by external CLI or HTTP clients (such as
+    /// [`AwsCliLightsailClient`]) clamp each request timeout to
+    /// `min(default_timeout, cap)` while a cap is active so work-phase AWS
+    /// requests cannot overrun into cleanup reserve and deletion requests run
+    /// under an independent cleanup deadline.
+    fn set_request_timeout_cap(&self, _cap: Option<Duration>) {}
 }
 
 // ============================================================================
@@ -735,11 +745,24 @@ pub trait LightsailApi: Send + Sync {
 /// Production [`LightsailApi`] backed by explicit-argv `aws lightsail` / `aws sts`
 /// invocations via [`CommandRunner`] (consumes OIDC credentials exported by
 /// `aws-actions/configure-aws-credentials`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AwsCliLightsailClient<R: CommandRunner = SystemCommandRunner> {
     runner: R,
     aws_bin: String,
     timeout: Duration,
+    timeout_cap: Mutex<Option<Duration>>,
+}
+
+impl<R: CommandRunner + Clone> Clone for AwsCliLightsailClient<R> {
+    fn clone(&self) -> Self {
+        let cap = self.timeout_cap.lock().ok().and_then(|g| *g);
+        Self {
+            runner: self.runner.clone(),
+            aws_bin: self.aws_bin.clone(),
+            timeout: self.timeout,
+            timeout_cap: Mutex::new(cap),
+        }
+    }
 }
 
 impl AwsCliLightsailClient<SystemCommandRunner> {
@@ -764,6 +787,7 @@ impl<R: CommandRunner> AwsCliLightsailClient<R> {
             runner,
             aws_bin: "aws".to_owned(),
             timeout: DEFAULT_AWS_CLI_TIMEOUT,
+            timeout_cap: Mutex::new(None),
         }
     }
 
@@ -774,6 +798,15 @@ impl<R: CommandRunner> AwsCliLightsailClient<R> {
         self
     }
 
+    fn effective_timeout(&self) -> Duration {
+        let cap = self.timeout_cap.lock().ok().and_then(|g| *g);
+        match cap {
+            Some(c) if !c.is_zero() => self.timeout.min(c),
+            Some(_) => Duration::from_millis(1).min(self.timeout),
+            None => self.timeout,
+        }
+    }
+
     fn run_aws_json(&self, args: Vec<String>) -> Result<serde_json::Value, ProviderError> {
         let mut full_args = args;
         full_args.push("--output".to_owned());
@@ -781,7 +814,7 @@ impl<R: CommandRunner> AwsCliLightsailClient<R> {
         full_args.push("--no-cli-pager".to_owned());
         let req = ExecRequest::new(&self.aws_bin)
             .args(full_args)
-            .timeout(self.timeout);
+            .timeout(self.effective_timeout());
         let out = self.runner.run(&req)?;
         if !out.is_success() {
             return Err(ProviderError::CommandFailed {
@@ -1013,6 +1046,12 @@ impl<R: CommandRunner> LightsailApi for AwsCliLightsailClient<R> {
             });
         }
         Ok(acct.to_owned())
+    }
+
+    fn set_request_timeout_cap(&self, cap: Option<Duration>) {
+        if let Ok(mut guard) = self.timeout_cap.lock() {
+            *guard = cap;
+        }
     }
 }
 
@@ -3882,6 +3921,139 @@ impl<R: CommandRunner, C: Fn() -> Duration + Sync> CommandRunner
     }
 }
 
+/// Bounded fallback timeout applied to cleanup AWS calls (`DeleteInstance`,
+/// `GetInstances`, `GetRegions`) if total run duration has already elapsed so
+/// teardown still attempts bounded instance deletion without hanging.
+const CLEANUP_OVERRUN_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct TimeoutCapGuard<'a, A: LightsailApi + ?Sized> {
+    api: &'a A,
+}
+
+impl<A: LightsailApi + ?Sized> Drop for TimeoutCapGuard<'_, A> {
+    fn drop(&mut self) {
+        self.api.set_request_timeout_cap(None);
+    }
+}
+
+/// [`LightsailApi`] wrapper enforcing the shared monotonic work deadline on
+/// all work-phase AWS control-plane calls (`GetBundles`, `CreateInstances`,
+/// `GetInstance`, `PutInstancePublicPorts`, `GetInstanceMetricData`,
+/// `GetCallerIdentity`) while keeping cleanup/teardown calls
+/// (`DeleteInstance`, `GetInstances`, `GetRegions`) on an independent cleanup
+/// deadline bounded by `cleanup_reserve` and remaining total run budget.
+struct DeadlineLightsailApi<'a, A, C> {
+    inner: A,
+    total_budget: Duration,
+    cleanup_reserve: Duration,
+    work_budget: Duration,
+    now_elapsed: &'a C,
+}
+
+impl<A: LightsailApi, C: Fn() -> Duration + Sync> DeadlineLightsailApi<'_, A, C> {
+    fn run_work_call<T, F>(&self, op: &str, f: F) -> Result<T, ProviderError>
+    where
+        F: FnOnce(&A) -> Result<T, ProviderError>,
+    {
+        let elapsed = (self.now_elapsed)();
+        let remaining = self.work_budget.saturating_sub(elapsed);
+        if elapsed >= self.work_budget || remaining.is_zero() {
+            return Err(ProviderError::Timeout {
+                command: format!(
+                    "lightsail real-path duration budget ({}s total, {}s reserved for cleanup, {}s work cutoff) exhausted before AWS `{op}` (elapsed {}s)",
+                    self.total_budget.as_secs(),
+                    self.cleanup_reserve.as_secs(),
+                    self.work_budget.as_secs(),
+                    elapsed.as_secs()
+                ),
+                timeout: self.work_budget,
+            });
+        }
+        self.inner.set_request_timeout_cap(Some(remaining));
+        let _guard = TimeoutCapGuard { api: &self.inner };
+        f(&self.inner)
+    }
+
+    fn run_cleanup_call<T, F>(&self, f: F) -> Result<T, ProviderError>
+    where
+        F: FnOnce(&A) -> Result<T, ProviderError>,
+    {
+        let elapsed = (self.now_elapsed)();
+        let remaining_total = self.total_budget.saturating_sub(elapsed);
+        let cap = if remaining_total.is_zero() {
+            CLEANUP_OVERRUN_REQUEST_TIMEOUT.min(self.cleanup_reserve)
+        } else {
+            remaining_total.min(self.cleanup_reserve)
+        }
+        .max(Duration::from_millis(1));
+        self.inner.set_request_timeout_cap(Some(cap));
+        let _guard = TimeoutCapGuard { api: &self.inner };
+        f(&self.inner)
+    }
+}
+
+impl<A: LightsailApi, C: Fn() -> Duration + Sync> LightsailApi for DeadlineLightsailApi<'_, A, C> {
+    fn get_bundles(&self, region: &str) -> Result<Vec<LightsailBundle>, ProviderError> {
+        self.run_work_call("get-bundles", |api| api.get_bundles(region))
+    }
+
+    fn get_regions(&self) -> Result<Vec<String>, ProviderError> {
+        self.run_cleanup_call(|api| api.get_regions())
+    }
+
+    fn create_instance(&self, req: &CreateInstanceRequest) -> Result<(), ProviderError> {
+        self.run_work_call("create-instances", |api| api.create_instance(req))
+    }
+
+    fn get_instance(
+        &self,
+        region: &str,
+        name: &str,
+    ) -> Result<LightsailInstanceInfo, ProviderError> {
+        self.run_work_call("get-instance", |api| api.get_instance(region, name))
+    }
+
+    fn get_instances(&self, region: &str) -> Result<Vec<LightsailInstanceInfo>, ProviderError> {
+        self.run_cleanup_call(|api| api.get_instances(region))
+    }
+
+    fn put_instance_public_ports(
+        &self,
+        region: &str,
+        name: &str,
+        ports: &[LightsailPortRule],
+    ) -> Result<(), ProviderError> {
+        self.run_work_call("put-instance-public-ports", |api| {
+            api.put_instance_public_ports(region, name, ports)
+        })
+    }
+
+    fn delete_instance(&self, region: &str, name: &str) -> Result<(), ProviderError> {
+        self.run_cleanup_call(|api| api.delete_instance(region, name))
+    }
+
+    fn get_instance_metric_data(
+        &self,
+        region: &str,
+        name: &str,
+        metric_name: &str,
+        period_secs: u32,
+        lookback_secs: u64,
+    ) -> Result<Vec<MetricDatapoint>, ProviderError> {
+        self.run_work_call("get-instance-metric-data", |api| {
+            api.get_instance_metric_data(region, name, metric_name, period_secs, lookback_secs)
+        })
+    }
+
+    fn get_caller_identity(&self) -> Result<String, ProviderError> {
+        self.run_work_call("sts get-caller-identity", |api| api.get_caller_identity())
+    }
+
+    fn set_request_timeout_cap(&self, cap: Option<Duration>) {
+        self.inner.set_request_timeout_cap(cap);
+    }
+}
+
 /// Execute full AWS Lightsail real-path confirmation for one topology matrix
 /// entry (`docs/design.md` §10.6–§10.7), generating ephemeral SSH keys,
 /// enforcing per-job budget, egress caps, and elapsed-time cutoff (reserving
@@ -3956,6 +4128,13 @@ pub fn run_lightsail_realpath_with_ssh_keys_and_clock<
     let work_budget = opts
         .run_duration_budget
         .saturating_sub(opts.cleanup_reserve);
+    let bounded_api = DeadlineLightsailApi {
+        inner: api,
+        total_budget: opts.run_duration_budget,
+        cleanup_reserve: opts.cleanup_reserve,
+        work_budget,
+        now_elapsed: &now_elapsed,
+    };
     let bounded_runner = DeadlineCommandRunner {
         inner: runner,
         total_budget: opts.run_duration_budget,
@@ -3963,7 +4142,7 @@ pub fn run_lightsail_realpath_with_ssh_keys_and_clock<
         work_budget,
         now_elapsed: &now_elapsed,
     };
-    let provider = LightsailProvider::with_ssh_keys(api, bounded_runner, cfg, ssh_keys)?;
+    let provider = LightsailProvider::with_ssh_keys(bounded_api, bounded_runner, cfg, ssh_keys)?;
     let ls_topo = provider.config.topology()?.clone();
     let scenario = harness
         .scenarios

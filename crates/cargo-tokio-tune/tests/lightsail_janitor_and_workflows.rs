@@ -21,10 +21,11 @@ use std::time::Duration;
 use cargo_tokio_tune::cli::run_with_args;
 use cargo_tokio_tune::harness_config::HarnessConfig;
 use cargo_tokio_tune::lightsail::{
-    CreateInstanceRequest, EphemeralSshKeys, JanitorOptions, JanitorSweepMode, LightsailApi,
-    LightsailBundle, LightsailInstanceInfo, LightsailPlanOptions, LightsailPortRule,
-    LightsailRealpathOptions, MetricDatapoint, build_lightsail_plan, run_lightsail_janitor,
-    run_lightsail_realpath_with_ssh_keys, run_lightsail_realpath_with_ssh_keys_and_clock,
+    AwsCliLightsailClient, CreateInstanceRequest, EphemeralSshKeys, JanitorOptions,
+    JanitorSweepMode, LightsailApi, LightsailBundle, LightsailInstanceInfo, LightsailPlanOptions,
+    LightsailPortRule, LightsailRealpathOptions, MetricDatapoint, build_lightsail_plan,
+    run_lightsail_janitor, run_lightsail_realpath_with_ssh_keys,
+    run_lightsail_realpath_with_ssh_keys_and_clock,
 };
 use cargo_tokio_tune::provider::{CommandRunner, ExecOutput, ExecRequest, ProviderError};
 use cargo_tokio_tune::realpath::RealpathRunArtifact;
@@ -2358,6 +2359,311 @@ clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_regi
     );
     assert_eq!(probe_created.lock().unwrap().len(), 2);
     assert_eq!(probe_deleted.lock().unwrap().len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lightsail_realpath_clamps_aws_cli_work_timeouts_and_uses_separate_cleanup_deadline() {
+    let dir = temp_dir("aws-cli-timeout-clamp");
+    let bin_tar = dir.join("bin.tar");
+    fs::write(&bin_tar, b"fake-tar").unwrap();
+    let profile_path = dir.join("profile.toml");
+    fs::write(&profile_path, "schema_version = 2\n").unwrap();
+    let cfg_path = dir.join("harness.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[target]
+run = "./bin/ref-server --http 10.200.2.2:8080"
+ready = { http = "http://10.200.2.2:8080/healthz" }
+[[workload]]
+name = "http"
+driver = "http1"
+target = "10.200.2.2:8080"
+path = "/echo"
+weight = 1.0
+[[scenario]]
+name = "cross_region"
+netem = { delay = "40ms", jitter = "2ms", loss = "0.02%" }
+[slo]
+p99 = "200ms"
+[lightsail]
+enabled = true
+role_arn = "arn:aws:iam::111122223333:role/tokio-tune-lightsail-runner"
+budget_usd = 10.0
+max_egress_gb = 25.0
+ttl = "4h"
+[[lightsail.topology]]
+name = "use1-hub"
+server = { region = "us-east-1", bundle = "large_3_0" }
+clients = [{ region = "eu-west-1", bundle = "medium_3_0", scenario = "cross_region" }]
+"#,
+    )
+    .unwrap();
+
+    let harness = HarnessConfig::from_file(&cfg_path).unwrap();
+    let ls_cfg = harness.lightsail.as_ref().unwrap();
+    let plan = build_lightsail_plan(
+        &MockRealpathApi::new(),
+        ls_cfg,
+        &LightsailPlanOptions {
+            run_id: "ls-aws-clamp".to_owned(),
+            run_duration: Duration::from_secs(120),
+            ..LightsailPlanOptions::default()
+        },
+    )
+    .unwrap();
+    let alloc = plan.allocation_for("use1-hub").unwrap();
+    let dummy_keys = || {
+        EphemeralSshKeys::from_pem_material(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest-client\n-----END OPENSSH PRIVATE KEY-----",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestClientKey test",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest-host\n-----END OPENSSH PRIVATE KEY-----",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey test",
+        )
+        .unwrap()
+    };
+
+    type RecordedAwsCalls = Arc<Mutex<Vec<(String, Option<Duration>)>>>;
+
+    #[derive(Clone)]
+    struct RecordingAwsRunner {
+        clock: Arc<AtomicU64>,
+        recorded: RecordedAwsCalls,
+        pending_mode: bool,
+        delete_count: Arc<AtomicU64>,
+    }
+
+    impl CommandRunner for RecordingAwsRunner {
+        fn run(&self, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+            assert_eq!(req.program, "aws");
+            let op = req.args.get(1).cloned().unwrap_or_default();
+            self.recorded
+                .lock()
+                .unwrap()
+                .push((op.clone(), req.timeout));
+
+            let region = req
+                .args
+                .windows(2)
+                .find(|w| w[0] == "--region")
+                .map(|w| w[1].as_str())
+                .unwrap_or("us-east-1");
+            let instance_name = req
+                .args
+                .windows(2)
+                .find(|w| w[0] == "--instance-name")
+                .map(|w| w[1].as_str())
+                .unwrap_or("tt-inst");
+
+            let stdout = match op.as_str() {
+                "get-bundles" => r#"{"bundles":[{"bundleId":"large_3_0","price":44.0,"cpuCount":2,"ramSizeInGb":8.0,"diskSizeInGb":160,"transferPerMonthInGb":5120,"isActive":true,"supportedPlatforms":["LINUX_UNIX"]},{"bundleId":"medium_3_0","price":24.0,"cpuCount":2,"ramSizeInGb":4.0,"diskSizeInGb":80,"transferPerMonthInGb":4096,"isActive":true,"supportedPlatforms":["LINUX_UNIX"]}]}"#.to_owned(),
+                "create-instances" | "put-instance-public-ports" => r#"{"operations":[]}"#.to_owned(),
+                "get-instance" => {
+                    if self.pending_mode {
+                        // Consume the final 1s of work budget while returning `pending`.
+                        self.clock.store(90, Ordering::SeqCst);
+                        format!(
+                            r#"{{"instance":{{"name":"{instance_name}","bundleId":"large_3_0","blueprintId":"ubuntu_24_04","location":{{"regionName":"{region}","availabilityZone":"{region}a"}},"state":{{"name":"pending"}},"createdAt":"2026-12-01T12:00:00Z","tags":[{{"key":"tokio-tune","value":"true"}}]}}}}"#
+                        )
+                    } else {
+                        let pub_ip = if instance_name.ends_with("-srv") {
+                            "198.51.100.10"
+                        } else {
+                            "198.51.100.20"
+                        };
+                        format!(
+                            r#"{{"instance":{{"name":"{instance_name}","bundleId":"large_3_0","blueprintId":"ubuntu_24_04","location":{{"regionName":"{region}","availabilityZone":"{region}a"}},"state":{{"name":"running"}},"publicIpAddress":"{pub_ip}","privateIpAddress":"10.0.0.10","createdAt":"2026-12-01T12:00:00Z","tags":[{{"key":"tokio-tune","value":"true"}}]}}}}"#
+                        )
+                    }
+                }
+                "get-instances" => r#"{"instances":[]}"#.to_owned(),
+                "delete-instance" => {
+                    let nth = self.delete_count.fetch_add(1, Ordering::SeqCst);
+                    if self.pending_mode && nth == 0 {
+                        // First deletion consumes 15s of the 30s cleanup reserve (90s -> 105s).
+                        self.clock.store(105, Ordering::SeqCst);
+                    } else if !self.pending_mode && nth == 0 {
+                        // Simulate total budget overrun before second teardown deletion (90s -> 125s).
+                        self.clock.store(125, Ordering::SeqCst);
+                    }
+                    r#"{"operations":[]}"#.to_owned()
+                }
+                other => panic!("unexpected AWS CLI subcommand in test: {other} ({:?})", req.args),
+            };
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+    }
+
+    // Case A: Real `AwsCliLightsailClient` (default 60s timeout) with 120s total budget,
+    // 30s cleanup reserve (90s work cutoff), starting at elapsed = 89s (1s of work left).
+    // Every work-phase AWS call (`get-bundles`, `create-instances`, `get-instance`) MUST
+    // clamp its ExecRequest timeout to 1s (NOT 60s), and error-path `delete-instance`
+    // calls MUST run on the separate cleanup deadline (30s, then 15s after 15s elapses).
+    let clock_a = Arc::new(AtomicU64::new(89));
+    let recorded_a: RecordedAwsCalls = Arc::new(Mutex::new(Vec::new()));
+    let aws_runner_a = RecordingAwsRunner {
+        clock: Arc::clone(&clock_a),
+        recorded: Arc::clone(&recorded_a),
+        pending_mode: true,
+        delete_count: Arc::new(AtomicU64::new(0)),
+    };
+    let api_a = AwsCliLightsailClient::with_runner(aws_runner_a);
+
+    let mut opts_a = LightsailRealpathOptions::new(
+        "ls-aws-clamp",
+        "use1-hub",
+        alloc.allocated_budget_usd,
+        alloc.max_egress_gb,
+        "203.0.113.10".parse::<IpAddr>().unwrap(),
+        bin_tar.clone(),
+    );
+    opts_a.profile_path = Some(profile_path.clone());
+    opts_a.run_duration_budget = Duration::from_secs(120);
+    opts_a.cleanup_reserve = Duration::from_secs(30); // work cutoff = 90s
+    opts_a.ready_max_polls = 5;
+    opts_a.ready_poll_interval = Duration::from_secs(5);
+
+    let clock_a_r = Arc::clone(&clock_a);
+    let err_a = run_lightsail_realpath_with_ssh_keys_and_clock(
+        api_a,
+        MockRealpathRunner::new(false),
+        &harness,
+        &plan,
+        &opts_a,
+        dummy_keys(),
+        move || Duration::from_secs(clock_a_r.load(Ordering::SeqCst)),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err_a, ProviderError::Timeout { timeout, .. } if timeout == Duration::from_secs(90)),
+        "pending GetInstance crossing 90s work cutoff must fail with Timeout(90s), got {err_a:?}"
+    );
+
+    let calls_a = recorded_a.lock().unwrap();
+    let work_calls_a: Vec<&(String, Option<Duration>)> = calls_a
+        .iter()
+        .filter(|(op, _)| op != "delete-instance")
+        .collect();
+    assert!(
+        work_calls_a.iter().any(|(op, _)| op == "get-bundles")
+            && work_calls_a.iter().any(|(op, _)| op == "create-instances")
+            && work_calls_a.iter().any(|(op, _)| op == "get-instance"),
+        "expected get-bundles, create-instances, and get-instance calls, got {work_calls_a:?}"
+    );
+    for (op, timeout) in &work_calls_a {
+        assert_eq!(
+            *timeout,
+            Some(Duration::from_secs(1)),
+            "work-phase AWS `{op}` started with 1s remaining MUST clamp timeout to 1s (not 60s), got {timeout:?}"
+        );
+    }
+    let delete_calls_a: Vec<&(String, Option<Duration>)> = calls_a
+        .iter()
+        .filter(|(op, _)| op == "delete-instance")
+        .collect();
+    assert_eq!(
+        delete_calls_a.len(),
+        2,
+        "both created instances must be deleted under cleanup deadline: {delete_calls_a:?}"
+    );
+    assert_eq!(
+        delete_calls_a[0].1,
+        Some(Duration::from_secs(30)),
+        "first delete-instance at elapsed=90s must use full 30s cleanup deadline, got {:?}",
+        delete_calls_a[0]
+    );
+    assert_eq!(
+        delete_calls_a[1].1,
+        Some(Duration::from_secs(15)),
+        "second delete-instance at elapsed=105s must clamp to remaining 15s cleanup deadline, got {:?}",
+        delete_calls_a[1]
+    );
+
+    // Case B: Provision succeeds with 2s work remaining (elapsed = 88s); remote deploy
+    // advances clock to 90s so post-provision `teardown()` runs `get-instances` and
+    // `delete-instance` under the independent cleanup deadline (including bounded 5s
+    // overrun fallback if total_budget is already exceeded so cleanup never skips or hangs 60s).
+    let clock_b = Arc::new(AtomicU64::new(88));
+    let recorded_b: RecordedAwsCalls = Arc::new(Mutex::new(Vec::new()));
+    let aws_runner_b = RecordingAwsRunner {
+        clock: Arc::clone(&clock_b),
+        recorded: Arc::clone(&recorded_b),
+        pending_mode: false,
+        delete_count: Arc::new(AtomicU64::new(0)),
+    };
+    let api_b = AwsCliLightsailClient::with_runner(aws_runner_b);
+
+    struct ExhaustOnFirstRemoteRunner {
+        clock: Arc<AtomicU64>,
+    }
+    impl CommandRunner for ExhaustOnFirstRemoteRunner {
+        fn run(&self, _req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+            self.clock.store(90, Ordering::SeqCst);
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let clock_b_r = Arc::clone(&clock_b);
+    let err_b = run_lightsail_realpath_with_ssh_keys_and_clock(
+        api_b,
+        ExhaustOnFirstRemoteRunner {
+            clock: Arc::clone(&clock_b),
+        },
+        &harness,
+        &plan,
+        &opts_a,
+        dummy_keys(),
+        move || Duration::from_secs(clock_b_r.load(Ordering::SeqCst)),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err_b, ProviderError::Timeout { timeout, .. } if timeout == Duration::from_secs(90)),
+        "post-provision work exhaustion must abort with Timeout(90s), got {err_b:?}"
+    );
+    let calls_b = recorded_b.lock().unwrap();
+    for (op, timeout) in calls_b.iter() {
+        match op.as_str() {
+            "get-bundles" | "create-instances" | "get-instance" | "put-instance-public-ports" => {
+                assert_eq!(
+                    *timeout,
+                    Some(Duration::from_secs(2)),
+                    "work-phase AWS `{op}` started at elapsed=88s must clamp to 2s, got {timeout:?}"
+                );
+            }
+            "get-instances" => {
+                assert_eq!(
+                    *timeout,
+                    Some(Duration::from_secs(30)),
+                    "teardown get-instances at elapsed=90s must use 30s cleanup deadline, got {timeout:?}"
+                );
+            }
+            _ => {}
+        }
+    }
+    let delete_calls_b: Vec<&(String, Option<Duration>)> = calls_b
+        .iter()
+        .filter(|(op, _)| op == "delete-instance")
+        .collect();
+    assert_eq!(delete_calls_b.len(), 2);
+    assert_eq!(delete_calls_b[0].1, Some(Duration::from_secs(30)));
+    assert_eq!(
+        delete_calls_b[1].1,
+        Some(Duration::from_secs(5)),
+        "delete-instance after total_budget overrun (elapsed=125s) must use bounded 5s overrun fallback (not 60s), got {:?}",
+        delete_calls_b[1]
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
