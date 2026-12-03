@@ -103,4 +103,46 @@ pub enum Error {
         /// Why the value is invalid.
         reason: String,
     },
+
+    /// A requested named section does not exist in the profile.
+    #[error("unknown {kind} section `{name}`")]
+    UnknownSection {
+        /// Section kind (`runtime`, `socket`, `quinn`, `h2`, `http1`).
+        kind: &'static str,
+        /// Requested section name.
+        name: String,
+    },
+
+    /// Failed to build a Tokio runtime from a resolved runtime section.
+    #[error("failed to build Tokio runtime `{name}`: {source}")]
+    RuntimeBuild {
+        /// Runtime section name.
+        name: String,
+        /// Underlying Tokio builder I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Failed to create, configure, bind, or inspect a socket.
+    #[error("socket `{section}` {op} failed: {source}")]
+    Socket {
+        /// Socket section name.
+        section: String,
+        /// Failing socket operation (e.g. `create`, `SO_RCVBUF`, `bind`).
+        op: &'static str,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A configured socket option is unsupported on the current target OS.
+    #[error("socket `{section}` option `{option}` is unsupported on this platform: {reason}")]
+    UnsupportedOption {
+        /// Socket section name.
+        section: String,
+        /// Option name.
+        option: &'static str,
+        /// Explanation.
+        reason: String,
+    },
 }

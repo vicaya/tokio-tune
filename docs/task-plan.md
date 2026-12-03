@@ -109,8 +109,8 @@ Every implementation PR should satisfy the following before merge:
 |---|---|---|---|---|---|
 | **P0.1** | Convert repository to multi-crate Cargo workspace and update CI | `antigravity/setup-workspace` | F1, F2 | 🔄 In Progress | [#4](https://github.com/vicaya/tokio-tune/pull/4) |
 | **P0.2** | Profile v2 TOML schema, unit/BDP expression engine, and loader | `antigravity/core-schema-expr` | P0.1 | 🔄 In Progress | [#5](https://github.com/vicaya/tokio-tune/pull/5) |
-| **P0.3** | Linux host fingerprinting and `when` override resolver | `antigravity/core-host-fingerprint` | P0.2 | 🔄 In Progress | — |
-| **P0.4** | Tokio runtime builder, socket option applicator/verifier, and `explain` | `*/core-runtime-sockets` | P0.3 | ⬜ Planned | — |
+| **P0.3** | Linux host fingerprinting and `when` override resolver | `antigravity/core-host-fingerprint` | P0.2 | 🔄 In Progress | [#6](https://github.com/vicaya/tokio-tune/pull/6) |
+| **P0.4** | Tokio runtime builder, socket option applicator/verifier, and `explain` | `antigravity/core-runtime-sockets` | P0.3 | 🔄 In Progress | — |
 | **P0.5** | `tokio-tune-macros` (`#[tokio_tune::main]`) | `*/tokio-tune-macros` | P0.4 | ⬜ Planned | — |
 
 #### P0.1 — Multi-crate Cargo workspace & CI update
@@ -335,7 +335,7 @@ Every implementation PR should satisfy the following before merge:
 
 | Assumption (`design.md`) | Verified in PR | Status | Notes |
 |---|---|---|---|
-| Tokio 1.x builder APIs (`global_queue_interval` adaptive default, `max_io_events_per_tick`, `tokio_unstable` `disable_lifo_slot` & `RuntimeMetrics`) | P0.4 / P2.1 | ⬜ Pending | Confirm against current Tokio 1.x at implementation time |
+| Tokio 1.x builder APIs (`global_queue_interval` adaptive default, `max_io_events_per_tick`, `tokio_unstable` `disable_lifo_slot` & `RuntimeMetrics`) | P0.4 / P2.1 | 🔄 Partial (P0.4 done) | Verified `enable_all`, `worker_threads`, `max_blocking_threads`, `event_interval`, `global_queue_interval` (unset on `auto`), `max_io_events_per_tick`, and `#[cfg(tokio_unstable)] disable_lifo_slot` against Tokio 1.x; `RuntimeMetrics` remaining for P2.1 |
 | `quinn` 0.11 `TransportConfig` (`ack_frequency`, BBR controller, `EndpointConfig`) | P1.1 | ⬜ Pending | Confirm exact public API signatures |
 | Kubernetes safe sysctl allowlist for the target cluster version (vs namespaced-but-unsafe settings requiring `allowedUnsafeSysctls`) | P1.3 | ⬜ Pending | Confirm default `k8s-sysctls.yaml` excludes unsafe sysctls like `net.core.somaxconn` |
 | `sch_netem` availability (`linux-modules-extra-$(uname -r)`) and passwordless `sudo` netns/tc on GitHub-hosted `ubuntu-24.04` & `ubuntu-24.04-arm` | P2.4 / P3.2 | ⬜ Pending | Verify during live GHA smoke run |
