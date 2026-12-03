@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -20,7 +21,9 @@ use crate::harness_config::{
 };
 use crate::lightsail::{
     AwsCliLightsailClient, DEFAULT_CRON_DELAY_MARGIN, DEFAULT_EGRESS_OVERAGE_USD_PER_GB,
-    LightsailPlanOptions, MIN_JANITOR_SWEEP_INTERVAL, StaticBundleCatalogApi, build_lightsail_plan,
+    JanitorOptions, LightsailPlanManifest, LightsailPlanOptions, LightsailRealpathOptions,
+    MIN_JANITOR_SWEEP_INTERVAL, StaticBundleCatalogApi, build_lightsail_plan,
+    run_lightsail_janitor, run_lightsail_realpath_confirmation,
 };
 #[cfg(unix)]
 use crate::netns_runner::fetch_probe_snapshot_unix;
@@ -47,7 +50,9 @@ use crate::pipeline::{
     run_confirm, run_emit, run_explore_with_pruning, run_fit_with_surrogate,
     validate_safe_identifier, validate_shard_output_path, write_regular_file_nofollow,
 };
-use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
+use crate::provider::{
+    DEFAULT_NETNS_PREFIX, Provider, ProviderError, SystemCommandRunner, TopologySpec,
+};
 use crate::realpath::{
     RealpathRunArtifact, apply_calibration_to_harness, calibrate_scenarios_from_probes,
     discover_realpath_files,
@@ -176,6 +181,16 @@ pub enum Command {
     /// the approval summary (`docs/design.md` §10.5, §10.7).
     #[command(name = "lightsail-plan")]
     LightsailPlan(LightsailPlanArgs),
+    /// Execute real-path confirmation for one AWS Lightsail topology matrix
+    /// entry under its approved budget and egress caps, writing
+    /// `realpath-<topology>.json` (`docs/design.md` §10.6–§10.7).
+    #[command(name = "lightsail-realpath")]
+    LightsailRealpath(LightsailRealpathArgs),
+    /// Sweep orphaned AWS Lightsail instances using Lightsail `createdAt + ttl < now`
+    /// (`tokio-tune=true` only in shared-account default; age-only strictly after
+    /// verifying `dedicated_account_id` via `sts:GetCallerIdentity`, §10.5).
+    #[command(name = "lightsail-janitor")]
+    LightsailJanitor(LightsailJanitorArgs),
     /// Compare measured real-path probe statistics against `[[scenario]]` netem
     /// settings and propose calibrated scenario updates (`docs/design.md` §10.7, §10.8).
     Calibrate(CalibrateArgs),
@@ -1018,6 +1033,122 @@ pub struct LightsailPlanArgs {
     pub skip_over_budget: bool,
 }
 
+/// Arguments for `cargo tokio-tune lightsail-realpath` (`docs/design.md` §10.6–§10.7).
+#[derive(Debug, Args)]
+pub struct LightsailRealpathArgs {
+    /// Path to `tokio-tune.toml` harness configuration containing `[lightsail]`.
+    #[arg(short, long)]
+    pub config: PathBuf,
+
+    /// Path to `lightsail-plan.json` produced by `lightsail-plan`.
+    #[arg(long, default_value = "lightsail-plan.json")]
+    pub plan: PathBuf,
+
+    /// Topology name matching `[[lightsail.topology]].name` and the plan matrix entry.
+    #[arg(long)]
+    pub topology: String,
+
+    /// Unique tuning run identifier (must match `lightsail-plan.json`).
+    #[arg(long)]
+    pub run_id: String,
+
+    /// Per-job live re-estimation cost cap allocated by `lightsail-plan` (USD).
+    #[arg(long)]
+    pub allocated_budget_usd: f64,
+
+    /// Per-job hard egress cap allocated by `lightsail-plan` (GB).
+    #[arg(long)]
+    pub max_egress_gb: f64,
+
+    /// Current runner egress IP address for strict `/32` or `/128` SSH firewall scoping.
+    #[arg(long)]
+    pub runner_ip: IpAddr,
+
+    /// Path to `bin.tar` containing `bin/{ref-server,cargo-tokio-tune,tokio-tune-loadgen}`.
+    #[arg(long, default_value = "bin.tar")]
+    pub bin_tar: PathBuf,
+
+    /// Committed candidate `profile.toml` evaluated against baseline defaults (required).
+    #[arg(short, long)]
+    pub profile: PathBuf,
+
+    /// Candidate identifier stamped on executed real-path blocks.
+    #[arg(long, default_value = "committed-profile")]
+    pub candidate_id: String,
+
+    /// Active confirmation duration budget matching `lightsail-plan --duration-secs` (seconds).
+    #[arg(long, default_value_t = 5400)]
+    pub duration_secs: u64,
+
+    /// Seconds reserved at the end of `--duration-secs` strictly for instance teardown.
+    #[arg(long, default_value_t = 120)]
+    pub cleanup_reserve_secs: u64,
+
+    /// Measurement duration per regime trial inside each A/B half.
+    #[arg(long, default_value = "10s")]
+    pub trial_duration: DurationSpec,
+
+    /// Warmup duration per regime trial inside each A/B half.
+    #[arg(long, default_value = "2s")]
+    pub trial_warmup: DurationSpec,
+
+    /// Reference baseline knee rate (req/s) scaled across Idle/Moderate/Peak regimes.
+    #[arg(long, default_value_t = 500.0)]
+    pub rate: f64,
+
+    /// Number of interleaved A/B / B/A confirmation blocks per client path.
+    #[arg(long, default_value_t = 4)]
+    pub blocks: usize,
+
+    /// Output path for the per-topology `realpath-<topology>.json` artifact.
+    #[arg(short, long)]
+    pub out: PathBuf,
+
+    /// Emit full `RealpathRunArtifact` JSON to stdout instead of a concise summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `cargo tokio-tune lightsail-janitor` (`docs/design.md` §10.5).
+#[derive(Debug, Args)]
+pub struct LightsailJanitorArgs {
+    /// Optional `tokio-tune.toml` harness configuration (reads `[lightsail].ttl`
+    /// and `[lightsail].dedicated_account_id` when present).
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Instance age threshold measured from Lightsail `createdAt` (defaults to
+    /// `[lightsail].ttl` or `4h`; must be `>= 1h`).
+    #[arg(long)]
+    pub ttl: Option<DurationSpec>,
+
+    /// Opt-in 12-digit AWS account ID enabling age-only deletion AFTER verifying
+    /// `sts:GetCallerIdentity` matches this exact account (default: shared mode
+    /// deleting only `tokio-tune=true` instances).
+    #[arg(long)]
+    pub dedicated_account_id: Option<String>,
+
+    /// Specific AWS regions to sweep (repeatable; defaults to all regions from `GetRegions`).
+    #[arg(long = "region")]
+    pub regions: Vec<String>,
+
+    /// Report eligible deletions without calling `DeleteInstance`.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Optional JSON report output path.
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+
+    /// Optional Markdown summary output path (e.g. `$GITHUB_STEP_SUMMARY`).
+    #[arg(long)]
+    pub summary_out: Option<PathBuf>,
+
+    /// Emit machine-readable JSON (`JanitorReport`) to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Arguments for `cargo tokio-tune calibrate` (`docs/design.md` §10.7, §10.8).
 #[derive(Debug, Args)]
 pub struct CalibrateArgs {
@@ -1208,6 +1339,8 @@ where
         Command::Emit(args) => run_emit_cmd(args, stdout, stderr),
         Command::Summary(args) => run_summary_cmd(args, stdout),
         Command::LightsailPlan(args) => run_lightsail_plan_cmd(args, stdout, stderr),
+        Command::LightsailRealpath(args) => run_lightsail_realpath_cmd(args, stdout),
+        Command::LightsailJanitor(args) => run_lightsail_janitor_cmd(args, stdout, stderr),
         Command::Calibrate(args) => run_calibrate_cmd(args, stdout),
         Command::InternalProbeReady(args) => run_internal_probe_ready(args),
         Command::InternalProbeSnapshot(args) => run_internal_probe_snapshot(args, stdout),
@@ -2645,6 +2778,55 @@ fn run_lightsail_plan_cmd<W1: Write, W2: Write>(
     Ok(())
 }
 
+fn run_lightsail_realpath_cmd<W: Write>(
+    args: LightsailRealpathArgs,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    let harness = HarnessConfig::from_file(&args.config)?;
+    let plan = LightsailPlanManifest::from_file(&args.plan)?;
+    let mut opts = LightsailRealpathOptions::new(
+        args.run_id,
+        args.topology,
+        args.allocated_budget_usd,
+        args.max_egress_gb,
+        args.runner_ip,
+        args.bin_tar,
+    );
+    opts.profile_path = Some(args.profile);
+    opts.candidate_id = args.candidate_id;
+    opts.run_duration_budget = Duration::from_secs(args.duration_secs);
+    opts.cleanup_reserve = Duration::from_secs(args.cleanup_reserve_secs);
+    opts.trial_duration = args.trial_duration.as_duration();
+    opts.trial_warmup = args.trial_warmup.as_duration();
+    opts.offered_rps = args.rate;
+    opts.blocks = args.blocks;
+
+    // Validate before constructing live AWS client / SSH keys so invalid CLI
+    // arguments or plan mismatches fail closed with zero external side effects.
+    let _ = opts.validate_against_plan(&plan)?;
+
+    let api = AwsCliLightsailClient::new();
+    let runner = SystemCommandRunner;
+    let artifact = run_lightsail_realpath_confirmation(api, runner, &harness, &plan, &opts)?;
+    artifact.write_to_file(&args.out)?;
+
+    if args.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&artifact)?)?;
+    } else {
+        let summary = serde_json::json!({
+            "stage": "lightsail-realpath",
+            "run_id": artifact.run_id,
+            "topology": artifact.topology,
+            "server_region": artifact.server_region,
+            "probes": artifact.probes.len(),
+            "blocks": artifact.blocks.len(),
+            "out": args.out.display().to_string(),
+        });
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
+    }
+    Ok(())
+}
+
 fn run_calibrate_cmd<W: Write>(args: CalibrateArgs, stdout: &mut W) -> Result<(), CliError> {
     let harness = HarnessConfig::from_file(&args.config)?;
     let mut paths: std::collections::BTreeSet<PathBuf> = args.realpath_files.into_iter().collect();
@@ -2688,6 +2870,76 @@ fn run_calibrate_cmd<W: Write>(args: CalibrateArgs, stdout: &mut W) -> Result<()
             "all {} probed scenario(s) within calibration tolerance",
             report.entries.len()
         )?;
+    }
+    Ok(())
+}
+
+fn run_lightsail_janitor_cmd<W1: Write, W2: Write>(
+    args: LightsailJanitorArgs,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<(), CliError> {
+    let mut ttl = Duration::from_secs(4 * 3600);
+    let mut cfg_dedicated: Option<String> = None;
+
+    if let Some(ref cfg_path) = args.config {
+        let harness = HarnessConfig::from_file(cfg_path)?;
+        if let Some(ref ls) = harness.lightsail {
+            ttl = ls.ttl.as_duration();
+            cfg_dedicated = ls.dedicated_account_id.clone();
+        }
+    }
+    if let Some(explicit_ttl) = args.ttl {
+        ttl = explicit_ttl.as_duration();
+    }
+
+    let dedicated_account_id = match (cfg_dedicated, args.dedicated_account_id) {
+        (Some(c), Some(a)) if c != a => {
+            return Err(CliError::Provider(ProviderError::InvalidInput {
+                field: "lightsail.dedicated_account_id".to_owned(),
+                reason: format!(
+                    "CLI `--dedicated-account-id {a}` disagrees with config `[lightsail].dedicated_account_id = {c}`; refusing to sweep"
+                ),
+            }));
+        }
+        (Some(c), _) => Some(c),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+
+    let opts = JanitorOptions {
+        ttl,
+        dedicated_account_id,
+        regions: args.regions,
+        now_unix_secs: None,
+        dry_run: args.dry_run,
+    };
+    let api = AwsCliLightsailClient::new();
+    let report = run_lightsail_janitor(&api, &opts)?;
+
+    if let Some(ref out_path) = args.out {
+        let json = serde_json::to_string_pretty(&report)?;
+        write_regular_file_nofollow(out_path, format!("{json}\n").as_bytes())?;
+    }
+    let summary_md = report.render_summary_md();
+    if let Some(ref summary_path) = args.summary_out {
+        write_regular_file_nofollow(summary_path, summary_md.as_bytes())?;
+    }
+    if args.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        write!(stdout, "{summary_md}")?;
+    }
+    if !report.errors.is_empty() {
+        for err in &report.errors {
+            writeln!(stderr, "lightsail-janitor error: {err}")?;
+        }
+        return Err(CliError::Provider(ProviderError::Telemetry {
+            reason: format!(
+                "lightsail-janitor encountered {} error(s) during sweep",
+                report.errors.len()
+            ),
+        }));
     }
     Ok(())
 }

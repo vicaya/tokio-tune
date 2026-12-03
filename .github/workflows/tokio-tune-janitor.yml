@@ -1,0 +1,102 @@
+name: tokio-tune-janitor
+
+# Hourly default-branch-only AWS Lightsail orphan janitor (`docs/design.md` §10.5;
+# `docs/task-plan.md` P5.3).
+#
+# Security invariants:
+# - NEVER triggered by `pull_request` or `pull_request_target`.
+# - Runs ONLY on the protected default branch ref.
+# - Assumes a separate delete-only IAM role (`LIGHTSAIL_JANITOR_ROLE_ARN`).
+# - Shared-account default deletes ONLY `tokio-tune=true` instances with
+#   `createdAt + ttl < now` (IAM-enforced, ignoring creator-supplied `expires_at`).
+# - Opt-in dedicated-account age-only mode requires `LIGHTSAIL_DEDICATED_ACCOUNT_ID`
+#   and verifies `sts:GetCallerIdentity` matches before deleting anything.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Optional service name under tuning/<svc>/ to load [lightsail] ttl"
+        type: string
+        default: ref-server
+      dry_run:
+        description: "Report eligible orphan deletions without calling DeleteInstance"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  janitor:
+    name: Sweep expired Lightsail instances
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && vars.LIGHTSAIL_JANITOR_ROLE_ARN != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build cargo-tokio-tune
+        run: |
+          if [ -f Cargo.lock ]; then
+            set -- --locked
+          else
+            set --
+          fi
+          cargo build --release "$@" -p cargo-tokio-tune
+
+      - name: Assume delete-only Lightsail janitor role via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.LIGHTSAIL_JANITOR_ROLE_ARN }}
+          aws-region: ${{ vars.LIGHTSAIL_DEFAULT_REGION || 'us-east-1' }}
+          role-session-name: tokio-tune-lightsail-janitor
+
+      - name: Run lightsail-janitor sweep
+        env:
+          INPUT_SERVICE: ${{ inputs.service }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          DEDICATED_ACCOUNT_ID: ${{ vars.LIGHTSAIL_DEDICATED_ACCOUNT_ID }}
+        run: |
+          set -eu
+          SERVICE="${INPUT_SERVICE:-ref-server}"
+          if ! printf '%s' "$SERVICE" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+            echo "invalid service identifier: $SERVICE" >&2
+            exit 1
+          fi
+          set -- --summary-out "$GITHUB_STEP_SUMMARY" --out janitor-report.json
+          CONFIG="tuning/${SERVICE}/tokio-tune.toml"
+          if [ -f "$CONFIG" ]; then
+            set -- "$@" --config "$CONFIG"
+          fi
+          if [ -n "${DEDICATED_ACCOUNT_ID:-}" ]; then
+            if ! printf '%s' "$DEDICATED_ACCOUNT_ID" | grep -Eq '^[0-9]{12}$'; then
+              echo "invalid LIGHTSAIL_DEDICATED_ACCOUNT_ID (must be 12 digits)" >&2
+              exit 1
+            fi
+            set -- "$@" --dedicated-account-id "$DEDICATED_ACCOUNT_ID"
+          fi
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            set -- "$@" --dry-run
+          fi
+          ./target/release/cargo-tokio-tune lightsail-janitor "$@"

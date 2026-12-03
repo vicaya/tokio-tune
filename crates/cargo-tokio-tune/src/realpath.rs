@@ -402,12 +402,50 @@ pub fn probe_pmtu_via_ping<P: Provider + ?Sized>(
     client: &NodeHandle,
     target_ip: &str,
 ) -> Option<u16> {
+    probe_pmtu_via_ping_with_deadline(provider, client, target_ip, None).unwrap_or(None)
+}
+
+fn check_probe_deadline(
+    stage: &str,
+    deadline: Option<(Duration, &dyn Fn() -> Duration)>,
+) -> Result<Option<Duration>, ProviderError> {
+    let Some((work_budget, now_elapsed)) = deadline else {
+        return Ok(None);
+    };
+    let elapsed = now_elapsed();
+    if elapsed >= work_budget {
+        return Err(ProviderError::Timeout {
+            command: format!(
+                "lightsail real-path work deadline ({}s) exhausted during path probe `{stage}` (elapsed {}s)",
+                work_budget.as_secs(),
+                elapsed.as_secs()
+            ),
+            timeout: work_budget,
+        });
+    }
+    Ok(Some(work_budget.saturating_sub(elapsed)))
+}
+
+fn clamp_probe_timeout(desired: Duration, remaining: Option<Duration>) -> Duration {
+    match remaining {
+        Some(rem) => desired.min(rem),
+        None => desired,
+    }
+}
+
+fn probe_pmtu_via_ping_with_deadline<P: Provider + ?Sized>(
+    provider: &P,
+    client: &NodeHandle,
+    target_ip: &str,
+    deadline: Option<(Duration, &dyn Fn() -> Duration)>,
+) -> Result<Option<u16>, ProviderError> {
     let mut lo: u16 = 548; // 548 + 28 = 576 bytes min IPv4 MTU
     let mut hi: u16 = 1472; // 1472 + 28 = 1500 bytes Ethernet MTU
     let mut best: Option<u16> = None;
 
     // Quick check for full 1500-byte MTU first (common fast path).
-    let check_payload = |payload: u16| -> bool {
+    let check_payload = |payload: u16| -> Result<bool, ProviderError> {
+        let remaining = check_probe_deadline("pmtu-ping", deadline)?;
         let req = ExecRequest::new("ping")
             .args([
                 "-M",
@@ -421,19 +459,26 @@ pub fn probe_pmtu_via_ping<P: Provider + ?Sized>(
                 "-n",
                 target_ip,
             ])
-            .timeout(Duration::from_secs(5));
-        provider
-            .exec(client, &req)
-            .map(|o| o.is_success())
-            .unwrap_or(false)
+            .timeout(clamp_probe_timeout(Duration::from_secs(5), remaining));
+        match provider.exec(client, &req) {
+            Ok(o) => Ok(o.is_success()),
+            Err(err @ ProviderError::Timeout { .. }) if deadline.is_some() => {
+                // If the overall work budget expired, abort immediately instead of
+                // continuing binary-search iterations.
+                let _ = check_probe_deadline("pmtu-ping", deadline)?;
+                let _ = err;
+                Ok(false)
+            }
+            Err(_) => Ok(false),
+        }
     };
 
-    if check_payload(hi) {
-        return Some(hi + 28);
+    if check_payload(hi)? {
+        return Ok(Some(hi + 28));
     }
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        if check_payload(mid) {
+        if check_payload(mid)? {
             best = Some(mid);
             lo = mid.saturating_add(1);
         } else if mid == 0 {
@@ -442,7 +487,7 @@ pub fn probe_pmtu_via_ping<P: Provider + ?Sized>(
             hi = mid - 1;
         }
     }
-    best.map(|b| (b + 28).clamp(576, 1500))
+    Ok(best.map(|b| (b + 28).clamp(576, 1500)))
 }
 
 /// Run the full §10.6 path characterization probe from `client` to `target_ip`:
@@ -453,9 +498,41 @@ pub fn probe_real_path<P: Provider + ?Sized>(
     target_ip: &str,
     opts: &PathProbeOptions,
 ) -> Result<PathProbeSnapshot, ProviderError> {
+    probe_real_path_inner(provider, client, target_ip, opts, None)
+}
+
+/// Deadline-bounded variant of [`probe_real_path`] that propagates remaining
+/// `work_budget` into every probe command (`ping`, `mtr`, `iperf3`, PMTU binary
+/// search, and `chronyc`) and aborts immediately with [`ProviderError::Timeout`]
+/// if the deadline expires mid-probe so cleanup can start on time.
+pub fn probe_real_path_with_deadline<P: Provider + ?Sized, C: Fn() -> Duration>(
+    provider: &P,
+    client: &NodeHandle,
+    target_ip: &str,
+    opts: &PathProbeOptions,
+    work_budget: Duration,
+    now_elapsed: C,
+) -> Result<PathProbeSnapshot, ProviderError> {
+    probe_real_path_inner(
+        provider,
+        client,
+        target_ip,
+        opts,
+        Some((work_budget, &now_elapsed)),
+    )
+}
+
+fn probe_real_path_inner<P: Provider + ?Sized>(
+    provider: &P,
+    client: &NodeHandle,
+    target_ip: &str,
+    opts: &PathProbeOptions,
+    deadline: Option<(Duration, &dyn Fn() -> Duration)>,
+) -> Result<PathProbeSnapshot, ProviderError> {
     if target_ip.trim().is_empty() {
         return Err(rp_invalid("target_ip", "target_ip must be non-empty"));
     }
+    let rem = check_probe_deadline("ping", deadline)?;
     let ping_req = ExecRequest::new("ping")
         .args([
             "-c",
@@ -465,7 +542,7 @@ pub fn probe_real_path<P: Provider + ?Sized>(
             "-n",
             target_ip,
         ])
-        .timeout(Duration::from_secs(30));
+        .timeout(clamp_probe_timeout(Duration::from_secs(30), rem));
     let ping_out = provider.exec(client, &ping_req)?;
     if !ping_out.is_success() {
         return Err(ProviderError::CommandFailed {
@@ -478,6 +555,7 @@ pub fn probe_real_path<P: Provider + ?Sized>(
     let ping = parse_ping_output(&ping_out.stdout)?;
 
     let hop_count = if opts.run_mtr {
+        let rem = check_probe_deadline("mtr", deadline)?;
         let mtr_req = ExecRequest::new("mtr")
             .args([
                 "--report",
@@ -487,12 +565,15 @@ pub fn probe_real_path<P: Provider + ?Sized>(
                 "-n",
                 target_ip,
             ])
-            .timeout(Duration::from_secs(30));
-        provider
-            .exec(client, &mtr_req)
-            .ok()
-            .filter(|o| o.is_success())
-            .and_then(|o| parse_mtr_hop_count(&o.stdout))
+            .timeout(clamp_probe_timeout(Duration::from_secs(30), rem));
+        match provider.exec(client, &mtr_req) {
+            Ok(o) if o.is_success() => parse_mtr_hop_count(&o.stdout),
+            Err(ProviderError::Timeout { .. }) if deadline.is_some() => {
+                let _ = check_probe_deadline("mtr", deadline)?;
+                None
+            }
+            _ => None,
+        }
     } else {
         None
     };
@@ -504,46 +585,68 @@ pub fn probe_real_path<P: Provider + ?Sized>(
     if let Some(port) = opts.iperf3_port {
         let secs = opts.iperf3_secs.max(1).to_string();
         let port_str = port.to_string();
+        let rem = check_probe_deadline("iperf3-tcp", deadline)?;
         let tcp_req = ExecRequest::new("iperf3")
             .args(["-c", target_ip, "-p", &port_str, "-t", &secs, "-J"])
-            .timeout(Duration::from_secs(u64::from(opts.iperf3_secs) + 15));
-        if let Ok(out) = provider.exec(client, &tcp_req)
-            && out.is_success()
-            && let Ok(stats) = parse_iperf3_json(&out.stdout)
-        {
-            tcp_throughput_mbps = Some(stats.throughput_mbps);
+            .timeout(clamp_probe_timeout(
+                Duration::from_secs(u64::from(opts.iperf3_secs) + 15),
+                rem,
+            ));
+        match provider.exec(client, &tcp_req) {
+            Ok(out) if out.is_success() => {
+                if let Ok(stats) = parse_iperf3_json(&out.stdout) {
+                    tcp_throughput_mbps = Some(stats.throughput_mbps);
+                }
+            }
+            Err(ProviderError::Timeout { .. }) if deadline.is_some() => {
+                let _ = check_probe_deadline("iperf3-tcp", deadline)?;
+            }
+            _ => {}
         }
 
+        let rem = check_probe_deadline("iperf3-udp", deadline)?;
         let udp_req = ExecRequest::new("iperf3")
             .args([
                 "-c", target_ip, "-p", &port_str, "-u", "-b", "0", "-t", &secs, "-J",
             ])
-            .timeout(Duration::from_secs(u64::from(opts.iperf3_secs) + 15));
-        if let Ok(out) = provider.exec(client, &udp_req)
-            && out.is_success()
-            && let Ok(stats) = parse_iperf3_json(&out.stdout)
-        {
-            udp_throughput_mbps = Some(stats.throughput_mbps);
-            udp_jitter_ms = stats.jitter_ms;
-            udp_loss_pct = stats.lost_percent;
+            .timeout(clamp_probe_timeout(
+                Duration::from_secs(u64::from(opts.iperf3_secs) + 15),
+                rem,
+            ));
+        match provider.exec(client, &udp_req) {
+            Ok(out) if out.is_success() => {
+                if let Ok(stats) = parse_iperf3_json(&out.stdout) {
+                    udp_throughput_mbps = Some(stats.throughput_mbps);
+                    udp_jitter_ms = stats.jitter_ms;
+                    udp_loss_pct = stats.lost_percent;
+                }
+            }
+            Err(ProviderError::Timeout { .. }) if deadline.is_some() => {
+                let _ = check_probe_deadline("iperf3-udp", deadline)?;
+            }
+            _ => {}
         }
     }
 
     let pmtu_bytes = if opts.run_pmtu {
-        probe_pmtu_via_ping(provider, client, target_ip)
+        probe_pmtu_via_ping_with_deadline(provider, client, target_ip, deadline)?
     } else {
         None
     };
 
     let clock_offset_ms = if opts.run_clock_check {
+        let rem = check_probe_deadline("chronyc", deadline)?;
         let clk_req = ExecRequest::new("chronyc")
             .args(["tracking"])
-            .timeout(Duration::from_secs(5));
-        provider
-            .exec(client, &clk_req)
-            .ok()
-            .filter(|o| o.is_success())
-            .and_then(|o| parse_clock_offset_ms(&o.stdout))
+            .timeout(clamp_probe_timeout(Duration::from_secs(5), rem));
+        match provider.exec(client, &clk_req) {
+            Ok(o) if o.is_success() => parse_clock_offset_ms(&o.stdout),
+            Err(ProviderError::Timeout { .. }) if deadline.is_some() => {
+                let _ = check_probe_deadline("chronyc", deadline)?;
+                None
+            }
+            _ => None,
+        }
     } else {
         None
     };
