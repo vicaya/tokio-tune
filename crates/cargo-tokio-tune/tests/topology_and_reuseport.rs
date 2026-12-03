@@ -71,6 +71,8 @@ fn verified_listener_probe(
         listener_addr: Some(listener_addr.to_owned()),
         reuseport_group_id: Some(group_id.to_owned()),
         listener_socket_count: Some(socket_count),
+        supporting_sockarray_map_id: None,
+        listener_probes: Vec::new(),
         details: format!(
             "verified BPF_PROG_TYPE_SK_REUSEPORT program `{prog_name}` (id {prog_id}) attached to candidate listener `{listener_addr}` reuseport group `{group_id}` ({socket_count} socket(s))"
         ),
@@ -516,6 +518,8 @@ endpoints = 4
         listener_addr: Some("10.200.2.2:4433".to_owned()),
         reuseport_group_id: None,
         listener_socket_count: Some(4),
+        supporting_sockarray_map_id: None,
+        listener_probes: Vec::new(),
         details: "host-wide program not tied to candidate listener".to_owned(),
     };
     let rep_unbound =
@@ -535,6 +539,8 @@ endpoints = 4
         listener_addr: Some("10.200.2.2:4433".to_owned()),
         reuseport_group_id: None,
         listener_socket_count: None,
+        supporting_sockarray_map_id: None,
+        listener_probes: Vec::new(),
         details: "no attached sk_reuseport program".to_owned(),
     };
     let rep_mismatch =
@@ -752,7 +758,10 @@ UNCONN 0      0      10.200.2.2:4433    0.0.0.0:*         users:((\"ref-server\"
     );
     assert!(!res_other.has_listener_verified_proof(Some("quinn_cid")));
 
-    // Case B: Sockarray map 99 contains the EXACT kernel cookies (0x1a2b, 0x1a2c) of candidate listener's sockets!
+    // Case B: Rollout scenario — sockarray map 99 ALREADY holds the candidate listener's
+    // socket cookies (0x1a2b, 0x1a2c), but the listener group does NOT yet carry group-specific
+    // `bpf_prog_id:42` attachment! Map membership alone is supporting evidence only and MUST
+    // fail closed as `LoadedUnbound` (never `VerifiedAttached`).
     let mut matching_map_dump = BTreeMap::new();
     matching_map_dump.insert(
         99,
@@ -762,7 +771,7 @@ UNCONN 0      0      10.200.2.2:4433    0.0.0.0:*         users:((\"ref-server\"
         ]"#
         .to_owned(),
     );
-    let runner_sockarray_ok = MockEbpfCmdRunner {
+    let runner_sockarray_only = MockEbpfCmdRunner {
         bpftool_prog_out: Ok(ExecOutput {
             exit_code: 0,
             stdout: sample_json.to_owned(),
@@ -773,22 +782,29 @@ UNCONN 0      0      10.200.2.2:4433    0.0.0.0:*         users:((\"ref-server\"
             stdout: ss_other_service.to_owned(),
             stderr: String::new(),
         }),
-        map_show: other_map_show,
-        map_dump: matching_map_dump,
+        map_show: other_map_show.clone(),
+        map_dump: matching_map_dump.clone(),
     };
-    let res_sockarray = probe_ebpf_cid_steering(&runner_sockarray_ok, &target, Some("quinn_cid"));
-    assert_eq!(res_sockarray.status, EbpfCidStatus::VerifiedAttached);
-    assert_eq!(res_sockarray.program_id, Some(42));
+    let res_sockarray_only =
+        probe_ebpf_cid_steering(&runner_sockarray_only, &target, Some("quinn_cid"));
     assert_eq!(
-        res_sockarray.listener_addr.as_deref(),
+        res_sockarray_only.status,
+        EbpfCidStatus::LoadedUnbound,
+        "sockarray map membership without group-specific bpf_prog_id attachment must NOT verify: {res_sockarray_only:?}"
+    );
+    assert_eq!(res_sockarray_only.program_id, Some(42));
+    assert_eq!(res_sockarray_only.supporting_sockarray_map_id, Some(99));
+    assert_eq!(
+        res_sockarray_only.listener_addr.as_deref(),
         Some("10.200.2.2:4433")
     );
-    assert_eq!(
-        res_sockarray.reuseport_group_id.as_deref(),
-        Some("sockarray-map-99")
+    assert_eq!(res_sockarray_only.listener_socket_count, Some(2));
+    assert!(!res_sockarray_only.has_listener_verified_proof(Some("quinn_cid")));
+    assert!(
+        res_sockarray_only.details.contains("supporting evidence"),
+        "expected supporting-evidence rollout diagnostic, got: {}",
+        res_sockarray_only.details
     );
-    assert_eq!(res_sockarray.listener_socket_count, Some(2));
-    assert!(res_sockarray.has_listener_verified_proof(Some("quinn_cid")));
 
     // Case C: Direct `bpf_prog_id:42` + `reuseport_group:quic-4433` on every candidate socket!
     let ss_direct = "\
@@ -816,6 +832,33 @@ UNCONN 0      0      10.200.2.2:4433    0.0.0.0:*         users:((\"ref-server\"
     assert_eq!(res_direct.status, EbpfCidStatus::VerifiedAttached);
     assert_eq!(res_direct.reuseport_group_id.as_deref(), Some("quic-4433"));
     assert_eq!(res_direct.listener_socket_count, Some(2));
+    assert_eq!(res_direct.supporting_sockarray_map_id, None);
+
+    // Case C2: Group-specific `bpf_prog_id:42` attachment WITH supporting sockarray map 99!
+    let runner_direct_with_map = MockEbpfCmdRunner {
+        bpftool_prog_out: Ok(ExecOutput {
+            exit_code: 0,
+            stdout: sample_json.to_owned(),
+            stderr: String::new(),
+        }),
+        ss_out: Ok(ExecOutput {
+            exit_code: 0,
+            stdout: ss_direct.to_owned(),
+            stderr: String::new(),
+        }),
+        map_show: other_map_show,
+        map_dump: matching_map_dump,
+    };
+    let res_direct_with_map =
+        probe_ebpf_cid_steering(&runner_direct_with_map, &target, Some("quinn_cid"));
+    assert_eq!(res_direct_with_map.status, EbpfCidStatus::VerifiedAttached);
+    assert_eq!(res_direct_with_map.supporting_sockarray_map_id, Some(99));
+    assert!(
+        res_direct_with_map
+            .details
+            .contains("supporting reuseport_sockarray map id 99")
+    );
+    assert!(res_direct_with_map.has_listener_verified_proof(Some("quinn_cid")));
 
     // Case D: Wrong PID target -> LoadedUnbound (different process owns the listener).
     let wrong_pid_target = ListenerReuseportTarget {
@@ -879,8 +922,15 @@ UNCONN 0      0      10.200.2.2:4433    0.0.0.0:*         users:((\"ref-server\"
     let too_few =
         summarize_ebpf_cid_evidence_samples(&[Some(&res_direct)], Some("quinn_cid"), 4).unwrap();
     assert_eq!(too_few.status, EbpfCidStatus::LoadedUnbound);
+    let rollout_fail = summarize_ebpf_cid_evidence_samples(
+        &[Some(&res_direct), Some(&res_sockarray_only)],
+        Some("quinn_cid"),
+        2,
+    )
+    .unwrap();
+    assert_eq!(rollout_fail.status, EbpfCidStatus::LoadedUnbound);
     let ok_agg = summarize_ebpf_cid_evidence_samples(
-        &[Some(&res_direct), Some(&res_sockarray)],
+        &[Some(&res_direct), Some(&res_direct_with_map)],
         Some("quinn_cid"),
         2,
     )
@@ -1702,6 +1752,8 @@ endpoints = 2
         listener_addr: Some("10.200.2.2:4433".to_owned()),
         reuseport_group_id: None,
         listener_socket_count: Some(2),
+        supporting_sockarray_map_id: None,
+        listener_probes: Vec::new(),
         details: "program loaded host-wide on another service, not candidate listener".to_owned(),
     };
     for rec in &mut unbound_recs {
@@ -1921,8 +1973,10 @@ endpoints = 4
         program_name: Some("quinn_cid_steering".to_owned()),
         program_id: Some(42),
         listener_addr: Some("10.200.2.2:4433".to_owned()),
-        reuseport_group_id: Some("sockarray-map-9".to_owned()),
+        reuseport_group_id: Some("sk-reuseport-prog-42@10.200.2.2:4433".to_owned()),
         listener_socket_count: Some(2),
+        supporting_sockarray_map_id: Some(9),
+        listener_probes: Vec::new(),
         details: "verified 2 sockets".to_owned(),
     };
 
@@ -2274,6 +2328,509 @@ endpoints = 2
         wrong_prog.program_name.as_deref(),
         Some("quinn_cid_steering")
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_port_quic_listeners_require_verified_steering_on_every_distinct_listener() {
+    struct TwoPortProvider {
+        ss_out: String,
+    }
+    impl Provider for TwoPortProvider {
+        fn name(&self) -> &'static str {
+            "mock-two-port"
+        }
+        fn provision(&self, _: &TopologySpec) -> Result<ProvisionedNodes, ProviderError> {
+            unreachable!()
+        }
+        fn fingerprint(&self, _: &NodeHandle) -> Result<HostFingerprint, ProviderError> {
+            unreachable!()
+        }
+        fn exec(&self, _: &NodeHandle, req: &ExecRequest) -> Result<ExecOutput, ProviderError> {
+            let stdout = if req.program == "bpftool"
+                && req.args.first().map(String::as_str) == Some("prog")
+            {
+                r#"[{"id":77,"type":"sk_reuseport","name":"quinn_cid_steering","map_ids":[11]}]"#
+                    .to_owned()
+            } else if req.program == "ss" {
+                self.ss_out.clone()
+            } else if req.program == "bpftool"
+                && req.args.get(1).map(String::as_str) == Some("show")
+            {
+                r#"{"id":11,"type":"reuseport_sockarray"}"#.to_owned()
+            } else {
+                // Sockarray holds cookies for BOTH ports, including rollout-unattached port 4434!
+                r#"[{"key":0,"value":4097},{"key":1,"value":4098},{"key":2,"value":8193},{"key":3,"value":8194}]"#
+                    .to_owned()
+            };
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+        fn push(&self, _: &NodeHandle, _: &[FileTransfer]) -> Result<(), ProviderError> {
+            unreachable!()
+        }
+        fn teardown(&self, _: &str) -> Result<(), ProviderError> {
+            unreachable!()
+        }
+        fn estimate_cost(
+            &self,
+            _: &TopologySpec,
+            _: Duration,
+        ) -> Result<CostEstimate, ProviderError> {
+            unreachable!()
+        }
+    }
+
+    let dir = temp_dir("two-port-quic");
+    let two_port_harness_toml = r#"
+[target]
+run = "./bin/ref-server --quic 0.0.0.0:4433 --quic-admin 0.0.0.0:4434"
+ready = { tcp = "127.0.0.1:8080" }
+
+[[workload]]
+name = "quic-public"
+driver = "quinn"
+target = "10.200.2.2:4433"
+weight = 0.7
+
+[[workload]]
+name = "quic-admin"
+driver = "quinn"
+target = "10.200.2.2:4434"
+weight = 0.3
+
+[[scenario]]
+name = "lan"
+netem = {}
+
+[slo]
+p99 = "250ms"
+
+[objective]
+min_pairs = 3
+
+[topology]
+ebpf_cid_routing = "verified"
+ebpf_cid_program = "/sys/fs/bpf/quinn_cid_steering"
+min_confirm_vcpus = 8
+
+[space.quinn.public]
+endpoints = [1, 2]
+"#;
+    let two_port_harness = HarnessConfig::from_toml_str(two_port_harness_toml).unwrap();
+
+    let server_node = NodeHandle {
+        id: "srv".to_owned(),
+        role: NodeRole::Server,
+        address: "10.200.2.2".to_owned(),
+        namespace: Some("tt-srv".to_owned()),
+        interface: Some("veth-srv".to_owned()),
+        allowed_cpus: vec![0, 1],
+        metadata: BTreeMap::new(),
+    };
+
+    let mut knobs = BTreeMap::new();
+    knobs.insert("quinn.public.endpoints".to_owned(), KnobValue::Int(2));
+    let spec = TrialExecutionSpec {
+        run_id: "r-two-port".to_owned(),
+        shard_id: "shard-0-X64".to_owned(),
+        candidate_id: "c1".to_owned(),
+        is_baseline: false,
+        profile_path: None,
+        scenario_name: "lan".to_owned(),
+        regime: Regime::Peak,
+        offered_rps: 100.0,
+        duration: Duration::from_secs(1),
+        warmup: Duration::from_secs(0),
+        pair_index: Some(0),
+        ab_order: None,
+        qdisc: "fq".to_owned(),
+        sysctls: BTreeMap::new(),
+        knobs,
+        loadgen_bin: None,
+        quinn_ca_cert: None,
+        max_bytes: None,
+        probe_ready_helper: None,
+        contamination: ContaminationThresholds::default(),
+        max_retries: 0,
+    };
+
+    // 1. Only the FIRST QUIC listener (:4433) has group-specific `bpf_prog_id:77` attachment;
+    //    the SECOND listener (:4434) is in the sockarray rollout map without `bpf_prog_id:77`.
+    //    Live capture MUST collect evidence for BOTH ports and fail closed on :4434!
+    let ss_only_first_attached = "\
+UNCONN 0 0 10.200.2.2:4433 0.0.0.0:* users:((\"ref-server\",pid=900,fd=7)) ino:101 sk:0x1001 bpf_prog_id:77 reuseport_group:quic-4433
+UNCONN 0 0 10.200.2.2:4433 0.0.0.0:* users:((\"ref-server\",pid=900,fd=8)) ino:102 sk:0x1002 bpf_prog_id:77 reuseport_group:quic-4433
+UNCONN 0 0 10.200.2.2:4434 0.0.0.0:* users:((\"ref-server\",pid=900,fd=9)) ino:103 sk:0x2001
+UNCONN 0 0 10.200.2.2:4434 0.0.0.0:* users:((\"ref-server\",pid=900,fd=10)) ino:104 sk:0x2002
+";
+    let cap_partial = capture_server_ebpf_cid_evidence(
+        &TwoPortProvider {
+            ss_out: ss_only_first_attached.to_owned(),
+        },
+        &server_node,
+        &two_port_harness,
+        &spec,
+    )
+    .expect("two-port capture must return aggregate result");
+    assert_eq!(
+        cap_partial.status,
+        EbpfCidStatus::LoadedUnbound,
+        "only first listener verified must NOT pass two-port capture: {cap_partial:?}"
+    );
+    assert_eq!(
+        cap_partial.listener_addr.as_deref(),
+        Some("10.200.2.2:4434")
+    );
+    assert_eq!(cap_partial.supporting_sockarray_map_id, Some(11));
+    assert_eq!(cap_partial.listener_probes.len(), 2);
+    assert_eq!(
+        cap_partial.listener_probes[0].status,
+        EbpfCidStatus::VerifiedAttached
+    );
+    assert_eq!(
+        cap_partial.listener_probes[1].status,
+        EbpfCidStatus::LoadedUnbound
+    );
+
+    // 2. When BOTH :4433 and :4434 have group-specific `bpf_prog_id:77` attachment, capture passes!
+    let ss_both_attached = "\
+UNCONN 0 0 10.200.2.2:4433 0.0.0.0:* users:((\"ref-server\",pid=900,fd=7)) ino:101 sk:0x1001 bpf_prog_id:77 reuseport_group:quic-4433
+UNCONN 0 0 10.200.2.2:4433 0.0.0.0:* users:((\"ref-server\",pid=900,fd=8)) ino:102 sk:0x1002 bpf_prog_id:77 reuseport_group:quic-4433
+UNCONN 0 0 10.200.2.2:4434 0.0.0.0:* users:((\"ref-server\",pid=900,fd=9)) ino:103 sk:0x2001 bpf_prog_id:77 reuseport_group:quic-4434
+UNCONN 0 0 10.200.2.2:4434 0.0.0.0:* users:((\"ref-server\",pid=900,fd=10)) ino:104 sk:0x2002 bpf_prog_id:77 reuseport_group:quic-4434
+";
+    let cap_both = capture_server_ebpf_cid_evidence(
+        &TwoPortProvider {
+            ss_out: ss_both_attached.to_owned(),
+        },
+        &server_node,
+        &two_port_harness,
+        &spec,
+    )
+    .expect("two-port capture with both attached must succeed");
+    assert_eq!(cap_both.status, EbpfCidStatus::VerifiedAttached);
+    assert_eq!(cap_both.listener_probes.len(), 2);
+    assert!(cap_both.has_listener_verified_proof(Some("/sys/fs/bpf/quinn_cid_steering")));
+
+    // 3. Selective single-endpoint second listener (`[quinn.quic-public] endpoints=2`,
+    //    `[quinn.quic-admin] endpoints=1`): only :4433 is multi-endpoint, so :4433 alone suffices!
+    let selective_prof = dir.join("selective.toml");
+    fs::write(
+        &selective_prof,
+        r#"
+schema_version = 2
+[socket.quic_pub]
+reuse_port = true
+[quinn.quic-public]
+socket = "quic_pub"
+endpoints = 2
+[quinn.quic-admin]
+endpoints = 1
+"#,
+    )
+    .unwrap();
+    let mut selective_spec = spec.clone();
+    selective_spec.knobs.clear();
+    selective_spec.profile_path = Some(selective_prof);
+    let cap_selective = capture_server_ebpf_cid_evidence(
+        &TwoPortProvider {
+            ss_out: ss_only_first_attached.to_owned(),
+        },
+        &server_node,
+        &two_port_harness,
+        &selective_spec,
+    )
+    .expect("selective profile must still probe multi-endpoint :4433");
+    assert_eq!(cap_selective.status, EbpfCidStatus::VerifiedAttached);
+    assert_eq!(
+        cap_selective.listener_addr.as_deref(),
+        Some("10.200.2.2:4433")
+    );
+
+    // 4. End-to-end Verify & Tune pipeline gating on the two-port fixture:
+    //    If confirmation JSONL records VerifiedAttached ONLY for the first listener (:4433)
+    //    (omitting :4434 entirely) OR carries `cap_partial` (:4433 ok, :4434 unbound),
+    //    BOTH Verify AND Tune MUST REJECT! When BOTH ports carry verified attachment
+    //    (`cap_both`), BOTH Verify AND Tune PASS!
+    let committed_path = dir.join("two-port-committed.toml");
+    fs::write(
+        &committed_path,
+        r#"
+schema_version = 2
+
+[network]
+target_rtt = "10ms"
+target_bandwidth = "1Gbit"
+
+[socket.quic]
+reuse_port = true
+
+[quinn.public]
+socket = "quic"
+endpoints = 2
+"#,
+    )
+    .unwrap();
+
+    let fp16 = epyc_fp(16);
+    let verify_plan = build_plan(
+        &two_port_harness,
+        &PlanOptions {
+            mode: PipelineMode::Verify,
+            run_id: "run-two-port-verify".to_owned(),
+            service: Some("edge-gw".to_owned()),
+            profile_path: Some(committed_path.clone()),
+            shards: 1,
+            confirm_shards: Some(1),
+            runners: vec!["self-hosted-epyc-16".to_owned()],
+            min_shards_per_class: 1,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+
+    let build_verify_confirm = |ev: EbpfCidProbeResult| {
+        let mut recs = Vec::new();
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            for pair in 0..3 {
+                recs.push(make_trial(
+                    &fp16,
+                    &verify_plan.run_id,
+                    "shard-0-X64",
+                    "baseline",
+                    true,
+                    "lan",
+                    regime,
+                    Some(pair),
+                    1_000_000,
+                    5_000_000,
+                    1000.0,
+                    0.2,
+                    BTreeMap::new(),
+                ));
+                let mut cand = make_trial(
+                    &fp16,
+                    &verify_plan.run_id,
+                    "shard-0-X64",
+                    COMMITTED_CANDIDATE_ID,
+                    false,
+                    "lan",
+                    regime,
+                    Some(pair),
+                    900_000,
+                    4_000_000,
+                    1000.0,
+                    0.2,
+                    BTreeMap::new(),
+                );
+                cand.ebpf_cid_evidence = Some(ev.clone());
+                recs.push(cand);
+            }
+        }
+        recs
+    };
+
+    // 4a. Verify with ONLY first listener (:4433) verified -> FAIL CLOSED naming 10.200.2.2:4434!
+    let only_first_ev =
+        verified_listener_probe("quinn_cid_steering", 77, "10.200.2.2:4433", "quic-4433", 2);
+    let v_first_dir = dir.join("verify-only-first");
+    fs::create_dir_all(&v_first_dir).unwrap();
+    let v_first_path = v_first_dir.join("confirm-0-X64.jsonl");
+    write_trials_jsonl(&v_first_path, &build_verify_confirm(only_first_ev.clone())).unwrap();
+    let mut v_emit = EmitOptions::new(PipelineMode::Verify, "edge-gw");
+    v_emit.confirm_files = vec![v_first_path];
+    v_emit.profile_path = Some(committed_path.clone());
+    let v_first_out = run_emit(&two_port_harness, &verify_plan, &v_emit).unwrap();
+    assert!(!v_first_out.report.overall_passed);
+    assert_eq!(
+        v_first_out.report.per_class[&fp16.class_id()].verdict,
+        ClassVerdict::CoherenceFailed
+    );
+    assert!(
+        v_first_out.report.per_class[&fp16.class_id()]
+            .coherence_errors
+            .iter()
+            .any(|e| e.contains("10.200.2.2:4434")),
+        "Verify must reject missing second listener :4434: {:?}",
+        v_first_out.report.per_class[&fp16.class_id()].coherence_errors
+    );
+
+    // 4b. Verify with BOTH listeners (:4433 and :4434) verified -> PASS!
+    let v_both_dir = dir.join("verify-both");
+    fs::create_dir_all(&v_both_dir).unwrap();
+    let v_both_path = v_both_dir.join("confirm-0-X64.jsonl");
+    write_trials_jsonl(&v_both_path, &build_verify_confirm(cap_both.clone())).unwrap();
+    v_emit.confirm_files = vec![v_both_path];
+    let v_both_out = run_emit(&two_port_harness, &verify_plan, &v_emit).unwrap();
+    assert!(
+        v_both_out.report.overall_passed,
+        "Verify must pass when both distinct QUIC listeners carry verified steering: {:?}",
+        v_both_out.report.per_class[&fp16.class_id()].coherence_errors
+    );
+
+    // 4c. Tune mode with ONLY first listener verified -> FAIL CLOSED; with BOTH verified -> PASS!
+    let tune_plan = build_plan(
+        &two_port_harness,
+        &PlanOptions {
+            mode: PipelineMode::Tune,
+            run_id: "run-two-port-tune".to_owned(),
+            service: Some("edge-gw".to_owned()),
+            profile_path: Some(committed_path.clone()),
+            shards: 1,
+            confirm_shards: Some(1),
+            points: Some(2),
+            runners: vec!["self-hosted-epyc-16".to_owned()],
+            min_shards_per_class: 1,
+            top_k: 1,
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
+    let multi_cand = tune_plan.explore_shards[0]
+        .candidates
+        .iter()
+        .find(|c| c.knobs.get("quinn.public.endpoints") == Some(&KnobValue::Int(2)))
+        .expect("plan must include endpoints=2 candidate")
+        .clone();
+
+    let mut t_exp = Vec::new();
+    for regime in [
+        Regime::Idle,
+        Regime::Moderate,
+        Regime::Peak,
+        Regime::Overload,
+    ] {
+        t_exp.push(make_trial(
+            &fp16,
+            &tune_plan.run_id,
+            "shard-0-X64",
+            "baseline",
+            true,
+            "lan",
+            regime,
+            None,
+            1_000_000,
+            5_000_000,
+            1000.0,
+            0.2,
+            BTreeMap::new(),
+        ));
+        for c in &tune_plan.explore_shards[0].candidates {
+            let p99 = if c.candidate_id == multi_cand.candidate_id {
+                3_000_000
+            } else {
+                4_900_000
+            };
+            t_exp.push(make_trial(
+                &fp16,
+                &tune_plan.run_id,
+                "shard-0-X64",
+                &c.candidate_id,
+                false,
+                "lan",
+                regime,
+                None,
+                900_000,
+                p99,
+                1000.0,
+                0.2,
+                c.knobs.clone(),
+            ));
+        }
+    }
+    let t_exp_path = dir.join("trials-0-X64.jsonl");
+    write_trials_jsonl(&t_exp_path, &t_exp).unwrap();
+    let t_fit = run_fit(
+        &two_port_harness,
+        &tune_plan,
+        &FitOptions {
+            trials_files: vec![t_exp_path],
+            ..FitOptions::default()
+        },
+    )
+    .unwrap();
+    let t_fit_path = dir.join("fit.json");
+    t_fit.write_to_file(&t_fit_path).unwrap();
+
+    let build_tune_confirm = |ev: EbpfCidProbeResult| {
+        let mut recs = Vec::new();
+        for regime in [
+            Regime::Idle,
+            Regime::Moderate,
+            Regime::Peak,
+            Regime::Overload,
+        ] {
+            for pair in 0..3 {
+                recs.push(make_trial(
+                    &fp16,
+                    &tune_plan.run_id,
+                    "shard-0-X64",
+                    "baseline",
+                    true,
+                    "lan",
+                    regime,
+                    Some(pair),
+                    1_000_000,
+                    5_000_000,
+                    1000.0,
+                    0.2,
+                    BTreeMap::new(),
+                ));
+                let mut cand = make_trial(
+                    &fp16,
+                    &tune_plan.run_id,
+                    "shard-0-X64",
+                    &multi_cand.candidate_id,
+                    false,
+                    "lan",
+                    regime,
+                    Some(pair),
+                    900_000,
+                    3_000_000,
+                    1000.0,
+                    0.2,
+                    multi_cand.knobs.clone(),
+                );
+                cand.ebpf_cid_evidence = Some(ev.clone());
+                recs.push(cand);
+            }
+        }
+        recs
+    };
+
+    let t_first_dir = dir.join("tune-only-first");
+    fs::create_dir_all(&t_first_dir).unwrap();
+    let t_first_path = t_first_dir.join("confirm-0-X64.jsonl");
+    write_trials_jsonl(&t_first_path, &build_tune_confirm(only_first_ev)).unwrap();
+    let mut t_emit = EmitOptions::new(PipelineMode::Tune, "edge-gw");
+    t_emit.confirm_files = vec![t_first_path];
+    t_emit.fit_path = Some(t_fit_path.clone());
+    t_emit.profile_path = Some(committed_path.clone());
+    t_emit.out_dir = Some(t_first_dir.join("out"));
+    let t_first_err = run_emit(&two_port_harness, &tune_plan, &t_emit).unwrap_err();
+    assert!(
+        t_first_err.to_string().contains("10.200.2.2:4434"),
+        "Tune must reject when only first QUIC listener (:4433) is verified: {t_first_err}"
+    );
+
+    let t_both_dir = dir.join("tune-both");
+    fs::create_dir_all(&t_both_dir).unwrap();
+    let t_both_path = t_both_dir.join("confirm-0-X64.jsonl");
+    write_trials_jsonl(&t_both_path, &build_tune_confirm(cap_both)).unwrap();
+    t_emit.confirm_files = vec![t_both_path];
+    t_emit.out_dir = Some(t_both_dir.join("out"));
+    let t_both_out = run_emit(&two_port_harness, &tune_plan, &t_emit).unwrap();
+    assert!(t_both_out.report.overall_passed);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -12,7 +12,9 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use tokio_tune::{Bounds, CountExpr, EvalContext, Profile};
 
-use crate::harness_config::{EbpfCidRoutingMode, KnobValue, TopologyConfig};
+use crate::harness_config::{
+    EbpfCidRoutingMode, KnobValue, TopologyConfig, WorkloadDriver, WorkloadSpec,
+};
 use crate::provider::{CommandRunner, ExecRequest, ProviderError};
 
 /// Minimum Linux kernel version supporting `BPF_PROG_TYPE_SK_REUSEPORT` for
@@ -218,7 +220,8 @@ pub enum EbpfCidStatus {
     Unavailable,
 }
 
-/// Result of inspecting eBPF `sk_reuseport` attachment on a candidate listener.
+/// Result of inspecting eBPF `sk_reuseport` attachment on a candidate listener
+/// (or across multiple distinct multi-endpoint QUIC listeners in one trial).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EbpfCidProbeResult {
     /// Verification status.
@@ -232,24 +235,53 @@ pub struct EbpfCidProbeResult {
     /// Candidate UDP listener bind address (`ip:port`) inspected for attachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listener_addr: Option<String>,
-    /// Reuseport group or `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` identifier tying
+    /// Reuseport group identifier carrying group-specific attachment proof tying
     /// the candidate listener sockets to `program_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuseport_group_id: Option<String>,
     /// Number of candidate UDP listener sockets observed in the verified reuseport group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listener_socket_count: Option<usize>,
+    /// Optional `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` map ID observed containing
+    /// the listener's socket cookies (supporting evidence only; never sufficient
+    /// for [`EbpfCidStatus::VerifiedAttached`] without group-specific attachment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supporting_sockarray_map_id: Option<u64>,
+    /// Per-listener probe results when a trial inspects multiple distinct QUIC
+    /// listener ports (all required multi-endpoint listeners must pass).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listener_probes: Vec<EbpfCidProbeResult>,
     /// Diagnostic explanation.
     pub details: String,
 }
 
 impl EbpfCidProbeResult {
+    /// Return the individual per-listener probe results carried by this record
+    /// (`&self.listener_probes` when populated, or a 1-element slice of `self`).
+    #[must_use]
+    pub fn per_listener_results(&self) -> &[EbpfCidProbeResult] {
+        if self.listener_probes.is_empty() {
+            std::slice::from_ref(self)
+        } else {
+            &self.listener_probes
+        }
+    }
+
     /// Return `true` iff this probe carries complete listener-specific proof
     /// tying a matching `sk_reuseport` BPF program to the candidate listener's
-    /// reuseport group.
+    /// reuseport group (and, when multi-listener `listener_probes` are present,
+    /// every embedded listener probe passes as well).
     #[must_use]
     pub fn has_listener_verified_proof(&self, expected_program: Option<&str>) -> bool {
         if self.status != EbpfCidStatus::VerifiedAttached {
+            return false;
+        }
+        if !self.listener_probes.is_empty()
+            && !self
+                .listener_probes
+                .iter()
+                .all(|p| p.has_listener_verified_proof(expected_program))
+        {
             return false;
         }
         if self.program_id.is_none()
@@ -273,6 +305,76 @@ impl EbpfCidProbeResult {
             true
         }
     }
+}
+
+/// One distinct multi-endpoint QUIC UDP listener requiring verified
+/// listener-specific `BPF_PROG_TYPE_SK_REUSEPORT` attachment evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredQuicListener {
+    /// Listener bind address / target (e.g. `"10.200.2.2:4433"` or `"0.0.0.0:4433"`).
+    pub bind_addr: String,
+    /// Minimum number of reuseport UDP sockets expected on this listener (`>= 1`).
+    pub min_endpoints: usize,
+}
+
+/// Resolve all distinct QUIC UDP listeners from `workloads` that require eBPF
+/// CID-steering evidence given per-section Quinn endpoint counts.
+///
+/// - Deduplicates workloads pointing at the same normalized `(host, port)`,
+///   taking the maximum required `endpoints` count for that listener.
+/// - When a Quinn workload's `name` matches a key in `quinn_endpoints_by_section`,
+///   uses that exact section's endpoint count (so an explicitly single-endpoint
+///   section `endpoints = 1` does not require multi-endpoint steering).
+/// - Otherwise conservatively applies `max(quinn_endpoints_by_section)` so any
+///   distinct QUIC listener port cannot bypass multi-endpoint verification.
+#[must_use]
+pub fn resolve_required_quic_listeners(
+    workloads: &[WorkloadSpec],
+    default_host: &str,
+    quinn_endpoints_by_section: &BTreeMap<String, usize>,
+    include_single_endpoint_when_verified: bool,
+) -> Vec<RequiredQuicListener> {
+    let global_max = quinn_endpoints_by_section
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(1);
+
+    let mut out: Vec<RequiredQuicListener> = Vec::new();
+    let mut index_by_key: BTreeMap<String, usize> = BTreeMap::new();
+
+    for wl in workloads
+        .iter()
+        .filter(|w| w.driver == WorkloadDriver::Quinn)
+    {
+        let wl_ep = quinn_endpoints_by_section
+            .get(&wl.name)
+            .copied()
+            .unwrap_or(global_max);
+        let required = wl_ep > 1 || (include_single_endpoint_when_verified && global_max <= 1);
+        if !required {
+            continue;
+        }
+        let bind_addr = wl
+            .target
+            .clone()
+            .unwrap_or_else(|| format!("{default_host}:4433"));
+        let canonical_key = match split_host_port(&bind_addr) {
+            Some((h, p)) => format!("{h}:{p}"),
+            None => bind_addr.trim().to_ascii_lowercase(),
+        };
+        if let Some(&idx) = index_by_key.get(&canonical_key) {
+            out[idx].min_endpoints = out[idx].min_endpoints.max(wl_ep.max(1));
+        } else {
+            index_by_key.insert(canonical_key, out.len());
+            out.push(RequiredQuicListener {
+                bind_addr,
+                min_endpoints: wl_ep.max(1),
+            });
+        }
+    }
+
+    out
 }
 
 /// Candidate UDP listener identity used to verify that a `sk_reuseport` eBPF
@@ -410,6 +512,8 @@ pub fn parse_bpftool_reuseport_json(
                 listener_addr: None,
                 reuseport_group_id: None,
                 listener_socket_count: None,
+                supporting_sockarray_map_id: None,
+                listener_probes: Vec::new(),
                 details,
             };
         }
@@ -423,6 +527,8 @@ pub fn parse_bpftool_reuseport_json(
             listener_addr: None,
             reuseport_group_id: None,
             listener_socket_count: None,
+            supporting_sockarray_map_id: None,
+            listener_probes: Vec::new(),
             details: format!(
                 "found host-wide BPF_PROG_TYPE_SK_REUSEPORT program `{}` (id {}), but host-wide `bpftool prog list` alone does not tie it to the candidate listener's reuseport group",
                 first.name, first.id
@@ -438,6 +544,8 @@ pub fn parse_bpftool_reuseport_json(
         listener_addr: None,
         reuseport_group_id: None,
         listener_socket_count: None,
+        supporting_sockarray_map_id: None,
+        listener_probes: Vec::new(),
         details: match expected_leaf {
             Some(want) => {
                 format!("no loaded `sk_reuseport` eBPF program matching `{want}` found via bpftool")
@@ -654,10 +762,12 @@ fn parse_ss_metadata_tokens(line: &str, sock: &mut UdpListenerSocket) {
 /// sockets and optional `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` socket-cookie dumps.
 ///
 /// Returns [`EbpfCidStatus::VerifiedAttached`] **only** when a matching
-/// `sk_reuseport` program is concretely tied to every matched socket of the
-/// candidate listener's reuseport group (either via direct socket `bpf_prog_id`
-/// attachment or via every matched socket's kernel `sk:` cookie appearing in a
-/// `reuseport_sockarray` map referenced by that program).
+/// `sk_reuseport` program has group-specific attachment proof (`bpf_prog_id`)
+/// on every matched socket of the candidate listener's reuseport group.
+/// `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` socket-cookie membership is recorded as
+/// supporting evidence (`supporting_sockarray_map_id`) and **never** promotes
+/// an unattached program to [`EbpfCidStatus::VerifiedAttached`] (for example,
+/// during a rollout when a sockarray map is populated before attachment).
 #[must_use]
 pub fn verify_listener_ebpf_cid_steering(
     progs: &[LoadedSkReuseportProg],
@@ -680,6 +790,8 @@ pub fn verify_listener_ebpf_cid_steering(
             listener_addr: Some(target.bind_addr.clone()),
             reuseport_group_id: None,
             listener_socket_count: None,
+            supporting_sockarray_map_id: None,
+            listener_probes: Vec::new(),
             details: match expected_leaf {
                 Some(want) => format!(
                     "no loaded `sk_reuseport` eBPF program matching `{want}` found for candidate listener `{}`",
@@ -710,6 +822,8 @@ pub fn verify_listener_ebpf_cid_steering(
             listener_addr: Some(target.bind_addr.clone()),
             reuseport_group_id: None,
             listener_socket_count: Some(0),
+            supporting_sockarray_map_id: None,
+            listener_probes: Vec::new(),
             details: format!(
                 "loaded host-wide `sk_reuseport` program `{}` (id {}) is not tied to candidate listener `{}`{}: no matching UDP listener sockets found",
                 first.name,
@@ -735,16 +849,31 @@ pub fn verify_listener_ebpf_cid_steering(
         }
     };
 
-    // Require every matched candidate listener socket to be bound to the SAME
-    // matching `sk_reuseport` program (either directly via `bpf_prog_id` or via
-    // socket cookies registered in one of the program's `reuseport_sockarray` maps).
+    let find_supporting_sockarray = |prog: &LoadedSkReuseportProg| -> Option<u64> {
+        prog.map_ids.iter().copied().find(|map_id| {
+            sockarray_cookies.get(map_id).is_some_and(|cookies| {
+                matched_listeners.iter().all(|s| {
+                    s.socket_cookie
+                        .is_some_and(|cookie| cookies.contains(&cookie))
+                })
+            })
+        })
+    };
+
+    // 1. Require group-specific attachment proof (`bpf_prog_id == Some(prog.id)`)
+    //    on every matched candidate listener socket. `reuseport_sockarray` map
+    //    membership is recorded strictly as supporting evidence.
     for prog in &filtered_progs {
         if matched_listeners
             .iter()
             .all(|s| s.bpf_prog_id == Some(prog.id))
         {
+            let supporting_map = find_supporting_sockarray(prog);
             let group_id = shared_explicit_group(&matched_listeners)
                 .unwrap_or_else(|| format!("sk-reuseport-prog-{}@{}", prog.id, target.bind_addr));
+            let map_note = supporting_map
+                .map(|mid| format!(" (supporting reuseport_sockarray map id {mid})"))
+                .unwrap_or_default();
             return EbpfCidProbeResult {
                 status: EbpfCidStatus::VerifiedAttached,
                 program_name: Some(prog.name.clone()),
@@ -752,8 +881,10 @@ pub fn verify_listener_ebpf_cid_steering(
                 listener_addr: Some(target.bind_addr.clone()),
                 reuseport_group_id: Some(group_id.clone()),
                 listener_socket_count: Some(matched_listeners.len()),
+                supporting_sockarray_map_id: supporting_map,
+                listener_probes: Vec::new(),
                 details: format!(
-                    "verified BPF_PROG_TYPE_SK_REUSEPORT program `{}` (id {}) attached to candidate listener `{}` reuseport group `{group_id}` ({} socket(s))",
+                    "verified BPF_PROG_TYPE_SK_REUSEPORT program `{}` (id {}) attached to candidate listener `{}` reuseport group `{group_id}` ({} socket(s)){map_note}",
                     prog.name,
                     prog.id,
                     target.bind_addr,
@@ -761,32 +892,31 @@ pub fn verify_listener_ebpf_cid_steering(
                 ),
             };
         }
+    }
 
-        for map_id in &prog.map_ids {
-            if let Some(cookies) = sockarray_cookies.get(map_id)
-                && matched_listeners.iter().all(|s| {
-                    s.socket_cookie
-                        .is_some_and(|cookie| cookies.contains(&cookie))
-                })
-            {
-                let group_id = shared_explicit_group(&matched_listeners)
-                    .unwrap_or_else(|| format!("sockarray-map-{map_id}"));
-                return EbpfCidProbeResult {
-                    status: EbpfCidStatus::VerifiedAttached,
-                    program_name: Some(prog.name.clone()),
-                    program_id: Some(prog.id),
-                    listener_addr: Some(target.bind_addr.clone()),
-                    reuseport_group_id: Some(group_id.clone()),
-                    listener_socket_count: Some(matched_listeners.len()),
-                    details: format!(
-                        "verified BPF_PROG_TYPE_SK_REUSEPORT program `{}` (id {}) tied to candidate listener `{}` via reuseport sockarray `{group_id}` ({} socket(s))",
-                        prog.name,
-                        prog.id,
-                        target.bind_addr,
-                        matched_listeners.len()
-                    ),
-                };
-            }
+    // 2. If a program's `reuseport_sockarray` map contains the listener's
+    //    sockets without group-specific attachment proof (e.g., map populated
+    //    during rollout prior to `SO_ATTACH_REUSEPORT_EBPF`), fail closed as
+    //    `LoadedUnbound` while retaining map ID as supporting evidence.
+    for prog in &filtered_progs {
+        if let Some(map_id) = find_supporting_sockarray(prog) {
+            return EbpfCidProbeResult {
+                status: EbpfCidStatus::LoadedUnbound,
+                program_name: Some(prog.name.clone()),
+                program_id: Some(prog.id),
+                listener_addr: Some(target.bind_addr.clone()),
+                reuseport_group_id: shared_explicit_group(&matched_listeners),
+                listener_socket_count: Some(matched_listeners.len()),
+                supporting_sockarray_map_id: Some(map_id),
+                listener_probes: Vec::new(),
+                details: format!(
+                    "loaded `sk_reuseport` program `{}` (id {}) references `reuseport_sockarray` map {map_id} containing candidate listener `{}` ({} socket(s)), but map membership alone is supporting evidence only and does not prove group-specific `bpf_prog_id` attachment",
+                    prog.name,
+                    prog.id,
+                    target.bind_addr,
+                    matched_listeners.len()
+                ),
+            };
         }
     }
 
@@ -798,8 +928,10 @@ pub fn verify_listener_ebpf_cid_steering(
         listener_addr: Some(target.bind_addr.clone()),
         reuseport_group_id: shared_explicit_group(&matched_listeners),
         listener_socket_count: Some(matched_listeners.len()),
+        supporting_sockarray_map_id: None,
+        listener_probes: Vec::new(),
         details: format!(
-            "loaded host-wide `sk_reuseport` program `{}` (id {}) is NOT attached to candidate listener `{}` ({} UDP socket(s) observed without matching `bpf_prog_id` or `reuseport_sockarray` cookie membership)",
+            "loaded host-wide `sk_reuseport` program `{}` (id {}) is NOT attached to candidate listener `{}` ({} UDP socket(s) observed without group-specific `bpf_prog_id` attachment proof)",
             first.name,
             first.id,
             target.bind_addr,
@@ -808,16 +940,39 @@ pub fn verify_listener_ebpf_cid_steering(
     }
 }
 
-/// Probe Linux for a `BPF_PROG_TYPE_SK_REUSEPORT` program tied specifically to
-/// `target`'s UDP listener reuseport group via `bpftool prog list --json`,
-/// `ss -u -l -n -p -e -b`, and (when `map_ids` are present) `bpftool map show` /
-/// `bpftool map dump` on `reuseport_sockarray` maps.
+/// Probe Linux once via `bpftool prog list --json`, `ss -u -l -n -p -e -b`, and
+/// supporting `bpftool map show`/`dump` calls on referenced `reuseport_sockarray`
+/// maps, cross-checking every candidate listener in `targets` independently.
 #[must_use]
-pub fn probe_ebpf_cid_steering<R: CommandRunner + ?Sized>(
+pub fn probe_ebpf_cid_steering_listeners<R: CommandRunner + ?Sized>(
     runner: &R,
-    target: &ListenerReuseportTarget,
+    targets: &[ListenerReuseportTarget],
     expected_program: Option<&str>,
-) -> EbpfCidProbeResult {
+) -> Vec<EbpfCidProbeResult> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let unavailable_all = |prog_name: Option<String>,
+                           prog_id: Option<u64>,
+                           make_details: &dyn Fn(&str) -> String|
+     -> Vec<EbpfCidProbeResult> {
+        targets
+            .iter()
+            .map(|t| EbpfCidProbeResult {
+                status: EbpfCidStatus::Unavailable,
+                program_name: prog_name.clone(),
+                program_id: prog_id,
+                listener_addr: Some(t.bind_addr.clone()),
+                reuseport_group_id: None,
+                listener_socket_count: None,
+                supporting_sockarray_map_id: None,
+                listener_probes: Vec::new(),
+                details: make_details(&t.bind_addr),
+            })
+            .collect()
+    };
+
     let prog_req = ExecRequest::new("bpftool")
         .args(["prog", "list", "--json"])
         .timeout(Duration::from_secs(10));
@@ -826,54 +981,37 @@ pub fn probe_ebpf_cid_steering<R: CommandRunner + ?Sized>(
             match parse_bpftool_sk_reuseport_progs(&out.stdout, expected_program) {
                 Ok(p) => p,
                 Err(details) => {
-                    return EbpfCidProbeResult {
-                        status: EbpfCidStatus::Unavailable,
-                        program_name: None,
-                        program_id: None,
-                        listener_addr: Some(target.bind_addr.clone()),
-                        reuseport_group_id: None,
-                        listener_socket_count: None,
-                        details,
-                    };
+                    return unavailable_all(None, None, &|_| details.clone());
                 }
             }
         }
         Ok(out) => {
-            return EbpfCidProbeResult {
-                status: EbpfCidStatus::Unavailable,
-                program_name: None,
-                program_id: None,
-                listener_addr: Some(target.bind_addr.clone()),
-                reuseport_group_id: None,
-                listener_socket_count: None,
-                details: format!(
-                    "`bpftool prog list --json` exited with status {}: {}",
-                    out.exit_code,
-                    out.stderr.trim()
-                ),
-            };
+            let msg = format!(
+                "`bpftool prog list --json` exited with status {}: {}",
+                out.exit_code,
+                out.stderr.trim()
+            );
+            return unavailable_all(None, None, &|_| msg.clone());
         }
         Err(err) => {
-            return EbpfCidProbeResult {
-                status: EbpfCidStatus::Unavailable,
-                program_name: None,
-                program_id: None,
-                listener_addr: Some(target.bind_addr.clone()),
-                reuseport_group_id: None,
-                listener_socket_count: None,
-                details: format!("bpftool unavailable: {err}"),
-            };
+            let msg = format!("bpftool unavailable: {err}");
+            return unavailable_all(None, None, &|_| msg.clone());
         }
     };
 
     if progs.is_empty() {
-        return verify_listener_ebpf_cid_steering(
-            &progs,
-            &[],
-            &BTreeMap::new(),
-            target,
-            expected_program,
-        );
+        return targets
+            .iter()
+            .map(|t| {
+                verify_listener_ebpf_cid_steering(
+                    &progs,
+                    &[],
+                    &BTreeMap::new(),
+                    t,
+                    expected_program,
+                )
+            })
+            .collect();
     }
 
     let ss_req = ExecRequest::new("ss")
@@ -882,56 +1020,33 @@ pub fn probe_ebpf_cid_steering<R: CommandRunner + ?Sized>(
     let listeners = match runner.run(&ss_req) {
         Ok(out) if out.is_success() => parse_ss_udp_listeners(&out.stdout),
         Ok(out) => {
-            return EbpfCidProbeResult {
-                status: EbpfCidStatus::Unavailable,
-                program_name: Some(progs[0].name.clone()),
-                program_id: Some(progs[0].id),
-                listener_addr: Some(target.bind_addr.clone()),
-                reuseport_group_id: None,
-                listener_socket_count: None,
-                details: format!(
-                    "`ss -u -l -n -p -e -b` exited with status {} while verifying listener `{}`: {}",
-                    out.exit_code,
-                    target.bind_addr,
-                    out.stderr.trim()
-                ),
-            };
+            let code = out.exit_code;
+            let stderr = out.stderr.trim().to_owned();
+            return unavailable_all(Some(progs[0].name.clone()), Some(progs[0].id), &|addr| {
+                format!(
+                    "`ss -u -l -n -p -e -b` exited with status {code} while verifying listener `{addr}`: {stderr}"
+                )
+            });
         }
         Err(err) => {
-            return EbpfCidProbeResult {
-                status: EbpfCidStatus::Unavailable,
-                program_name: Some(progs[0].name.clone()),
-                program_id: Some(progs[0].id),
-                listener_addr: Some(target.bind_addr.clone()),
-                reuseport_group_id: None,
-                listener_socket_count: None,
-                details: format!(
-                    "`ss` unavailable while verifying candidate listener `{}`: {err}",
-                    target.bind_addr
-                ),
-            };
+            let err_s = err.to_string();
+            return unavailable_all(Some(progs[0].name.clone()), Some(progs[0].id), &|addr| {
+                format!("`ss` unavailable while verifying candidate listener `{addr}`: {err_s}")
+            });
         }
     };
 
-    // Inspect referenced `reuseport_sockarray` maps when matched listener sockets
-    // don't directly carry `bpf_prog_id` (standard Linux `SO_ATTACH_REUSEPORT_EBPF`
-    // routes via `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY` storing socket cookies).
+    // Inspect referenced `reuseport_sockarray` maps as supporting evidence when
+    // at least one target has matched UDP listener sockets.
     let mut sockarray_cookies: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-    let matched_listeners: Vec<&UdpListenerSocket> = listeners
-        .iter()
-        .filter(|s| {
-            listener_addr_matches(&s.local_addr, &target.bind_addr)
-                && target.server_pid.is_none_or(|pid| s.pids.contains(&pid))
+    let any_matched_listener = targets.iter().any(|t| {
+        listeners.iter().any(|s| {
+            listener_addr_matches(&s.local_addr, &t.bind_addr)
+                && t.server_pid.is_none_or(|pid| s.pids.contains(&pid))
         })
-        .collect();
-    let needs_map_check = !matched_listeners.is_empty()
-        && !progs.iter().any(|p| {
-            matched_listeners
-                .iter()
-                .all(|s| s.bpf_prog_id == Some(p.id))
-        });
+    });
 
-    if needs_map_check {
+    if any_matched_listener {
         let mut unique_map_ids = BTreeSet::new();
         for p in &progs {
             unique_map_ids.extend(p.map_ids.iter().copied());
@@ -967,13 +1082,187 @@ pub fn probe_ebpf_cid_steering<R: CommandRunner + ?Sized>(
         }
     }
 
-    verify_listener_ebpf_cid_steering(
-        &progs,
-        &listeners,
-        &sockarray_cookies,
-        target,
-        expected_program,
-    )
+    targets
+        .iter()
+        .map(|t| {
+            verify_listener_ebpf_cid_steering(
+                &progs,
+                &listeners,
+                &sockarray_cookies,
+                t,
+                expected_program,
+            )
+        })
+        .collect()
+}
+
+/// Probe Linux for a `BPF_PROG_TYPE_SK_REUSEPORT` program attached specifically
+/// to `target`'s UDP listener reuseport group via `bpftool prog list --json`,
+/// `ss -u -l -n -p -e -b`, and supporting `bpftool map show`/`dump` calls on
+/// `reuseport_sockarray` maps.
+#[must_use]
+pub fn probe_ebpf_cid_steering<R: CommandRunner + ?Sized>(
+    runner: &R,
+    target: &ListenerReuseportTarget,
+    expected_program: Option<&str>,
+) -> EbpfCidProbeResult {
+    probe_ebpf_cid_steering_listeners(runner, std::slice::from_ref(target), expected_program)
+        .into_iter()
+        .next()
+        .expect("single-target probe always returns one result")
+}
+
+/// Aggregate per-listener [`EbpfCidProbeResult`] probes captured during a single
+/// trial into one fail-closed trial record preserving all individual results in
+/// [`EbpfCidProbeResult::listener_probes`] when multiple listeners are present.
+#[must_use]
+pub fn aggregate_trial_ebpf_cid_listeners(
+    probes: &[EbpfCidProbeResult],
+    expected_program: Option<&str>,
+    required: &[RequiredQuicListener],
+) -> Option<EbpfCidProbeResult> {
+    if probes.is_empty() {
+        return None;
+    }
+    if probes.len() == 1 && required.len() <= 1 {
+        let single = &probes[0];
+        if let Some(req) = required.first() {
+            if !single
+                .listener_addr
+                .as_deref()
+                .is_some_and(|a| listener_addr_matches(a, &req.bind_addr))
+            {
+                return Some(EbpfCidProbeResult {
+                    status: EbpfCidStatus::LoadedUnbound,
+                    program_name: single.program_name.clone(),
+                    program_id: single.program_id,
+                    listener_addr: Some(req.bind_addr.clone()),
+                    reuseport_group_id: None,
+                    listener_socket_count: Some(0),
+                    supporting_sockarray_map_id: single.supporting_sockarray_map_id,
+                    listener_probes: probes.to_vec(),
+                    details: format!(
+                        "missing listener-specific eBPF CID-steering evidence for multi-endpoint QUIC listener `{}` (observed only `{}`)",
+                        req.bind_addr,
+                        single.listener_addr.as_deref().unwrap_or("<unknown>")
+                    ),
+                });
+            }
+            if single.has_listener_verified_proof(expected_program)
+                && req.min_endpoints > 1
+                && single.listener_socket_count.unwrap_or(0) < req.min_endpoints
+            {
+                return Some(EbpfCidProbeResult {
+                    status: EbpfCidStatus::LoadedUnbound,
+                    program_name: single.program_name.clone(),
+                    program_id: single.program_id,
+                    listener_addr: single.listener_addr.clone(),
+                    reuseport_group_id: single.reuseport_group_id.clone(),
+                    listener_socket_count: single.listener_socket_count,
+                    supporting_sockarray_map_id: single.supporting_sockarray_map_id,
+                    listener_probes: Vec::new(),
+                    details: format!(
+                        "eBPF CID evidence on listener `{}` observed only {} reuseport socket(s), fewer than required `endpoints = {}`",
+                        single.listener_addr.as_deref().unwrap_or("<unknown>"),
+                        single.listener_socket_count.unwrap_or(0),
+                        req.min_endpoints
+                    ),
+                });
+            }
+        }
+        return Some(single.clone());
+    }
+
+    let mut verified_addrs = Vec::new();
+    let mut verified_groups = Vec::new();
+    let mut max_verified_sockets = 0usize;
+    let mut first_verified: Option<&EbpfCidProbeResult> = None;
+
+    let check_list: Vec<(&str, usize)> = if required.is_empty() {
+        probes
+            .iter()
+            .map(|p| (p.listener_addr.as_deref().unwrap_or("<unknown>"), 1usize))
+            .collect()
+    } else {
+        required
+            .iter()
+            .map(|r| (r.bind_addr.as_str(), r.min_endpoints))
+            .collect()
+    };
+
+    for (req_addr, min_ep) in check_list {
+        let matched = probes.iter().find(|p| {
+            p.listener_addr
+                .as_deref()
+                .is_some_and(|a| listener_addr_matches(a, req_addr))
+        });
+        let Some(probe) = matched else {
+            return Some(EbpfCidProbeResult {
+                status: EbpfCidStatus::LoadedUnbound,
+                program_name: first_verified.and_then(|p| p.program_name.clone()),
+                program_id: first_verified.and_then(|p| p.program_id),
+                listener_addr: Some(req_addr.to_owned()),
+                reuseport_group_id: None,
+                listener_socket_count: Some(0),
+                supporting_sockarray_map_id: None,
+                listener_probes: probes.to_vec(),
+                details: format!(
+                    "missing listener-specific eBPF CID-steering evidence for multi-endpoint QUIC listener `{req_addr}`"
+                ),
+            });
+        };
+        if !probe.has_listener_verified_proof(expected_program) {
+            let mut failed = probe.clone();
+            failed.listener_probes = probes.to_vec();
+            return Some(failed);
+        }
+        let sock_count = probe.listener_socket_count.unwrap_or(0);
+        if min_ep > 1 && sock_count < min_ep {
+            return Some(EbpfCidProbeResult {
+                status: EbpfCidStatus::LoadedUnbound,
+                program_name: probe.program_name.clone(),
+                program_id: probe.program_id,
+                listener_addr: probe.listener_addr.clone(),
+                reuseport_group_id: probe.reuseport_group_id.clone(),
+                listener_socket_count: probe.listener_socket_count,
+                supporting_sockarray_map_id: probe.supporting_sockarray_map_id,
+                listener_probes: probes.to_vec(),
+                details: format!(
+                    "eBPF CID evidence on listener `{req_addr}` observed only {sock_count} reuseport socket(s), fewer than required `endpoints = {min_ep}`"
+                ),
+            });
+        }
+        if first_verified.is_none() {
+            first_verified = Some(probe);
+        }
+        verified_addrs.push(
+            probe
+                .listener_addr
+                .clone()
+                .unwrap_or_else(|| req_addr.to_owned()),
+        );
+        if let Some(ref g) = probe.reuseport_group_id {
+            verified_groups.push(g.clone());
+        }
+        max_verified_sockets = max_verified_sockets.max(sock_count);
+    }
+
+    let first = first_verified?;
+    Some(EbpfCidProbeResult {
+        status: EbpfCidStatus::VerifiedAttached,
+        program_name: first.program_name.clone(),
+        program_id: first.program_id,
+        listener_addr: Some(verified_addrs.join(", ")),
+        reuseport_group_id: Some(verified_groups.join(", ")),
+        listener_socket_count: Some(max_verified_sockets),
+        supporting_sockarray_map_id: first.supporting_sockarray_map_id,
+        listener_probes: probes.to_vec(),
+        details: format!(
+            "verified BPF_PROG_TYPE_SK_REUSEPORT attachment across all {} distinct multi-endpoint QUIC listener(s): {}",
+            verified_addrs.len(),
+            verified_addrs.join(", ")
+        ),
+    })
 }
 
 /// Aggregate listener-specific [`EbpfCidProbeResult`] samples recorded across
@@ -1017,6 +1306,8 @@ pub fn summarize_ebpf_cid_evidence_samples(
                 listener_addr: probe.listener_addr.clone(),
                 reuseport_group_id: probe.reuseport_group_id.clone(),
                 listener_socket_count: probe.listener_socket_count,
+                supporting_sockarray_map_id: probe.supporting_sockarray_map_id,
+                listener_probes: probe.listener_probes.clone(),
                 details: format!(
                     "eBPF CID evidence on listener `{}` observed only {} reuseport socket(s), fewer than required `endpoints = {min_expected_endpoints}`",
                     probe.listener_addr.as_deref().unwrap_or("<unknown>"),
@@ -1037,6 +1328,8 @@ pub fn summarize_ebpf_cid_evidence_samples(
             listener_addr: first_verified.and_then(|p| p.listener_addr.clone()),
             reuseport_group_id: first_verified.and_then(|p| p.reuseport_group_id.clone()),
             listener_socket_count: first_verified.and_then(|p| p.listener_socket_count),
+            supporting_sockarray_map_id: first_verified.and_then(|p| p.supporting_sockarray_map_id),
+            listener_probes: Vec::new(),
             details: format!(
                 "listener-specific eBPF CID evidence missing on {missing}/{} valid confirmation trial(s)",
                 samples.len()
@@ -1045,6 +1338,82 @@ pub fn summarize_ebpf_cid_evidence_samples(
     }
 
     first_verified.cloned()
+}
+
+/// Multi-listener variant of [`summarize_ebpf_cid_evidence_samples`] that
+/// requires **every** distinct multi-endpoint QUIC listener in
+/// `required_listeners` to carry verified group-specific eBPF CID-steering
+/// evidence on every valid confirmation trial.
+///
+/// When `required_listeners` is empty, delegates to
+/// [`summarize_ebpf_cid_evidence_samples`].
+#[must_use]
+pub fn summarize_ebpf_cid_evidence_for_listeners(
+    samples: &[Option<&EbpfCidProbeResult>],
+    expected_program: Option<&str>,
+    required_listeners: &[RequiredQuicListener],
+    fallback_min_endpoints: usize,
+) -> Option<EbpfCidProbeResult> {
+    if required_listeners.is_empty() {
+        return summarize_ebpf_cid_evidence_samples(
+            samples,
+            expected_program,
+            fallback_min_endpoints,
+        );
+    }
+    if samples.is_empty() || samples.iter().all(Option::is_none) {
+        return None;
+    }
+
+    let mut missing_trials = 0usize;
+    let mut first_verified: Option<EbpfCidProbeResult> = None;
+
+    for sample in samples {
+        let Some(probe) = sample else {
+            missing_trials += 1;
+            continue;
+        };
+        let leaf_probes = probe.per_listener_results();
+        let Some(agg) =
+            aggregate_trial_ebpf_cid_listeners(leaf_probes, expected_program, required_listeners)
+        else {
+            missing_trials += 1;
+            continue;
+        };
+        if !agg.has_listener_verified_proof(expected_program) {
+            return Some(agg);
+        }
+        if first_verified.is_none() {
+            first_verified = Some(agg);
+        }
+    }
+
+    if missing_trials > 0 {
+        return Some(EbpfCidProbeResult {
+            status: EbpfCidStatus::Unavailable,
+            program_name: first_verified.as_ref().and_then(|p| p.program_name.clone()),
+            program_id: first_verified.as_ref().and_then(|p| p.program_id),
+            listener_addr: first_verified
+                .as_ref()
+                .and_then(|p| p.listener_addr.clone()),
+            reuseport_group_id: first_verified
+                .as_ref()
+                .and_then(|p| p.reuseport_group_id.clone()),
+            listener_socket_count: first_verified
+                .as_ref()
+                .and_then(|p| p.listener_socket_count),
+            supporting_sockarray_map_id: first_verified
+                .as_ref()
+                .and_then(|p| p.supporting_sockarray_map_id),
+            listener_probes: Vec::new(),
+            details: format!(
+                "listener-specific eBPF CID evidence missing on {missing_trials}/{} valid confirmation trial(s)",
+                samples.len()
+            ),
+        });
+    }
+
+    first_verified
 }
 
 /// Safety evaluation result for multi-core topology knobs and `SO_REUSEPORT`
@@ -1375,7 +1744,7 @@ pub fn render_reuseport_advisory_md(
         let _ = writeln!(out, "- **eBPF CID-steering status:** {status_line}");
         let _ = writeln!(
             out,
-            "- **eBPF deployment hint:** Requires Linux ≥ `{MIN_EBPF_SK_REUSEPORT_KERNEL}` with `BPF_PROG_TYPE_SK_REUSEPORT` attached via `SO_ATTACH_REUSEPORT_EBPF` routing short-header QUIC packets using the DCID server-ID bits to the corresponding socket in a `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY`. Verify listener-specific attachment by matching `ss -u -l -n -p -e -b` socket cookies against `sudo bpftool prog list --json` and `sudo bpftool map dump id <sockarray_id> --json`."
+            "- **eBPF deployment hint:** Requires Linux ≥ `{MIN_EBPF_SK_REUSEPORT_KERNEL}` with `BPF_PROG_TYPE_SK_REUSEPORT` attached via `SO_ATTACH_REUSEPORT_EBPF` routing short-header QUIC packets using the DCID server-ID bits to the corresponding socket in a `BPF_MAP_TYPE_REUSEPORT_SOCKARRAY`. Verify group-specific attachment on every distinct multi-endpoint listener via `ss -u -l -n -p -e -b` (`bpf_prog_id`) cross-checked with `sudo bpftool prog list --json` (and optionally `sudo bpftool map dump id <sockarray_id> --json` as supporting membership evidence)."
         );
     }
 

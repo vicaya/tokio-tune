@@ -4078,26 +4078,34 @@ pub fn run_emit(
                     committed_searched.searched,
                     committed_searched.keep_kernel_defaults,
                 )?;
-                let verify_max_endpoints = committed_or_base
+                let verify_quinn_endpoints: BTreeMap<String, usize> = committed_or_base
                     .resolve(&representative_fp)
                     .ok()
                     .map(|res| {
                         res.quinn
-                            .values()
-                            .map(|q| q.endpoints.unwrap_or(1))
-                            .max()
-                            .unwrap_or(1)
+                            .into_iter()
+                            .map(|(sec, q)| (sec, q.endpoints.unwrap_or(1)))
+                            .collect()
                     })
-                    .unwrap_or(1);
+                    .unwrap_or_default();
+                let verify_max_endpoints =
+                    verify_quinn_endpoints.values().copied().max().unwrap_or(1);
+                let verify_required_listeners = crate::topology::resolve_required_quic_listeners(
+                    &harness.workloads,
+                    "0.0.0.0",
+                    &verify_quinn_endpoints,
+                    false,
+                );
                 let verify_ebpf_samples: Vec<Option<&crate::topology::EbpfCidProbeResult>> =
                     committed_recs
                         .iter()
                         .filter(|r| matches!(r.status, TrialStatus::Valid))
                         .map(|r| r.ebpf_cid_evidence.as_ref())
                         .collect();
-                let verify_ebpf_probe = crate::topology::summarize_ebpf_cid_evidence_samples(
+                let verify_ebpf_probe = crate::topology::summarize_ebpf_cid_evidence_for_listeners(
                     &verify_ebpf_samples,
                     harness.topology.ebpf_cid_program.as_deref(),
+                    &verify_required_listeners,
                     verify_max_endpoints,
                 );
                 let topo_guard =
@@ -4859,27 +4867,36 @@ pub fn run_emit(
                 let mut any_multi_class = false;
 
                 for (cls_name, cls_rep) in &per_class_reports {
-                    let cls_max_endpoints = emitted_profile
+                    let cls_quinn_endpoints: BTreeMap<String, usize> = emitted_profile
                         .resolve(&cls_rep.host_fingerprint)
                         .ok()
                         .map(|res| {
                             res.quinn
-                                .values()
-                                .map(|q| q.endpoints.unwrap_or(1))
-                                .max()
-                                .unwrap_or(1)
+                                .into_iter()
+                                .map(|(sec, q)| (sec, q.endpoints.unwrap_or(1)))
+                                .collect()
                         })
-                        .unwrap_or(1);
+                        .unwrap_or_default();
+                    let cls_max_endpoints =
+                        cls_quinn_endpoints.values().copied().max().unwrap_or(1);
                     if cls_max_endpoints > 1 {
                         any_multi_class = true;
+                        let cls_required_listeners =
+                            crate::topology::resolve_required_quic_listeners(
+                                &harness.workloads,
+                                "0.0.0.0",
+                                &cls_quinn_endpoints,
+                                false,
+                            );
                         let cls_samples: Vec<Option<&crate::topology::EbpfCidProbeResult>> =
                             match class_ebpf_samples.get(cls_name) {
                                 Some(samples) => samples.iter().map(Option::as_ref).collect(),
                                 None => vec![None],
                             };
-                        match crate::topology::summarize_ebpf_cid_evidence_samples(
+                        match crate::topology::summarize_ebpf_cid_evidence_for_listeners(
                             &cls_samples,
                             harness.topology.ebpf_cid_program.as_deref(),
+                            &cls_required_listeners,
                             cls_max_endpoints,
                         ) {
                             None => any_missing_class = true,
@@ -4911,14 +4928,31 @@ pub fn run_emit(
                 } else if any_multi_class {
                     verified_best
                 } else {
+                    let mut fallback_endpoints: BTreeMap<String, usize> = BTreeMap::new();
+                    for (sec, qcfg) in &emitted_profile.quinn {
+                        let mut ep = qcfg.endpoints.unwrap_or(1);
+                        for ov in &qcfg.when {
+                            if let Some(w_ep) = ov.endpoints {
+                                ep = ep.max(w_ep);
+                            }
+                        }
+                        fallback_endpoints.insert(sec.clone(), ep);
+                    }
+                    let fallback_listeners = crate::topology::resolve_required_quic_listeners(
+                        &harness.workloads,
+                        "0.0.0.0",
+                        &fallback_endpoints,
+                        false,
+                    );
                     let fallback_samples: Vec<Option<&crate::topology::EbpfCidProbeResult>> =
                         class_ebpf_samples
                             .values()
                             .flat_map(|s| s.iter().map(Option::as_ref))
                             .collect();
-                    crate::topology::summarize_ebpf_cid_evidence_samples(
+                    crate::topology::summarize_ebpf_cid_evidence_for_listeners(
                         &fallback_samples,
                         harness.topology.ebpf_cid_program.as_deref(),
+                        &fallback_listeners,
                         emitted_max_endpoints,
                     )
                 };

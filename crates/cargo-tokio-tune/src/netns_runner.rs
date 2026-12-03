@@ -7026,8 +7026,9 @@ pub fn run_local_netns_trial(
 }
 
 /// Capture listener-specific `BPF_PROG_TYPE_SK_REUSEPORT` confirmation evidence
-/// from `server_node` when a non-baseline trial enables multi-endpoint QUIC
-/// sharding or `[topology].ebpf_cid_routing = "verified"`.
+/// across every distinct multi-endpoint QUIC listener on `server_node` when a
+/// non-baseline trial enables multi-endpoint QUIC sharding or
+/// `[topology].ebpf_cid_routing = "verified"`.
 pub fn capture_server_ebpf_cid_evidence<P: Provider>(
     provider: &P,
     server_node: &NodeHandle,
@@ -7037,36 +7038,45 @@ pub fn capture_server_ebpf_cid_evidence<P: Provider>(
     if spec.is_baseline {
         return None;
     }
-    let knobs_multi_endpoint = spec.knobs.iter().any(|(k, v)| {
-        k.starts_with("quinn.")
-            && k.ends_with(".endpoints")
-            && matches!(v, KnobValue::Int(n) if *n > 1)
-    });
-    let profile_multi_endpoint = spec
+
+    let mut quinn_endpoints_by_section: BTreeMap<String, usize> = BTreeMap::new();
+    if let Some(prof) = spec
         .profile_path
         .as_deref()
         .and_then(|p| tokio_tune::Profile::from_file(p).ok())
-        .is_some_and(|prof| {
-            prof.quinn.values().any(|q| {
-                q.endpoints.is_some_and(|e| e > 1)
-                    || q.when.iter().any(|w| w.endpoints.is_some_and(|e| e > 1))
-            })
-        });
-    let needs_probe = harness.topology.ebpf_cid_routing
-        == crate::harness_config::EbpfCidRoutingMode::Verified
-        || knobs_multi_endpoint
-        || profile_multi_endpoint;
-    if !needs_probe {
+    {
+        for (sec, q) in &prof.quinn {
+            let mut ep = q.endpoints.unwrap_or(1);
+            for ov in &q.when {
+                if let Some(w_ep) = ov.endpoints {
+                    ep = ep.max(w_ep);
+                }
+            }
+            quinn_endpoints_by_section.insert(sec.clone(), ep);
+        }
+    }
+    for (k, v) in &spec.knobs {
+        if let Some(sec) = k
+            .strip_prefix("quinn.")
+            .and_then(|rest| rest.strip_suffix(".endpoints"))
+            && let KnobValue::Int(n) = v
+            && *n >= 1
+        {
+            quinn_endpoints_by_section.insert(sec.to_owned(), *n as usize);
+        }
+    }
+
+    let ebpf_verified_mode =
+        harness.topology.ebpf_cid_routing == crate::harness_config::EbpfCidRoutingMode::Verified;
+    let required_listeners = crate::topology::resolve_required_quic_listeners(
+        &harness.workloads,
+        &server_node.address,
+        &quinn_endpoints_by_section,
+        ebpf_verified_mode,
+    );
+    if required_listeners.is_empty() {
         return None;
     }
-    let quinn_wl = harness
-        .workloads
-        .iter()
-        .find(|w| w.driver == WorkloadDriver::Quinn)?;
-    let bind_addr = quinn_wl
-        .target
-        .clone()
-        .unwrap_or_else(|| format!("{}:4433", server_node.address));
 
     struct ServerNetnsProbeRunner<'a, P: Provider> {
         provider: &'a P,
@@ -7082,15 +7092,23 @@ pub fn capture_server_ebpf_cid_evidence<P: Provider>(
         provider,
         server_node,
     };
-    let target = crate::topology::ListenerReuseportTarget {
-        bind_addr,
-        server_pid: None,
-    };
-    Some(crate::topology::probe_ebpf_cid_steering(
+    let targets: Vec<crate::topology::ListenerReuseportTarget> = required_listeners
+        .iter()
+        .map(|l| crate::topology::ListenerReuseportTarget {
+            bind_addr: l.bind_addr.clone(),
+            server_pid: None,
+        })
+        .collect();
+    let per_listener = crate::topology::probe_ebpf_cid_steering_listeners(
         &runner,
-        &target,
+        &targets,
         harness.topology.ebpf_cid_program.as_deref(),
-    ))
+    );
+    crate::topology::aggregate_trial_ebpf_cid_listeners(
+        &per_listener,
+        harness.topology.ebpf_cid_program.as_deref(),
+        &required_listeners,
+    )
 }
 
 fn check_ready_helper_output(out: &ExecOutput) -> Result<bool, ProviderError> {
