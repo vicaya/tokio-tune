@@ -21,8 +21,8 @@
 |---|---|---:|---|
 | **Foundation** | Repo bootstrap, design doc, task plan | 3 / 3 | ✅ Merged |
 | **Phase 0 – Core** | Workspace, schema v2, host detect, Tokio builder, `#[tokio_tune::main]` | 0 / 5 | 🔄 PRs #4–#8 ready |
-| **Phase 1 – Adapters + sysctl** | quinn/tonic/hyper adapters, derived/baseline sysctl emitter, coherence checks | 0 / 3 | 🔄 In Progress (`P1.1`–`P1.2` ready, `P1.3`) |
-| **Phase 2 – Local harness** | Probe, open-loop loadgen, stats/TOST, 3-netns `LocalNetns` runner | 0 / 4 | ⬜ Planned |
+| **Phase 1 – Adapters + sysctl** | quinn/tonic/hyper adapters, derived/baseline sysctl emitter, coherence checks | 0 / 3 | 🔄 PRs #9–#11 ready |
+| **Phase 2 – Local harness** | Probe, open-loop loadgen, stats/TOST, 3-netns `LocalNetns` runner | 0 / 4 | 🔄 In Progress (`P2.1`) |
 | **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | ⬜ Planned |
 | **Phase 4 – Smarter search** | Surrogate model + successive halving, sensitivity, searched sysctls, per-class `when` | 0 / 2 | ⬜ Planned |
 | **Phase 5 – Lightsail tier** | `LightsailProvider`, OIDC/IAM/budget caps, drift/credit guards, janitor, calibration | 0 / 3 | ⬜ Planned |
@@ -157,7 +157,7 @@ Every implementation PR should satisfy the following before merge:
 |---|---|---|---|---|---|
 | **P1.1** | `tokio-tune-quinn` adapter (quinn 0.11) | `antigravity/adapter-quinn` | P0.4 | 🔄 In Progress | [#9](https://github.com/vicaya/tokio-tune/pull/9) |
 | **P1.2** | `tokio-tune-tonic` and `tokio-tune-hyper` adapters | `antigravity/adapters-tonic-hyper` | P0.4 | 🔄 In Progress | [#10](https://github.com/vicaya/tokio-tune/pull/10) |
-| **P1.3** | Sysctl emitter, coherence checks, k8s split, and initial `cargo-tokio-tune` CLI | `antigravity/sysctl-emitter-cli` | P0.4 | 🔄 In Progress | — |
+| **P1.3** | Sysctl emitter, coherence checks, k8s split, and initial `cargo-tokio-tune` CLI | `antigravity/sysctl-emitter-cli` | P0.4 | 🔄 In Progress | [#11](https://github.com/vicaya/tokio-tune/pull/11) |
 
 #### P1.1 — Quinn adapter (`tokio-tune-quinn`)
 - **Deliverables:**
@@ -191,7 +191,7 @@ Every implementation PR should satisfy the following before merge:
 
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
-| **P2.1** | `tokio-tune-probe` runtime, socket, and netns transport metrics | `*/tokio-tune-probe` | P0.4 | ⬜ Planned | — |
+| **P2.1** | `tokio-tune-probe` runtime, socket, and netns transport metrics | `antigravity/tokio-tune-probe` | P0.4 | 🔄 In Progress | — |
 | **P2.2** | `tokio-tune-loadgen` open-loop QUIC/gRPC/HTTP driver + reference target | `*/tokio-tune-loadgen` | P1.1, P1.2 | ⬜ Planned | — |
 | **P2.3** | Harness config (`tokio-tune.toml`) and statistical engine (TOST, regimes, minimax) | `*/harness-config-stats` | P1.3 | ⬜ Planned | — |
 | **P2.4** | `Provider` trait and 3-netns `LocalNetns` trial runner | `*/local-netns-runner` | P2.1, P2.2, P2.3 | ⬜ Planned | — |
@@ -335,7 +335,7 @@ Every implementation PR should satisfy the following before merge:
 
 | Assumption (`design.md`) | Verified in PR | Status | Notes |
 |---|---|---|---|
-| Tokio 1.x builder APIs (`global_queue_interval` adaptive default, `max_io_events_per_tick`, `tokio_unstable` `disable_lifo_slot` & `RuntimeMetrics`) | P0.4 / P2.1 | 🔄 Partial (P0.4 done) | Verified `enable_all`, `worker_threads`, `max_blocking_threads`, `event_interval`, `global_queue_interval` (unset on `auto`), `max_io_events_per_tick`, and `#[cfg(tokio_unstable)] disable_lifo_slot` against Tokio 1.x; `RuntimeMetrics` remaining for P2.1 |
+| Tokio 1.x builder APIs (`global_queue_interval` adaptive default, `max_io_events_per_tick`, `tokio_unstable` `disable_lifo_slot` & `RuntimeMetrics`) | P0.4 / P2.1 | ✅ Verified | Verified against `tokio 1.54.1`: builder APIs + `#[cfg(tokio_unstable)] disable_lifo_slot` (P0.4), and `RuntimeMetrics` stable (`num_workers`, `num_alive_tasks`, `global_queue_depth`, 64-bit atomic `worker_total_busy_duration`/`worker_park_count`/`worker_park_unpark_count`) plus `#[cfg(tokio_unstable)]` (`num_blocking_threads`, `blocking_queue_depth`, `spawned_tasks_count`, `remote_schedule_count`, `budget_forced_yield_count`, worker poll/steal/overflow/mean_poll_time, and `io_driver_*`) verified in both default and `--cfg tokio_unstable` builds (P2.1) |
 | `quinn` 0.11 `TransportConfig` (`ack_frequency`, BBR controller, `EndpointConfig`) | P1.1 | ✅ Verified | Verified against `quinn 0.11.12` / `quinn-proto 0.11.19`: `BbrConfig`/`CubicConfig`/`NewRenoConfig`, `AckFrequencyConfig` (`ack_eliciting_threshold`, `max_ack_delay`), `MtuDiscoveryConfig` (`upper_bound` raised when `initial_mtu > 1452`), `EndpointConfig` (`max_udp_payload_size` default 1472, raised when `initial_mtu > 1472`) |
 | Kubernetes safe sysctl allowlist for the target cluster version (vs namespaced-but-unsafe settings requiring `allowedUnsafeSysctls`) | P1.3 | ✅ Verified | Verified against Kubernetes official docs (`sysctl-cluster`): safe set is version-gated (`ip_local_port_range` always safe; `tcp_rmem`/`tcp_wmem` since 1.32 / kernel ≥ 4.15; `tcp_slow_start_after_idle` & `tcp_notsent_lowat` since 1.37); `net.core.somaxconn` & `tcp_congestion_control` remain unsafe namespaced; `rmem_max`/`wmem_max`/`default_qdisc`/`netdev_*`/`udp_mem` are host-only. Enforced with 3-bucket YAML split & `serde_yaml_ng` validation tests. |
 | `sch_netem` availability (`linux-modules-extra-$(uname -r)`) and passwordless `sudo` netns/tc on GitHub-hosted `ubuntu-24.04` & `ubuntu-24.04-arm` | P2.4 / P3.2 | ⬜ Pending | Verify during live GHA smoke run |
