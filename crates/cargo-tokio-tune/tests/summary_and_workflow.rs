@@ -386,6 +386,8 @@ fn sample_tune_report_and_fit() -> (EmitReport, FitResult) {
                 knobs: BTreeMap::from([("quinn.public.endpoints".to_owned(), KnobValue::Int(2))]),
                 reasons: vec!["migration risk, +2% n.s.".to_owned()],
             }],
+            knob_importance: Vec::new(),
+            surrogate_proposals: Vec::new(),
         },
     );
     fit_classes.insert(
@@ -425,6 +427,8 @@ fn sample_tune_report_and_fit() -> (EmitReport, FitResult) {
                 },
             ],
             rejected: Vec::new(),
+            knob_importance: Vec::new(),
+            surrogate_proposals: Vec::new(),
         },
     );
 
@@ -439,6 +443,9 @@ fn sample_tune_report_and_fit() -> (EmitReport, FitResult) {
         total_discarded_trials: 1,
         per_class: fit_classes,
         global_top_k: Vec::new(),
+        surrogate_model: cargo_tokio_tune::pipeline::SurrogateKind::default(),
+        knob_importance: Vec::new(),
+        surrogate_global_proposals: Vec::new(),
     };
 
     (report, fit)

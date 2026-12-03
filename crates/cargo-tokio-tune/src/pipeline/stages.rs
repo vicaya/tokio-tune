@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use tokio_tune::{
     Bandwidth, DurationSpec, H2Config, HostFingerprint, HostMatch, Http1Config, Meta,
     NetworkEnvelope, Profile, QuinnConfig, QuinnOverride, RuntimeConfig, RuntimeOverride,
@@ -22,6 +23,10 @@ use crate::pipeline::sobol::{
     ALLOWED_SEARCHED_SYSCTLS, apply_knobs_to_profile, effective_host_match_for_confirmed_profile,
     extract_profile_knobs_for_host, sample_sobol_design, sha256_hex,
     synthesize_emitted_profile_with_matches,
+};
+use crate::pipeline::surrogate::{
+    FittedSurrogate, KnobImportance, SurrogateConfig, SurrogateObservation, SurrogateProposal,
+    canonical_knobs_key, validate_knobs_in_space,
 };
 use crate::pipeline::{
     BASELINE_CANDIDATE_ID, COMMITTED_CANDIDATE_ID, CandidateFitScore, CandidateSpec,
@@ -126,6 +131,36 @@ impl Default for PlanOptions {
 pub fn build_plan(
     harness: &HarnessConfig,
     opts: &PlanOptions,
+) -> Result<PlanManifest, PipelineError> {
+    build_plan_inner(harness, opts, None)
+}
+
+/// Build a follow-up `tune`-mode [`PlanManifest`] seeded with surrogate-proposed
+/// refinements from a prior [`FitResult`] (`cargo tokio-tune plan --from-fit`),
+/// validating every proposed knob strictly against `[space.*]` and supplementing
+/// remaining explore budget with fresh scrambled Sobol points.
+pub fn build_plan_with_surrogate(
+    harness: &HarnessConfig,
+    opts: &PlanOptions,
+    prior_fit: &FitResult,
+) -> Result<PlanManifest, PipelineError> {
+    if opts.mode != PipelineMode::Tune {
+        return Err(PipelineError::ModeViolation {
+            reason: "`plan --from-fit` is only allowed in `tune` mode".to_owned(),
+        });
+    }
+    if prior_fit.mode != PipelineMode::Tune {
+        return Err(PipelineError::ModeViolation {
+            reason: "prior fit.json must be from `tune` mode".to_owned(),
+        });
+    }
+    build_plan_inner(harness, opts, Some(prior_fit))
+}
+
+fn build_plan_inner(
+    harness: &HarnessConfig,
+    opts: &PlanOptions,
+    prior_fit: Option<&FitResult>,
 ) -> Result<PlanManifest, PipelineError> {
     harness.validate()?;
     validate_safe_identifier("run_id", &opts.run_id)?;
@@ -259,7 +294,43 @@ pub fn build_plan(
         }
         PipelineMode::Tune => {
             let num_points = opts.points.unwrap_or_else(|| (opts.shards * 4).max(16));
-            let design_points = sample_sobol_design(&harness.space, num_points, opts.seed)?;
+            let design_points: Vec<BTreeMap<String, KnobValue>> = if let Some(fit) = prior_fit {
+                let mut pts = Vec::with_capacity(num_points);
+                let mut seen_keys = BTreeSet::new();
+                let mut proposals: Vec<&SurrogateProposal> =
+                    fit.surrogate_global_proposals.iter().collect();
+                for cls in fit.per_class.values() {
+                    proposals.extend(cls.surrogate_proposals.iter());
+                }
+                for prop in proposals {
+                    validate_knobs_in_space(&harness.space, &prop.candidate.knobs)?;
+                    if pts.len() >= num_points {
+                        continue;
+                    }
+                    let key = canonical_knobs_key(&prop.candidate.knobs);
+                    if seen_keys.insert(key) {
+                        pts.push(prop.candidate.knobs.clone());
+                    }
+                }
+                if pts.len() < num_points {
+                    let draw_seed = opts.seed.wrapping_add(0x50B0_1EED_0001);
+                    let sobol_budget = num_points.saturating_add(pts.len()).saturating_mul(2);
+                    let sobol_points =
+                        sample_sobol_design(&harness.space, sobol_budget, draw_seed)?;
+                    for knobs in sobol_points {
+                        if pts.len() >= num_points {
+                            break;
+                        }
+                        let key = canonical_knobs_key(&knobs);
+                        if seen_keys.insert(key) {
+                            pts.push(knobs);
+                        }
+                    }
+                }
+                pts
+            } else {
+                sample_sobol_design(&harness.space, num_points, opts.seed)?
+            };
 
             // Validate every generated Sobol candidate against the base profile
             // upfront so bad `[space.*]` values fail fast during `plan`.
@@ -615,7 +686,122 @@ impl Default for ExploreOptions {
     }
 }
 
-/// Output of [`run_explore`].
+/// Configuration for guard-based early pruning and multi-rung successive
+/// halving during `explore` (`docs/task-plan.md` P4.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuccessiveHalvingConfig {
+    /// When `true`, prune a candidate immediately within a scenario if its
+    /// `Idle` trial violates the idle CPU/req guard or if `Idle`/`Moderate`
+    /// violates the low-load equivalence margin against the same-shard
+    /// baseline, skipping remaining regimes (`Peak`/`Overload`).
+    pub early_prune_guards: bool,
+    /// Number of successive-halving fidelity rungs (`1` = single full-duration
+    /// pass; `>= 2` = scale intermediate rung durations by `1 / eta^(R-1-r)`
+    /// and promote the top `1 / eta` survivors by provisional `Peak` p99).
+    pub halving_rungs: usize,
+    /// Reduction factor `eta` between successive-halving rungs (`>= 2`).
+    pub halving_eta: usize,
+    /// Minimum number of survivors retained at each intermediate rung (`>= 1`).
+    pub min_survivors: usize,
+    /// Lower bound on scaled rung measurement duration (clamped to `opts.duration`).
+    pub min_rung_duration: Duration,
+}
+
+impl SuccessiveHalvingConfig {
+    /// Disabled configuration (runs all 4 regimes for every candidate in a
+    /// single full-duration pass).
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            early_prune_guards: false,
+            halving_rungs: 1,
+            halving_eta: 2,
+            min_survivors: 1,
+            min_rung_duration: Duration::from_secs(1),
+        }
+    }
+
+    /// Guard-based early pruning only (single full-duration rung; immediately
+    /// skips `Moderate`/`Peak`/`Overload` on `Idle` CPU or low-load failures).
+    #[must_use]
+    pub const fn guards_only() -> Self {
+        Self {
+            early_prune_guards: true,
+            halving_rungs: 1,
+            halving_eta: 2,
+            min_survivors: 1,
+            min_rung_duration: Duration::from_secs(1),
+        }
+    }
+
+    /// Multi-rung successive halving with guard-based early pruning enabled.
+    #[must_use]
+    pub const fn with_rungs(halving_rungs: usize, halving_eta: usize) -> Self {
+        Self {
+            early_prune_guards: true,
+            halving_rungs,
+            halving_eta,
+            min_survivors: 1,
+            min_rung_duration: Duration::from_secs(1),
+        }
+    }
+
+    /// Validate successive-halving parameters.
+    pub fn validate(&self) -> Result<(), PipelineError> {
+        if self.halving_rungs == 0 {
+            return Err(PipelineError::InvalidInput {
+                field: "halving_rungs".to_owned(),
+                reason: "halving_rungs must be >= 1".to_owned(),
+            });
+        }
+        if self.halving_rungs >= 2 && self.halving_eta < 2 {
+            return Err(PipelineError::InvalidInput {
+                field: "halving_eta".to_owned(),
+                reason: "halving_eta must be >= 2 when halving_rungs >= 2".to_owned(),
+            });
+        }
+        if self.min_survivors == 0 {
+            return Err(PipelineError::InvalidInput {
+                field: "min_survivors".to_owned(),
+                reason: "min_survivors must be >= 1".to_owned(),
+            });
+        }
+        if self.min_rung_duration.is_zero() {
+            return Err(PipelineError::InvalidInput {
+                field: "min_rung_duration".to_owned(),
+                reason: "min_rung_duration must be > 0".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for SuccessiveHalvingConfig {
+    fn default() -> Self {
+        Self::guards_only()
+    }
+}
+
+/// Record of a candidate pruned early during `explore` by low-load / idle CPU
+/// guards or intermediate successive-halving ranking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunedCandidate {
+    /// Candidate identifier pruned.
+    pub candidate_id: String,
+    /// Scenario in which pruning occurred.
+    pub scenario: String,
+    /// 0-indexed successive-halving rung where pruning occurred.
+    pub rung: usize,
+    /// Regime whose outcome triggered pruning (`None` for rung-end halving).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pruned_after_regime: Option<Regime>,
+    /// Human-readable pruning reason.
+    pub reason: String,
+    /// Regimes skipped as a result of early pruning.
+    pub skipped_regimes: Vec<Regime>,
+}
+
+/// Output of [`run_explore`] and [`run_explore_with_pruning`].
 #[derive(Debug, Clone)]
 pub struct ExploreOutcome {
     /// Canonical fingerprinted host class `{vendor, model, vCPU, arch}`.
@@ -628,6 +814,10 @@ pub struct ExploreOutcome {
     pub calibrated_knees: BTreeMap<String, f64>,
     /// All recorded trials (baseline + candidates across scenarios × regimes).
     pub records: Vec<TrialRecord>,
+    /// Candidates pruned early by guard checks or successive halving.
+    pub pruned: Vec<PrunedCandidate>,
+    /// Number of full-regime trial executions avoided via early pruning.
+    pub trials_saved_by_pruning: usize,
 }
 
 fn validate_stage_timing(
@@ -656,18 +846,37 @@ fn validate_stage_timing(
     Ok(())
 }
 
-/// Execute the `explore` stage (`tune` mode only): fingerprint host, calibrate
-/// baseline knee per scenario, execute baseline + assigned shard candidates
-/// across all fixed regimes (`idle`, `moderate`, `peak`, `overload`), and stream
-/// records to `trials-<shard>-<arch>.jsonl`.
+/// Execute the `explore` stage (`tune` mode only) without early pruning:
+/// fingerprint host, calibrate baseline knee per scenario, execute baseline +
+/// assigned shard candidates across all fixed regimes (`idle`, `moderate`,
+/// `peak`, `overload`), and stream records to `trials-<shard>-<arch>.jsonl`.
 pub fn run_explore<E: TrialExecutor>(
     harness: &HarnessConfig,
     plan: &PlanManifest,
     opts: &ExploreOptions,
     executor: &mut E,
 ) -> Result<ExploreOutcome, PipelineError> {
+    run_explore_with_pruning(
+        harness,
+        plan,
+        opts,
+        &SuccessiveHalvingConfig::disabled(),
+        executor,
+    )
+}
+
+/// Execute the `explore` stage (`tune` mode only) with configurable guard-based
+/// early pruning and multi-rung successive halving (`docs/task-plan.md` P4.1).
+pub fn run_explore_with_pruning<E: TrialExecutor>(
+    harness: &HarnessConfig,
+    plan: &PlanManifest,
+    opts: &ExploreOptions,
+    pruning: &SuccessiveHalvingConfig,
+    executor: &mut E,
+) -> Result<ExploreOutcome, PipelineError> {
     harness.validate()?;
     plan.validate()?;
+    pruning.validate()?;
     validate_stage_timing(opts.duration, opts.initial_rate_rps, opts.max_rate_rps)?;
     if plan.mode != PipelineMode::Tune {
         return Err(PipelineError::ModeViolation {
@@ -710,12 +919,43 @@ pub fn run_explore<E: TrialExecutor>(
 
     let mut calibrated_knees = BTreeMap::new();
     let mut records = Vec::new();
+    let mut pruned = Vec::new();
+    let mut trials_saved_by_pruning = 0usize;
     const FIXED_REGIMES: [Regime; 4] = [
         Regime::Idle,
         Regime::Moderate,
         Regime::Peak,
         Regime::Overload,
     ];
+
+    // Pre-materialize every assigned candidate once so multi-rung halving does
+    // not recompute profile/sysctl plans repeatedly.
+    struct MaterializedExploreCandidate<'a> {
+        spec: &'a CandidateSpec,
+        profile: Profile,
+        sysctls: BTreeMap<String, String>,
+        qdisc: String,
+    }
+    let mut prepared_candidates = Vec::with_capacity(assignment.candidates.len());
+    for cand in &assignment.candidates {
+        let mat = apply_knobs_to_profile(&base_profile, &cand.knobs)?;
+        let effective_sysctls = derive_trial_sysctls_for_profile(
+            &mat.profile,
+            &host_fp,
+            host_page_size,
+            plan.expected_connections,
+            &mat.sysctls,
+        )?;
+        let qdisc = mat
+            .qdisc
+            .unwrap_or_else(|| DEFAULT_ENDPOINT_QDISC.to_owned());
+        prepared_candidates.push(MaterializedExploreCandidate {
+            spec: cand,
+            profile: mat.profile,
+            sysctls: effective_sysctls,
+            qdisc,
+        });
+    }
 
     for scen in &harness.scenarios {
         let knee_rps = calibrate_or_use_fixed_knee(
@@ -734,7 +974,9 @@ pub fn run_explore<E: TrialExecutor>(
         calibrated_knees.insert(scen.name.clone(), knee_rps);
         let schedule = RegimeSchedule::from_baseline_knee(knee_rps)?;
 
-        // Baseline pass across all 4 fixed regimes.
+        // Baseline pass across all 4 fixed regimes; cache valid baseline records
+        // for early-pruning guard checks.
+        let mut baseline_by_regime: BTreeMap<Regime, TrialRecord> = BTreeMap::new();
         for regime in FIXED_REGIMES {
             let offered_rps = schedule.rate_for(regime).expect("fixed regime");
             let req = TrialRequest {
@@ -757,45 +999,175 @@ pub fn run_explore<E: TrialExecutor>(
                 knobs: BTreeMap::new(),
             };
             let rec = executor.execute_trial(harness, &req)?;
+            if matches!(rec.status, TrialStatus::Valid) {
+                baseline_by_regime.insert(regime, rec.clone());
+            }
             emit_record(&mut pinned_out, &mut records, rec, host_page_size)?;
         }
 
-        // Assigned shard candidate passes across all 4 fixed regimes.
-        for cand in &assignment.candidates {
-            let mat = apply_knobs_to_profile(&base_profile, &cand.knobs)?;
-            let effective_sysctls = derive_trial_sysctls_for_profile(
-                &mat.profile,
-                &host_fp,
-                host_page_size,
-                plan.expected_connections,
-                &mat.sysctls,
-            )?;
-            let qdisc = mat
-                .qdisc
-                .unwrap_or_else(|| DEFAULT_ENDPOINT_QDISC.to_owned());
-            for regime in FIXED_REGIMES {
-                let offered_rps = schedule.rate_for(regime).expect("fixed regime");
-                let req = TrialRequest {
-                    run_id: plan.run_id.clone(),
-                    shard_id: shard_id.clone(),
-                    candidate_id: cand.candidate_id.clone(),
-                    is_baseline: false,
-                    scenario_name: scen.name.clone(),
-                    regime,
-                    offered_rps,
-                    duration: opts.duration,
-                    warmup: opts.warmup,
-                    pair_index: None,
-                    ab_order: None,
-                    profile: Some(mat.profile.clone()),
-                    sysctls: effective_sysctls.clone(),
-                    qdisc: qdisc.clone(),
-                    expected_connections: plan.expected_connections,
-                    sysctls_materialized: true,
-                    knobs: cand.knobs.clone(),
-                };
-                let rec = executor.execute_trial(harness, &req)?;
-                emit_record(&mut pinned_out, &mut records, rec, host_page_size)?;
+        let mut active_indices: Vec<usize> = (0..prepared_candidates.len()).collect();
+        let total_rungs = pruning.halving_rungs;
+
+        for rung in 0..total_rungs {
+            let is_final_rung = rung + 1 == total_rungs;
+            let remaining_rungs = total_rungs - 1 - rung;
+            let divisor = (pruning.halving_eta as u32)
+                .checked_pow(remaining_rungs as u32)
+                .unwrap_or(u32::MAX)
+                .max(1);
+            let rung_floor = pruning.min_rung_duration.min(opts.duration);
+            let rung_duration = if is_final_rung {
+                opts.duration
+            } else {
+                (opts.duration / divisor).max(rung_floor)
+            };
+            let rung_warmup = if is_final_rung {
+                opts.warmup
+            } else {
+                opts.warmup.min(rung_duration / 2)
+            };
+            let rung_regimes: &[Regime] = if is_final_rung {
+                &FIXED_REGIMES
+            } else {
+                &[Regime::Idle, Regime::Moderate, Regime::Peak]
+            };
+
+            let mut rung_survivors: Vec<(usize, f64, Vec<TrialRecord>)> = Vec::new();
+
+            for &cand_idx in &active_indices {
+                let prep = &prepared_candidates[cand_idx];
+                let mut cand_rung_records = Vec::with_capacity(rung_regimes.len());
+                let mut guard_pruned = false;
+                let mut peak_p99_ratio = f64::INFINITY;
+
+                for (reg_pos, &regime) in rung_regimes.iter().enumerate() {
+                    let offered_rps = schedule.rate_for(regime).expect("fixed regime");
+                    let req = TrialRequest {
+                        run_id: plan.run_id.clone(),
+                        shard_id: shard_id.clone(),
+                        candidate_id: prep.spec.candidate_id.clone(),
+                        is_baseline: false,
+                        scenario_name: scen.name.clone(),
+                        regime,
+                        offered_rps,
+                        duration: rung_duration,
+                        warmup: rung_warmup,
+                        pair_index: None,
+                        ab_order: None,
+                        profile: Some(prep.profile.clone()),
+                        sysctls: prep.sysctls.clone(),
+                        qdisc: prep.qdisc.clone(),
+                        expected_connections: plan.expected_connections,
+                        sysctls_materialized: true,
+                        knobs: prep.spec.knobs.clone(),
+                    };
+                    let rec = executor.execute_trial(harness, &req)?;
+
+                    if regime == Regime::Peak
+                        && matches!(rec.status, TrialStatus::Valid)
+                        && let Some(base_peak) = baseline_by_regime.get(&Regime::Peak)
+                        && base_peak.latency.p99_ns > 0
+                    {
+                        peak_p99_ratio =
+                            (rec.latency.p99_ns as f64) / (base_peak.latency.p99_ns as f64);
+                    }
+
+                    let prune_reason = if pruning.early_prune_guards {
+                        check_explore_early_prune_guard(
+                            harness,
+                            regime,
+                            baseline_by_regime.get(&regime),
+                            &rec,
+                        )?
+                    } else {
+                        None
+                    };
+
+                    if is_final_rung {
+                        emit_record(&mut pinned_out, &mut records, rec, host_page_size)?;
+                    } else {
+                        cand_rung_records.push(rec);
+                    }
+
+                    if let Some(reason) = prune_reason {
+                        // Emit intermediate-rung guard-failed records so `fit`
+                        // captures the authentic guard rejection and trains the
+                        // surrogate away from this infeasible region.
+                        if !is_final_rung {
+                            for r in cand_rung_records.drain(..) {
+                                emit_record(&mut pinned_out, &mut records, r, host_page_size)?;
+                            }
+                        }
+                        let skipped_regimes: Vec<Regime> =
+                            FIXED_REGIMES.iter().copied().skip(reg_pos + 1).collect();
+                        trials_saved_by_pruning =
+                            trials_saved_by_pruning.saturating_add(skipped_regimes.len());
+                        pruned.push(PrunedCandidate {
+                            candidate_id: prep.spec.candidate_id.clone(),
+                            scenario: scen.name.clone(),
+                            rung,
+                            pruned_after_regime: Some(regime),
+                            reason,
+                            skipped_regimes,
+                        });
+                        guard_pruned = true;
+                        break;
+                    }
+                }
+
+                if !guard_pruned && !is_final_rung {
+                    rung_survivors.push((cand_idx, peak_p99_ratio, cand_rung_records));
+                }
+            }
+
+            if !is_final_rung {
+                // Sort survivors by provisional Peak p99 ratio (lower is better)
+                // and keep the top `ceil(survivors / eta).max(min_survivors)`.
+                rung_survivors.sort_by(|a, b| {
+                    a.1.total_cmp(&b.1).then_with(|| {
+                        prepared_candidates[a.0]
+                            .spec
+                            .candidate_id
+                            .cmp(&prepared_candidates[b.0].spec.candidate_id)
+                    })
+                });
+                let keep_count = rung_survivors
+                    .len()
+                    .div_ceil(pruning.halving_eta)
+                    .max(pruning.min_survivors)
+                    .min(rung_survivors.len());
+                let mut next_active = Vec::with_capacity(keep_count);
+                for (rank_pos, (cand_idx, ratio, prov_records)) in
+                    rung_survivors.into_iter().enumerate()
+                {
+                    if rank_pos < keep_count {
+                        next_active.push(cand_idx);
+                    } else {
+                        // Emit provisional records (Idle/Moderate/Peak without
+                        // Overload) so `fit` learns from their measured Peak
+                        // latency in the surrogate while excluding them from top-K.
+                        for r in prov_records {
+                            emit_record(&mut pinned_out, &mut records, r, host_page_size)?;
+                        }
+                        trials_saved_by_pruning =
+                            trials_saved_by_pruning.saturating_add(FIXED_REGIMES.len());
+                        pruned.push(PrunedCandidate {
+                            candidate_id: prepared_candidates[cand_idx].spec.candidate_id.clone(),
+                            scenario: scen.name.clone(),
+                            rung,
+                            pruned_after_regime: None,
+                            reason: format!(
+                                "pruned by successive halving after rung {rung} (provisional peak p99 ratio {ratio:.3}x, rank {}/{keep_count})",
+                                rank_pos + 1
+                            ),
+                            skipped_regimes: FIXED_REGIMES.to_vec(),
+                        });
+                    }
+                }
+                active_indices = next_active;
+                if active_indices.is_empty() {
+                    break;
+                }
             }
         }
     }
@@ -806,7 +1178,93 @@ pub fn run_explore<E: TrialExecutor>(
         shard_id,
         calibrated_knees,
         records,
+        pruned,
+        trials_saved_by_pruning,
     })
+}
+
+fn check_explore_early_prune_guard(
+    harness: &HarnessConfig,
+    regime: Regime,
+    baseline: Option<&TrialRecord>,
+    candidate: &TrialRecord,
+) -> Result<Option<String>, PipelineError> {
+    if !matches!(candidate.status, TrialStatus::Valid) {
+        return Ok(None);
+    }
+    let Some(base) = baseline else {
+        return Ok(None);
+    };
+    if !matches!(base.status, TrialStatus::Valid) {
+        return Ok(None);
+    }
+
+    match regime {
+        Regime::Idle => {
+            // 1. Idle CPU/request guard (§6.2).
+            let cpu_rep = evaluate_idle_cpu_guard(
+                &[CpuRequestSample {
+                    cpu_secs: base.server_cpu_secs,
+                    completed_requests: base.completed_requests,
+                }],
+                &[CpuRequestSample {
+                    cpu_secs: candidate.server_cpu_secs,
+                    completed_requests: candidate.completed_requests,
+                }],
+                harness.objective.cpu_guard_idle,
+            )?;
+            if let GuardVerdict::Fail { reason } = cpu_rep.verdict {
+                return Ok(Some(format!("pruned after Idle: {reason}")));
+            }
+            // 2. Idle low-load latency guard (§6.2 equivalence margin screen).
+            if let Some(lat_reason) =
+                check_low_load_latency_screen(harness, regime, base, candidate)
+            {
+                return Ok(Some(format!("pruned after Idle: {lat_reason}")));
+            }
+            Ok(None)
+        }
+        Regime::Moderate => {
+            if let Some(lat_reason) =
+                check_low_load_latency_screen(harness, regime, base, candidate)
+            {
+                return Ok(Some(format!("pruned after Moderate: {lat_reason}")));
+            }
+            Ok(None)
+        }
+        Regime::Peak | Regime::Overload | Regime::Knee => Ok(None),
+    }
+}
+
+fn check_low_load_latency_screen(
+    harness: &HarnessConfig,
+    regime: Regime,
+    base: &TrialRecord,
+    cand: &TrialRecord,
+) -> Option<String> {
+    let base_p50 = base.latency.p50_ns as f64;
+    let cand_p50 = cand.latency.p50_ns as f64;
+    let diff_p50 = cand_p50 - base_p50;
+    let margin_p50 = harness.objective.equivalence_margin.margin_ns(base_p50);
+    if diff_p50 > margin_p50 {
+        return Some(format!(
+            "{regime:?} p50 regressed (+{:.1}us > margin {:.1}us)",
+            diff_p50 / 1000.0,
+            margin_p50 / 1000.0
+        ));
+    }
+    let base_p99 = base.latency.p99_ns as f64;
+    let cand_p99 = cand.latency.p99_ns as f64;
+    let diff_p99 = cand_p99 - base_p99;
+    let margin_p99 = harness.objective.equivalence_margin.margin_ns(base_p99);
+    if diff_p99 > margin_p99 {
+        return Some(format!(
+            "{regime:?} p99 regressed (+{:.1}us > margin {:.1}us)",
+            diff_p99 / 1000.0,
+            margin_p99 / 1000.0
+        ));
+    }
+    None
 }
 
 fn emit_record(
@@ -1830,15 +2288,29 @@ pub struct FitOptions {
     pub out_path: Option<PathBuf>,
 }
 
-/// Execute the `fit` stage (`tune` mode only): ingest `trials-*.jsonl`,
+/// Execute the `fit` stage (`tune` mode only) with the default
+/// [`crate::pipeline::SurrogateKind::Hybrid`] mixed-space surrogate: ingest `trials-*.jsonl`,
 /// cross-check every planned shard against `plan.json` (never silently dropping
 /// missing shards), bucket by full host class `{vendor, model, vCPU, arch}`,
-/// rank candidates with §6.2 guards + minimax regret, and emit top-K candidates
-/// per class + global.
+/// rank candidates with §6.2 guards + minimax regret, compute variance-based
+/// knob importance (`fANOVA` / Sobol), propose surrogate refinements, and emit
+/// top-K candidates per class + global.
 pub fn run_fit(
     harness: &HarnessConfig,
     plan: &PlanManifest,
     opts: &FitOptions,
+) -> Result<FitResult, PipelineError> {
+    run_fit_with_surrogate(harness, plan, opts, &SurrogateConfig::default())
+}
+
+/// Execute the `fit` stage (`tune` mode only) with an explicit
+/// [`SurrogateConfig`] (selecting TPE, Gaussian Process, or Hybrid surrogate,
+/// proposal count, and deterministic seed).
+pub fn run_fit_with_surrogate(
+    harness: &HarnessConfig,
+    plan: &PlanManifest,
+    opts: &FitOptions,
+    surrogate_cfg: &SurrogateConfig,
 ) -> Result<FitResult, PipelineError> {
     harness.validate()?;
     plan.validate()?;
@@ -1924,9 +2396,17 @@ pub fn run_fit(
 
     let mut per_class = BTreeMap::new();
     let mut coverage_gaps = Vec::new();
-    // Collect cross-class scenario scores for global minimax ranking.
+    // Collect cross-class scenario scores for global minimax ranking and
+    // cross-class surrogate observations.
     let mut global_cand_scores: BTreeMap<String, Vec<CandidateScenarioScore>> = BTreeMap::new();
     let mut global_required_keys: Vec<String> = Vec::new();
+    struct GlobalObsAcc {
+        knobs: BTreeMap<String, KnobValue>,
+        losses: Vec<f64>,
+        guards_passed: bool,
+    }
+    let mut global_obs_acc: BTreeMap<String, GlobalObsAcc> = BTreeMap::new();
+    let mut all_existing_keys: BTreeSet<String> = BTreeSet::new();
 
     for (host_class, class_records) in &by_class {
         let mut shards_observed = BTreeSet::new();
@@ -1976,6 +2456,8 @@ pub fn run_fit(
 
         let mut cand_knobs_map: BTreeMap<String, BTreeMap<String, KnobValue>> = BTreeMap::new();
         let mut cand_valid_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut cand_provisional_loss: BTreeMap<String, f64> = BTreeMap::new();
+        let mut cand_observed_guards_passed: BTreeMap<String, bool> = BTreeMap::new();
         let mut evaluations = Vec::new();
 
         for (cand_id, cand_recs) in &cand_by_id {
@@ -2000,12 +2482,15 @@ pub fn run_fit(
             }
 
             let mut scen_scores = Vec::new();
+            let mut prov_ratios = Vec::new();
+            let mut all_observed_guards_ok = true;
+            let mut any_scenario_evaluated = false;
             for scen in &plan.scenarios {
                 let is_lan = scenario_lan_map
                     .get(scen.as_str())
                     .copied()
                     .unwrap_or(false);
-                if let Some(score) = evaluate_explore_candidate_scenario(
+                if let Some(eval) = evaluate_explore_candidate_scenario(
                     harness,
                     scen,
                     is_lan,
@@ -2013,15 +2498,30 @@ pub fn run_fit(
                     &baseline_by_srs,
                     &by_srs,
                 )? {
+                    any_scenario_evaluated = true;
+                    if !eval.observed_guards_passed {
+                        all_observed_guards_ok = false;
+                    }
+                    if eval.has_real_peak && eval.score.baseline_peak_p99_ns > 0.0 {
+                        prov_ratios.push(eval.score.peak_p99_ns / eval.score.baseline_peak_p99_ns);
+                    }
                     global_cand_scores.entry(cand_id.clone()).or_default().push(
                         CandidateScenarioScore {
                             scenario: format!("{host_class}::{scen}"),
-                            ..score.clone()
+                            ..eval.score.clone()
                         },
                     );
-                    scen_scores.push(score);
+                    scen_scores.push(eval.score);
                 }
             }
+            let has_provisional = !prov_ratios.is_empty();
+            if has_provisional {
+                cand_provisional_loss.insert(cand_id.clone(), mean_f64(prov_ratios.into_iter()));
+            }
+            cand_observed_guards_passed.insert(
+                cand_id.clone(),
+                any_scenario_evaluated && all_observed_guards_ok && has_provisional,
+            );
             evaluations.push(CandidateEvaluation {
                 candidate_id: cand_id.clone(),
                 scenarios: scen_scores,
@@ -2038,6 +2538,83 @@ pub fn run_fit(
             0.0,
             harness.objective.aggregate,
         )?;
+
+        // Build per-class surrogate observations:
+        // - Full-regime eligible candidates use their exact mean loss with `guards_passed = true`.
+        // - Candidates ineligible for top-K solely because a final rung (e.g. `Overload`) was
+        //   unmeasured (such as guard-passing successive-halving runner-ups) keep their observed
+        //   loss with `guards_passed = true` so the surrogate does not inflate them to the
+        //   infeasibility penalty floor.
+        // - Candidates with an actual observed guard failure (or no finite Peak measurement)
+        //   receive `guards_passed = false` so the surrogate steers away from infeasible regions.
+        let mut class_observations: Vec<SurrogateObservation> = Vec::new();
+        let mut class_existing_keys: BTreeSet<String> = BTreeSet::new();
+
+        for r in &ranking.ranked {
+            if let Some(knobs) = cand_knobs_map.get(&r.candidate_id) {
+                let key = canonical_knobs_key(knobs);
+                class_existing_keys.insert(key.clone());
+                all_existing_keys.insert(key);
+                class_observations.push(SurrogateObservation {
+                    knobs: knobs.clone(),
+                    loss: r.mean_loss,
+                    guards_passed: true,
+                });
+                let entry = global_obs_acc
+                    .entry(r.candidate_id.clone())
+                    .or_insert_with(|| GlobalObsAcc {
+                        knobs: knobs.clone(),
+                        losses: Vec::new(),
+                        guards_passed: true,
+                    });
+                entry.losses.push(r.mean_loss);
+            }
+        }
+        for inel in &ranking.ineligible {
+            if let Some(knobs) = cand_knobs_map.get(&inel.candidate_id) {
+                let key = canonical_knobs_key(knobs);
+                class_existing_keys.insert(key.clone());
+                all_existing_keys.insert(key);
+                let prov_loss = cand_provisional_loss
+                    .get(&inel.candidate_id)
+                    .copied()
+                    .unwrap_or(f64::INFINITY);
+                let obs_guards_passed = cand_observed_guards_passed
+                    .get(&inel.candidate_id)
+                    .copied()
+                    .unwrap_or(false)
+                    && prov_loss.is_finite();
+                class_observations.push(SurrogateObservation {
+                    knobs: knobs.clone(),
+                    loss: prov_loss,
+                    guards_passed: obs_guards_passed,
+                });
+                let entry = global_obs_acc
+                    .entry(inel.candidate_id.clone())
+                    .or_insert_with(|| GlobalObsAcc {
+                        knobs: knobs.clone(),
+                        losses: Vec::new(),
+                        guards_passed: obs_guards_passed,
+                    });
+                if !obs_guards_passed {
+                    entry.guards_passed = false;
+                }
+                if prov_loss.is_finite() {
+                    entry.losses.push(prov_loss);
+                }
+            }
+        }
+
+        let class_surrogate =
+            FittedSurrogate::fit(&harness.space, &class_observations, surrogate_cfg);
+        let class_knob_importance = class_surrogate.knob_importance(&class_observations);
+        let class_seed = surrogate_cfg.seed ^ stable_fnv1a64(host_class.as_bytes());
+        let class_proposals = class_surrogate.propose_candidates(
+            surrogate_cfg.num_proposals,
+            class_seed,
+            &class_existing_keys,
+            "surr",
+        );
 
         let class_top_k: Vec<CandidateFitScore> = ranking
             .ranked
@@ -2088,6 +2665,8 @@ pub fn run_fit(
                 discarded_trials,
                 top_k: class_top_k,
                 rejected,
+                knob_importance: class_knob_importance,
+                surrogate_proposals: class_proposals,
             },
         );
     }
@@ -2146,6 +2725,34 @@ pub fn run_fit(
         }
     }
 
+    // Fit global cross-class surrogate for global sensitivity attribution and
+    // cross-class proposal generation.
+    let global_observations: Vec<SurrogateObservation> = global_obs_acc
+        .into_values()
+        .map(|acc| {
+            let loss = if acc.losses.is_empty() {
+                f64::INFINITY
+            } else {
+                mean_f64(acc.losses.into_iter())
+            };
+            SurrogateObservation {
+                knobs: acc.knobs,
+                loss,
+                guards_passed: acc.guards_passed,
+            }
+        })
+        .collect();
+    let global_surrogate =
+        FittedSurrogate::fit(&harness.space, &global_observations, surrogate_cfg);
+    let global_knob_importance: Vec<KnobImportance> =
+        global_surrogate.knob_importance(&global_observations);
+    let surrogate_global_proposals = global_surrogate.propose_candidates(
+        surrogate_cfg.num_proposals,
+        surrogate_cfg.seed,
+        &all_existing_keys,
+        "surr-global",
+    );
+
     let result = FitResult {
         schema_version: PIPELINE_SCHEMA_VERSION,
         run_id: plan.run_id.clone(),
@@ -2157,11 +2764,29 @@ pub fn run_fit(
         total_discarded_trials,
         per_class,
         global_top_k,
+        surrogate_model: surrogate_cfg.kind,
+        knob_importance: global_knob_importance,
+        surrogate_global_proposals,
     };
     if let Some(ref out) = opts.out_path {
         result.write_to_file(out)?;
     }
     Ok(result)
+}
+
+fn stable_fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+struct ExploreScenarioEval {
+    score: CandidateScenarioScore,
+    has_real_peak: bool,
+    observed_guards_passed: bool,
 }
 
 fn evaluate_explore_candidate_scenario(
@@ -2171,7 +2796,7 @@ fn evaluate_explore_candidate_scenario(
     cand_shards: &BTreeSet<&str>,
     baseline_by_srs: &BTreeMap<(&str, Regime, &str), Vec<&TrialRecord>>,
     cand_by_srs: &BTreeMap<(&str, Regime, &str), Vec<&TrialRecord>>,
-) -> Result<Option<CandidateScenarioScore>, PipelineError> {
+) -> Result<Option<ExploreScenarioEval>, PipelineError> {
     // Compare peak p99 strictly against baselines from the candidate's own shard(s).
     let mut peak_matched: Vec<(f64, f64)> = Vec::new();
     for &shard in cand_shards {
@@ -2186,10 +2811,17 @@ fn evaluate_explore_candidate_scenario(
             }
         }
     }
-    if peak_matched.is_empty() {
+    let has_any_low_load = cand_shards.iter().any(|&shard| {
+        cand_by_srs.contains_key(&(scenario, Regime::Idle, shard))
+            || cand_by_srs.contains_key(&(scenario, Regime::Moderate, shard))
+    });
+    if peak_matched.is_empty() && !has_any_low_load {
         return Ok(None);
     }
-    let (baseline_peak_p99_ns, peak_p99_ns) = if peak_matched.len() == 1 {
+    let has_real_peak = !peak_matched.is_empty();
+    let (baseline_peak_p99_ns, peak_p99_ns) = if !has_real_peak {
+        (1.0, 1.0)
+    } else if peak_matched.len() == 1 {
         peak_matched[0]
     } else {
         let base_ref = mean_f64(peak_matched.iter().map(|(b, _)| *b));
@@ -2198,6 +2830,7 @@ fn evaluate_explore_candidate_scenario(
     };
 
     let mut failures = Vec::new();
+    let mut observed_guard_failed = false;
 
     // 0. Require at least one shard with matched (baseline, candidate) observations
     //    across ALL 4 fixed regimes so an interrupted/peak-only explore run can
@@ -2259,6 +2892,7 @@ fn evaluate_explore_candidate_scenario(
             let diff_p50 = mean_f64(p50_diffs.into_iter());
             let margin_p50 = mean_f64(p50_margins.into_iter());
             if diff_p50 > margin_p50 {
+                observed_guard_failed = true;
                 failures.push(format!(
                     "{regime:?} p50 regressed (+{:.1}us > margin {:.1}us)",
                     diff_p50 / 1000.0,
@@ -2268,6 +2902,7 @@ fn evaluate_explore_candidate_scenario(
             let diff_p99 = mean_f64(p99_diffs.into_iter());
             let margin_p99 = mean_f64(p99_margins.into_iter());
             if diff_p99 > margin_p99 {
+                observed_guard_failed = true;
                 failures.push(format!(
                     "{regime:?} p99 regressed (+{:.1}us > margin {:.1}us)",
                     diff_p99 / 1000.0,
@@ -2305,6 +2940,7 @@ fn evaluate_explore_candidate_scenario(
             match cpu_rep.verdict {
                 GuardVerdict::Pass => {}
                 GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                    observed_guard_failed = true;
                     failures.push(reason);
                 }
             }
@@ -2345,6 +2981,7 @@ fn evaluate_explore_candidate_scenario(
                 match nh.verdict {
                     GuardVerdict::Pass => {}
                     GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                        observed_guard_failed = true;
                         failures.push(format!("{regime:?} net health: {reason}"));
                     }
                 }
@@ -2370,20 +3007,31 @@ fn evaluate_explore_candidate_scenario(
             match ov.verdict {
                 GuardVerdict::Pass => {}
                 GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+                    observed_guard_failed = true;
                     failures.push(reason);
                 }
             }
         }
     }
 
-    Ok(Some(CandidateScenarioScore {
-        scenario: scenario.to_owned(),
-        guards_passed: failures.is_empty(),
-        failure_reasons: failures,
-        peak_p99_ns,
-        baseline_peak_p99_ns,
-        knee_rps: None,
-        baseline_knee_rps: None,
+    if !has_real_peak && failures.is_empty() {
+        failures.push(format!(
+            "missing valid Peak trial in scenario `{scenario}` (pruned or discarded)"
+        ));
+    }
+
+    Ok(Some(ExploreScenarioEval {
+        score: CandidateScenarioScore {
+            scenario: scenario.to_owned(),
+            guards_passed: has_real_peak && failures.is_empty(),
+            failure_reasons: failures,
+            peak_p99_ns,
+            baseline_peak_p99_ns,
+            knee_rps: None,
+            baseline_knee_rps: None,
+        },
+        has_real_peak,
+        observed_guards_passed: !observed_guard_failed,
     }))
 }
 

@@ -333,6 +333,8 @@ pub fn compute_knob_effects(report: &EmitReport, fit: Option<&FitResult>) -> Vec
     // Map knob -> per-class effect magnitude.
     let mut knob_class_effects: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
     let mut all_classes: BTreeMap<String, &HostFingerprint> = BTreeMap::new();
+    let mut classes_with_variance_importance: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
 
     for (cls_id, cls) in &report.per_class {
         all_classes.insert(cls_id.clone(), &cls.host_fingerprint);
@@ -344,6 +346,28 @@ pub fn compute_knob_effects(report: &EmitReport, fit: Option<&FitResult>) -> Vec
                 .entry(cls_id.clone())
                 .or_insert(&cls_fit.host_fingerprint);
 
+            // Prefer variance-based fANOVA / Sobol knob importance attribution
+            // computed during `fit` (P4.1), ignoring negligible noise dimensions
+            // (< 1% variance share) so single-class scope notes stay accurate.
+            if !cls_fit.knob_importance.is_empty() {
+                let mut any_significant = false;
+                for imp in &cls_fit.knob_importance {
+                    if imp.variance_fraction.is_finite() && imp.variance_fraction >= 0.01 {
+                        knob_class_effects
+                            .entry(imp.knob.clone())
+                            .or_default()
+                            .insert(cls_id.clone(), imp.variance_fraction);
+                        any_significant = true;
+                    }
+                }
+                if any_significant {
+                    classes_with_variance_importance.insert(cls_id.clone());
+                    continue;
+                }
+            }
+
+            // Fallback for older `fit.json` files without `knob_importance`:
+            // marginal loss spread across retained `top_k` candidates.
             let mut knob_val_losses: BTreeMap<&str, BTreeMap<String, Vec<f64>>> = BTreeMap::new();
             for cand in &cls_fit.top_k {
                 if !cand.mean_loss.is_finite() {
@@ -381,9 +405,12 @@ pub fn compute_knob_effects(report: &EmitReport, fit: Option<&FitResult>) -> Vec
         }
     }
 
-    // Augment with adopted knobs from `report.per_class` so confirmed winners
-    // appear even when `fit` is absent or all `top_k` candidates converged.
+    // Augment with adopted knobs from `report.per_class` for classes that do
+    // not already carry variance-based sensitivity attribution from `fit`.
     for (cls_id, cls) in &report.per_class {
+        if classes_with_variance_importance.contains(cls_id) {
+            continue;
+        }
         if cls.verdict != ClassVerdict::Adopt || cls.selected_knobs.is_empty() {
             continue;
         }
@@ -645,6 +672,59 @@ pub fn render_report_summary_md(report: &EmitReport, opts: &ReportSummaryOptions
             })
             .collect();
         let _ = writeln!(out, "**Top knob effects:** {}\n", parts.join(" · "));
+    }
+
+    // Variance-based knob sensitivity detail table (P4.1, §9.6).
+    if let Some(fit_res) = opts.fit {
+        let mut rows: Vec<(String, &crate::pipeline::KnobImportance)> = Vec::new();
+        for (cls_id, cls_fit) in &fit_res.per_class {
+            for imp in &cls_fit.knob_importance {
+                if imp.variance_fraction.is_finite() && imp.variance_fraction >= 0.005 {
+                    rows.push((cls_id.clone(), imp));
+                }
+            }
+        }
+        if rows.is_empty() {
+            for imp in &fit_res.knob_importance {
+                if imp.variance_fraction.is_finite() && imp.variance_fraction >= 0.005 {
+                    rows.push(("global".to_owned(), imp));
+                }
+            }
+        }
+        if !rows.is_empty() {
+            let _ = writeln!(
+                out,
+                "<details><summary>Knob sensitivity (variance importance · {})</summary>\n",
+                escape_html_text(&fit_res.surrogate_model.to_string())
+            );
+            let _ = writeln!(
+                out,
+                "| Scope | Knob | Variance share | Marginal span | Best value |"
+            );
+            let _ = writeln!(out, "|---|---|---:|---:|---|");
+            for (scope, imp) in rows.into_iter().take(24) {
+                let best_cell = imp
+                    .best_value
+                    .as_ref()
+                    .map(|v| format_table_code_span(&format_knob_value(v)))
+                    .unwrap_or_else(|| "—".to_owned());
+                let span_cell = if imp.effect_span.is_finite() {
+                    format!("{:.3}", imp.effect_span.max(0.0))
+                } else {
+                    "—".to_owned()
+                };
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {:.1}% | {} | {} |",
+                    format_table_code_span(&scope),
+                    format_table_code_span(&imp.knob),
+                    imp.variance_fraction.clamp(0.0, 1.0) * 100.0,
+                    span_cell,
+                    best_cell
+                );
+            }
+            let _ = writeln!(out, "\n</details>\n");
+        }
     }
 
     // Rejected knobs / failed candidates (§9.6).

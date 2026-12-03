@@ -4108,6 +4108,8 @@ fn authorize_synthetic_candidates(
                 discarded_trials: 0,
                 top_k: Vec::new(),
                 rejected: Vec::new(),
+                knob_importance: Vec::new(),
+                surrogate_proposals: Vec::new(),
             });
         if !cls
             .top_k
@@ -4135,6 +4137,9 @@ fn authorize_synthetic_candidates(
         total_discarded_trials: 0,
         per_class,
         global_top_k,
+        surrogate_model: cargo_tokio_tune::pipeline::SurrogateKind::default(),
+        knob_importance: Vec::new(),
+        surrogate_global_proposals: Vec::new(),
     };
     fit.write_to_file(fit_path).unwrap();
 }

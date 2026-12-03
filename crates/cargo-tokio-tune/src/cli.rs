@@ -37,10 +37,11 @@ use crate::pipeline::{
     ConfirmOptions, DEFAULT_CONFIRM_REPLICATES, DEFAULT_MIN_SHARDS_PER_CLASS, DEFAULT_TOP_K,
     EmitOptions, EmitReport, ExploreOptions, FitOptions, FitResult, GhaMatrix, GhaRunner,
     GhaRunnerMetadata, LocalNetnsExecutor, PipelineError, PipelineMode, PlanManifest, PlanOptions,
-    ReportSummaryOptions, ShardSummaryOptions, build_plan, format_pr_ref, normalize_runner_arch,
+    ReportSummaryOptions, ShardSummaryOptions, SuccessiveHalvingConfig, SurrogateConfig,
+    SurrogateKind, build_plan, build_plan_with_surrogate, format_pr_ref, normalize_runner_arch,
     render_missing_shard_summary_md, render_report_summary_md, render_shard_summary_md,
-    run_confirm, run_emit, run_explore, run_fit, validate_safe_identifier,
-    validate_shard_output_path, write_regular_file_nofollow,
+    run_confirm, run_emit, run_explore_with_pruning, run_fit_with_surrogate,
+    validate_safe_identifier, validate_shard_output_path, write_regular_file_nofollow,
 };
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
 use crate::stats::{
@@ -593,6 +594,11 @@ pub struct PlanArgs {
     #[arg(long, default_value_t = DEFAULT_CONFIRM_REPLICATES)]
     pub confirm_replicates: usize,
 
+    /// Optional prior `fit.json` (`tune` mode only) whose validated surrogate
+    /// proposals seed the next explore round before supplementing with Sobol points.
+    #[arg(long)]
+    pub from_fit: Option<PathBuf>,
+
     /// Path to write `plan.json` manifest (default `"plan.json"`).
     #[arg(short, long, default_value = "plan.json")]
     pub out: PathBuf,
@@ -706,6 +712,20 @@ pub struct ExploreArgs {
     #[arg(short, long)]
     pub out: Option<PathBuf>,
 
+    /// Prune candidates early within each scenario when `Idle` fails the idle
+    /// CPU guard or `Idle`/`Moderate` violates the low-load equivalence margin.
+    #[arg(long)]
+    pub early_prune: bool,
+
+    /// Number of successive-halving fidelity rungs (`1` = single full-duration
+    /// pass; `>= 2` = multi-rung halving promoting top `1/eta` by provisional Peak p99).
+    #[arg(long, default_value_t = 1)]
+    pub halving_rungs: usize,
+
+    /// Successive-halving reduction factor `eta` (`>= 2` when `--halving-rungs >= 2`).
+    #[arg(long, default_value_t = 2)]
+    pub halving_eta: usize,
+
     /// Shared trial timing, netns execution, and dry-run arguments.
     #[command(flatten)]
     pub netns: NetnsStageArgs,
@@ -737,6 +757,14 @@ pub struct FitArgs {
     /// Hard-fail if any planned explore shard is missing.
     #[arg(long)]
     pub strict_shards: bool,
+
+    /// Mixed-space surrogate model family (`hybrid`, `tpe`, or `gp`).
+    #[arg(long, default_value = "hybrid")]
+    pub surrogate: SurrogateKind,
+
+    /// Number of surrogate-guided candidate refinements to propose per class / globally.
+    #[arg(long, default_value_t = 4)]
+    pub surrogate_proposals: usize,
 
     /// Path to write `fit.json` (default `"fit.json"`).
     #[arg(short, long, default_value = "fit.json")]
@@ -1857,7 +1885,13 @@ fn run_plan_cmd<W: Write>(args: PlanArgs, stdout: &mut W) -> Result<(), CliError
         top_k: args.top_k,
         confirm_replicates: args.confirm_replicates,
     };
-    let manifest = build_plan(&harness, &opts)?;
+    let manifest = match args.from_fit.as_deref() {
+        Some(fit_path) => {
+            let prior_fit = FitResult::from_file(fit_path)?;
+            build_plan_with_surrogate(&harness, &opts, &prior_fit)?
+        }
+        None => build_plan(&harness, &opts)?,
+    };
     manifest.write_to_file(&args.out)?;
     if args.gha_output {
         let matrix_json = serde_json::to_string(&manifest.matrix)?;
@@ -2019,6 +2053,15 @@ fn run_explore_cmd<W1: Write, W2: Write>(
         Some(&out_path),
     )?;
 
+    let pruning = SuccessiveHalvingConfig {
+        early_prune_guards: args.early_prune || args.halving_rungs >= 2,
+        halving_rungs: args.halving_rungs,
+        halving_eta: args.halving_eta,
+        min_survivors: 1,
+        min_rung_duration: Duration::from_secs(1),
+    };
+    pruning.validate()?;
+
     if args.netns.dry_run {
         let summary = serde_json::json!({
             "dry_run": true,
@@ -2028,6 +2071,9 @@ fn run_explore_cmd<W1: Write, W2: Write>(
             "runner_arch": runner_arch,
             "scenarios": harness.scenario_names(),
             "candidates": assignment.candidates.iter().map(|c| c.candidate_id.as_str()).collect::<Vec<_>>(),
+            "early_prune": pruning.early_prune_guards,
+            "halving_rungs": pruning.halving_rungs,
+            "halving_eta": pruning.halving_eta,
             "out": out_path.display().to_string(),
         });
         writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
@@ -2051,7 +2097,7 @@ fn run_explore_cmd<W1: Write, W2: Write>(
         args.netns,
         contamination,
         stderr,
-        |executor| run_explore(&harness, &plan, &opts, executor),
+        |executor| run_explore_with_pruning(&harness, &plan, &opts, &pruning, executor),
     )?;
     let summary = serde_json::json!({
         "stage": "explore",
@@ -2060,6 +2106,8 @@ fn run_explore_cmd<W1: Write, W2: Write>(
         "host_class": outcome.host_class,
         "out": out_path.display().to_string(),
         "records_written": outcome.records.len(),
+        "pruned_candidates": outcome.pruned.len(),
+        "trials_saved_by_pruning": outcome.trials_saved_by_pruning,
         "calibrated_knees": outcome.calibrated_knees,
     });
     writeln!(stdout, "{}", serde_json::to_string_pretty(&summary)?)?;
@@ -2080,7 +2128,13 @@ fn run_fit_cmd<W1: Write, W2: Write>(
         strict_shards: args.strict_shards,
         out_path: Some(args.out.clone()),
     };
-    let fit = run_fit(&harness, &plan, &opts)?;
+    let surrogate_cfg = SurrogateConfig {
+        kind: args.surrogate,
+        num_proposals: args.surrogate_proposals,
+        seed: plan.seed ^ 0x51A7_9EED_0000_0001,
+        ..SurrogateConfig::default()
+    };
+    let fit = run_fit_with_surrogate(&harness, &plan, &opts, &surrogate_cfg)?;
     for missing in &fit.missing_shards {
         writeln!(
             stderr,

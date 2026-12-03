@@ -23,8 +23,8 @@
 | **Phase 0 – Core** | Workspace, schema v2, host detect, Tokio builder, `#[tokio_tune::main]` | 0 / 5 | 🔄 PRs #4–#8 ready |
 | **Phase 1 – Adapters + sysctl** | quinn/tonic/hyper adapters, derived/baseline sysctl emitter, coherence checks | 0 / 3 | 🔄 PRs #9–#11 ready |
 | **Phase 2 – Local harness** | Probe, open-loop loadgen, stats/TOST, 3-netns `LocalNetns` runner | 0 / 4 | 🔄 PRs #12–#15 ready |
-| **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | 🔄 PR #16 ready; `P3.2` in progress |
-| **Phase 4 – Smarter search** | Surrogate model + successive halving, sensitivity, searched sysctls, per-class `when` | 0 / 2 | ⬜ Planned |
+| **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | 🔄 PRs #16–#17 ready |
+| **Phase 4 – Smarter search** | Surrogate model + successive halving, sensitivity, searched sysctls, per-class `when` | 0 / 2 | 🔄 `P4.1` in progress |
 | **Phase 5 – Lightsail tier** | `LightsailProvider`, OIDC/IAM/budget caps, drift/credit guards, janitor, calibration | 0 / 3 | ⬜ Planned |
 | **Phase 6 – Prod-shaped** | Self-hosted/EC2 providers, separate default-branch workflow, topology & REUSEPORT | 0 / 2 | ⬜ Planned |
 
@@ -263,7 +263,7 @@ Every implementation PR should satisfy the following before merge:
 
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
-| **P4.1** | Surrogate model (TPE/GP), successive halving, and sensitivity analysis | `*/surrogate-sensitivity` | P3.1 | ⬜ Planned | — |
+| **P4.1** | Surrogate model (TPE/GP), successive halving, and sensitivity analysis | `antigravity/surrogate-sensitivity` | P3.1 | 🔄 In Progress | [#18](https://github.com/vicaya/tokio-tune/pull/18) |
 | **P4.2** | Searched kernel sysctls and full-class `[[...when]]` override emission | `*/searched-sysctls-when` | P4.1 | ⬜ Planned | — |
 
 #### P4.1 — Surrogate model, successive halving, and sensitivity analysis (`cargo-tokio-tune`)

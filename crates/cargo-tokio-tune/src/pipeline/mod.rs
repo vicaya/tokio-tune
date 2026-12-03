@@ -22,6 +22,7 @@
 pub mod sobol;
 pub mod stages;
 pub mod summary;
+pub mod surrogate;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -55,15 +56,22 @@ pub use sobol::{
 };
 pub use stages::{
     CommittedSearchedSysctls, ConfirmOptions, ConfirmOutcome, EmitOptions, EmitOutcome,
-    ExploreOptions, ExploreOutcome, FitOptions, PlanOptions, baseline_defaults_profile,
-    baseline_defaults_profile_for_host, build_plan, default_base_profile_for_harness,
+    ExploreOptions, ExploreOutcome, FitOptions, PlanOptions, PrunedCandidate,
+    SuccessiveHalvingConfig, baseline_defaults_profile, baseline_defaults_profile_for_host,
+    build_plan, build_plan_with_surrogate, default_base_profile_for_harness,
     derive_trial_sysctls_for_profile, load_committed_searched_sysctls, render_emit_report_md,
-    run_confirm, run_emit, run_explore, run_fit, validate_shard_output_path,
+    run_confirm, run_emit, run_explore, run_explore_with_pruning, run_fit, run_fit_with_surrogate,
+    validate_shard_output_path,
 };
 pub use summary::{
     KnobEffect, ReportSummaryOptions, ShardSummaryOptions, compute_knob_effects, escape_html_text,
     format_pr_ref, render_missing_shard_summary_md, render_report_summary_md,
     render_shard_summary_md, sanitize_https_url, sanitize_md_cell, sanitize_md_inline,
+};
+pub use surrogate::{
+    FittedSurrogate, KnobImportance, SpaceCodec, SurrogateConfig, SurrogateKind,
+    SurrogateObservation, SurrogateProposal, SurrogateSearchSummary, canonical_knobs_key,
+    compute_knob_importance, run_surrogate_search_loop, validate_knobs_in_space,
 };
 
 /// Schema version stamped on `plan.json`, `fit.json`, and `emit-report.json`.
@@ -680,6 +688,13 @@ pub struct ClassFitSummary {
     /// Candidates rejected during `fit` with explicit reasons.
     #[serde(default)]
     pub rejected: Vec<RejectedCandidateSummary>,
+    /// Variance-based (fANOVA / Sobol) knob importance attribution for this class.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knob_importance: Vec<KnobImportance>,
+    /// Novel candidate refinements proposed by the fitted surrogate model
+    /// (strictly bounded within `[space.*]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surrogate_proposals: Vec<SurrogateProposal>,
 }
 
 /// Complete `fit.json` artifact emitted by `cargo tokio-tune fit` (`tune` mode only).
@@ -706,6 +721,15 @@ pub struct FitResult {
     /// Global top-K candidates ranked across all observed classes + scenarios
     /// (used as fallback if a confirm shard lands on a previously unseen class).
     pub global_top_k: Vec<CandidateSpec>,
+    /// Surrogate modeling strategy used during `fit`.
+    #[serde(default)]
+    pub surrogate_model: SurrogateKind,
+    /// Global variance-based knob importance attribution across observed classes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knob_importance: Vec<KnobImportance>,
+    /// Global surrogate-proposed candidate refinements across observed classes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surrogate_global_proposals: Vec<SurrogateProposal>,
 }
 
 impl FitResult {
@@ -1534,6 +1558,9 @@ mod tests {
             total_discarded_trials: 0,
             per_class: BTreeMap::new(),
             global_top_k: Vec::new(),
+            surrogate_model: SurrogateKind::default(),
+            knob_importance: Vec::new(),
+            surrogate_global_proposals: Vec::new(),
         };
         let bad_fit_path = dir.join("bad-fit-ver.json");
         bad_fit.write_to_file(&bad_fit_path).unwrap();
