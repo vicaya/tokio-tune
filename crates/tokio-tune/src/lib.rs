@@ -1,6 +1,24 @@
 #![forbid(unsafe_code)]
 #![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", env!("CARGO_PKG_README")))]
 
+pub mod error;
+pub mod expr;
+pub mod loader;
+pub mod schema;
+pub mod units;
+
+pub use error::Error;
+pub use expr::{AutoOr, Bounds, ByteExpr, CountExpr, EvalContext, EvaluatedValue};
+pub use loader::{ENV_PROFILE_PATH, ProfileSource};
+pub use schema::{
+    AckFrequencyConfig, AckFrequencySetting, CongestionControl, H2Config, H2Override, HostMatch,
+    Http1Config, Http1Override, MAX_H2_MAX_FRAME_SIZE, MAX_QUIC_INITIAL_MTU, MIN_H2_MAX_FRAME_SIZE,
+    MIN_HTTP1_MAX_BUF_SIZE, MIN_QUIC_INITIAL_MTU, Meta, NetworkEnvelope, Profile, QuinnConfig,
+    QuinnOverride, RuntimeConfig, RuntimeFlavor, RuntimeOverride, SUPPORTED_SCHEMA_VERSION,
+    SocketConfig, SocketOverride, ValidatedOn, ValidatedPath,
+};
+pub use units::{Bandwidth, ByteSize, DurationSpec, MAX_BDP_BYTES, MIN_BDP_BYTES, Percent};
+
 #[cfg(test)]
 mod tests {
     #[test]

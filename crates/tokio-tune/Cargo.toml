@@ -9,6 +9,11 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+regex.workspace = true
+semver.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true
