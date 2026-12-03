@@ -18,6 +18,10 @@ use tokio_tune::{
 use crate::harness_config::{
     ConfigError, CpuAllocation, HarnessConfig, ReadyProbe, ScenarioConfig, default_scenarios,
 };
+use crate::lightsail::{
+    AwsCliLightsailClient, DEFAULT_CRON_DELAY_MARGIN, DEFAULT_EGRESS_OVERAGE_USD_PER_GB,
+    LightsailPlanOptions, MIN_JANITOR_SWEEP_INTERVAL, StaticBundleCatalogApi, build_lightsail_plan,
+};
 #[cfg(unix)]
 use crate::netns_runner::fetch_probe_snapshot_unix;
 use crate::netns_runner::{
@@ -163,6 +167,11 @@ pub enum Command {
     /// from a per-shard JSONL file (`--shard`) or a full `emit-report.json`
     /// (`--report`).
     Summary(SummaryArgs),
+    /// Estimate matrix-wide AWS Lightsail spend using live `GetBundles` pricing,
+    /// enforce `budget_usd`, compute per-job cost & egress allocations, and render
+    /// the approval summary (`docs/design.md` §10.5, §10.7).
+    #[command(name = "lightsail-plan")]
+    LightsailPlan(LightsailPlanArgs),
     /// Internal readiness probe helper invoked inside `netns: server`.
     #[command(name = "internal-probe-ready", hide = true)]
     InternalProbeReady(InternalProbeReadyArgs),
@@ -937,6 +946,58 @@ pub struct SummaryArgs {
     pub out: Option<PathBuf>,
 }
 
+/// Arguments for `cargo tokio-tune lightsail-plan` (`docs/design.md` §10.5, §10.7).
+#[derive(Debug, Args)]
+pub struct LightsailPlanArgs {
+    /// Path to `tokio-tune.toml` harness configuration containing `[lightsail]`.
+    #[arg(short, long)]
+    pub config: PathBuf,
+
+    /// Unique tuning run identifier.
+    #[arg(long)]
+    pub run_id: String,
+
+    /// Estimated active confirmation run duration per topology in seconds (default `5400`).
+    #[arg(long, default_value_t = 5400)]
+    pub duration_secs: u64,
+
+    /// Janitor sweep interval budgeted into orphan exposure in seconds (must be `>= 3600`).
+    #[arg(long, default_value_t = MIN_JANITOR_SWEEP_INTERVAL.as_secs())]
+    pub janitor_interval_secs: u64,
+
+    /// Extra cron delay / missed-sweep margin budgeted into orphan exposure in seconds.
+    #[arg(long, default_value_t = DEFAULT_CRON_DELAY_MARGIN.as_secs())]
+    pub cron_delay_margin_secs: u64,
+
+    /// Egress overage rate beyond prorated bundle transfer allowance (USD/GB).
+    #[arg(long, default_value_t = DEFAULT_EGRESS_OVERAGE_USD_PER_GB)]
+    pub egress_overage_usd_per_gb: f64,
+
+    /// Optional static JSON `get-bundles` fixture path for offline/test planning
+    /// (live `aws lightsail get-bundles` is queried when omitted).
+    #[arg(long)]
+    pub bundles_json: Option<PathBuf>,
+
+    /// Path to write `lightsail-plan.json` (default `"lightsail-plan.json"`).
+    #[arg(short, long, default_value = "lightsail-plan.json")]
+    pub out: PathBuf,
+
+    /// Optional path to write the approval summary Markdown (e.g. `$GITHUB_STEP_SUMMARY`).
+    #[arg(long)]
+    pub summary_out: Option<PathBuf>,
+
+    /// Print GitHub Actions `GITHUB_OUTPUT` key=value pairs (`within_budget`,
+    /// `total_estimated_usd`, `matrix`) to stdout.
+    #[arg(long)]
+    pub gha_output: bool,
+
+    /// Exit 0 with `within_budget=false` instead of returning an error when
+    /// estimated spend exceeds `lightsail.budget_usd` (so CI can skip Lightsail
+    /// while still completing the free-tier emit job, §10.7).
+    #[arg(long)]
+    pub skip_over_budget: bool,
+}
+
 /// Hidden helper arguments for `cargo-tokio-tune internal-probe-ready`.
 #[derive(Debug, Args)]
 pub struct InternalProbeReadyArgs {
@@ -1093,6 +1154,7 @@ where
         Command::Confirm(args) => run_confirm_cmd(args, stdout, stderr),
         Command::Emit(args) => run_emit_cmd(args, stdout, stderr),
         Command::Summary(args) => run_summary_cmd(args, stdout),
+        Command::LightsailPlan(args) => run_lightsail_plan_cmd(args, stdout, stderr),
         Command::InternalProbeReady(args) => run_internal_probe_ready(args),
         Command::InternalProbeSnapshot(args) => run_internal_probe_snapshot(args, stdout),
         Command::InternalProbeSocketCleanup(args) => {
@@ -2458,6 +2520,70 @@ fn emit_summary_output<W: Write>(
         write_regular_file_nofollow(path, markdown.as_bytes())?;
     } else {
         write!(stdout, "{markdown}")?;
+    }
+    Ok(())
+}
+
+fn run_lightsail_plan_cmd<W1: Write, W2: Write>(
+    args: LightsailPlanArgs,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<(), CliError> {
+    let harness = HarnessConfig::from_file(&args.config)?;
+    let ls_cfg = harness.lightsail.as_ref().ok_or_else(|| {
+        CliError::Provider(ProviderError::InvalidInput {
+            field: "lightsail".to_owned(),
+            reason: "harness config is missing `[lightsail]` section".to_owned(),
+        })
+    })?;
+    let opts = LightsailPlanOptions {
+        run_id: args.run_id,
+        run_duration: Duration::from_secs(args.duration_secs),
+        janitor_sweep_interval: Duration::from_secs(args.janitor_interval_secs),
+        cron_delay_margin: Duration::from_secs(args.cron_delay_margin_secs),
+        egress_overage_usd_per_gb: args.egress_overage_usd_per_gb,
+        verify_regions: true,
+    };
+
+    let plan = if let Some(ref catalog_path) = args.bundles_json {
+        let mut regions = Vec::new();
+        for topo in &ls_cfg.topologies {
+            regions.push(topo.server.region.clone());
+            for c in &topo.clients {
+                regions.push(c.region.clone());
+            }
+        }
+        let api = StaticBundleCatalogApi::from_json_file(catalog_path, &regions)?;
+        build_lightsail_plan(&api, ls_cfg, &opts)?
+    } else {
+        let api = AwsCliLightsailClient::new();
+        build_lightsail_plan(&api, ls_cfg, &opts)?
+    };
+
+    plan.write_to_file(&args.out)?;
+    if let Some(ref summary_path) = args.summary_out {
+        let md = plan.render_approval_summary_md();
+        write_regular_file_nofollow(summary_path, md.as_bytes())?;
+    }
+    if let Some(ref reason) = plan.abort_reason {
+        writeln!(stderr, "lightsail-plan budget check: {reason}")?;
+    }
+
+    if args.gha_output {
+        let matrix_json = serde_json::to_string(&plan.matrix)?;
+        writeln!(stdout, "within_budget={}", plan.within_budget)?;
+        writeln!(
+            stdout,
+            "total_estimated_usd={:.2}",
+            plan.total_estimated_usd
+        )?;
+        writeln!(stdout, "matrix={matrix_json}")?;
+    } else {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&plan)?)?;
+    }
+
+    if !args.skip_over_budget {
+        plan.enforce_budget()?;
     }
     Ok(())
 }

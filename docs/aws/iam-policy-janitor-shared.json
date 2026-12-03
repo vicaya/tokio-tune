@@ -1,0 +1,28 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "JanitorReadOnly",
+      "Effect": "Allow",
+      "Resource": "*",
+      "Action": [
+        "lightsail:GetRegions",
+        "lightsail:GetInstances",
+        "sts:GetCallerIdentity"
+      ]
+    },
+    {
+      "Sid": "JanitorDeleteOnlyTagged",
+      "Effect": "Allow",
+      "Resource": "*",
+      "Action": [
+        "lightsail:DeleteInstance"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/tokio-tune": "true"
+        }
+      }
+    }
+  ]
+}

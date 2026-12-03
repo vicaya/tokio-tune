@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "JanitorDedicatedReadOnly",
+      "Effect": "Allow",
+      "Resource": "*",
+      "Action": [
+        "lightsail:GetRegions",
+        "lightsail:GetInstances",
+        "sts:GetCallerIdentity"
+      ]
+    },
+    {
+      "Sid": "JanitorDedicatedDeleteByAge",
+      "Effect": "Allow",
+      "Resource": "*",
+      "Action": [
+        "lightsail:DeleteInstance"
+      ]
+    }
+  ]
+}

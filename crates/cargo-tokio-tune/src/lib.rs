@@ -6,6 +6,7 @@
 
 pub mod cli;
 pub mod harness_config;
+pub mod lightsail;
 pub mod netns_runner;
 pub mod pipeline;
 pub mod provider;

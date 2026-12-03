@@ -1,0 +1,15 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "LightsailReadOnlyPricing",
+      "Effect": "Allow",
+      "Resource": "*",
+      "Action": [
+        "lightsail:GetBundles",
+        "lightsail:GetBlueprints",
+        "lightsail:GetRegions"
+      ]
+    }
+  ]
+}
