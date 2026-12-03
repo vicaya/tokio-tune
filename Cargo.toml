@@ -14,6 +14,11 @@ unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
 
 [workspace.dependencies]
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server", "tokio"] }
 proc-macro2 = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 quote = "1"
@@ -25,7 +30,11 @@ socket2 = { version = "0.6", features = ["all"] }
 syn = { version = "3", features = ["full"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 tokio-tune = { version = "0.1.0", path = "crates/tokio-tune" }
 tokio-tune-macros = { version = "0.1.0", path = "crates/tokio-tune-macros" }
 toml = "1"
+tonic = { version = "0.14", default-features = false, features = ["channel", "router", "server", "transport"] }
+tower = "0.5"
+tower-service = "0.3"
 trybuild = "1"
