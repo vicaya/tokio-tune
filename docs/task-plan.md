@@ -192,8 +192,8 @@ Every implementation PR should satisfy the following before merge:
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
 | **P2.1** | `tokio-tune-probe` runtime, socket, and netns transport metrics | `antigravity/tokio-tune-probe` | P0.4 | 🔄 In Progress | [#12](https://github.com/vicaya/tokio-tune/pull/12) |
-| **P2.2** | `tokio-tune-loadgen` open-loop QUIC/gRPC/HTTP driver + reference target | `antigravity/tokio-tune-loadgen` | P1.1, P1.2 | 🔄 In Progress | — |
-| **P2.3** | Harness config (`tokio-tune.toml`) and statistical engine (TOST, regimes, minimax) | `*/harness-config-stats` | P1.3 | ⬜ Planned | — |
+| **P2.2** | `tokio-tune-loadgen` open-loop QUIC/gRPC/HTTP driver + reference target | `antigravity/tokio-tune-loadgen` | P1.1, P1.2 | 🔄 In Progress | [#13](https://github.com/vicaya/tokio-tune/pull/13) |
+| **P2.3** | Harness config (`tokio-tune.toml`) and statistical engine (TOST, regimes, minimax) | `antigravity/harness-config-stats` | P1.3 | 🔄 In Progress | — |
 | **P2.4** | `Provider` trait and 3-netns `LocalNetns` trial runner | `*/local-netns-runner` | P2.1, P2.2, P2.3 | ⬜ Planned | — |
 
 #### P2.1 — Metrics probe (`tokio-tune-probe`)
