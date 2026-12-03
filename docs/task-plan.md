@@ -22,8 +22,8 @@
 | **Foundation** | Repo bootstrap, design doc, task plan | 3 / 3 | ✅ Merged |
 | **Phase 0 – Core** | Workspace, schema v2, host detect, Tokio builder, `#[tokio_tune::main]` | 0 / 5 | 🔄 PRs #4–#8 ready |
 | **Phase 1 – Adapters + sysctl** | quinn/tonic/hyper adapters, derived/baseline sysctl emitter, coherence checks | 0 / 3 | 🔄 PRs #9–#11 ready |
-| **Phase 2 – Local harness** | Probe, open-loop loadgen, stats/TOST, 3-netns `LocalNetns` runner | 0 / 4 | 🔄 In Progress (`P2.1`) |
-| **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | ⬜ Planned |
+| **Phase 2 – Local harness** | Probe, open-loop loadgen, stats/TOST, 3-netns `LocalNetns` runner | 0 / 4 | 🔄 PRs #12–#15 ready |
+| **Phase 3 – GHA fan-out** | `plan`/`explore`/`fit`/`confirm`/`emit`, summary, reusable GHA workflows | 0 / 2 | 🔄 PR #16 ready; `P3.2` in progress |
 | **Phase 4 – Smarter search** | Surrogate model + successive halving, sensitivity, searched sysctls, per-class `when` | 0 / 2 | ⬜ Planned |
 | **Phase 5 – Lightsail tier** | `LightsailProvider`, OIDC/IAM/budget caps, drift/credit guards, janitor, calibration | 0 / 3 | ⬜ Planned |
 | **Phase 6 – Prod-shaped** | Self-hosted/EC2 providers, separate default-branch workflow, topology & REUSEPORT | 0 / 2 | ⬜ Planned |
@@ -233,8 +233,8 @@ Every implementation PR should satisfy the following before merge:
 
 | ID | Task / PR | Branch (suggested) | Depends on | Status | PR |
 |---|---|---|---|---|---|
-| **P3.1** | CI pipeline subcommands (`plan`, `explore`, `fit`, `confirm`, `emit`) | `antigravity/gha-pipeline-cmds` | P2.4 | 🔄 In Progress | — |
-| **P3.2** | Summary renderer (`summary`) and GitHub Actions tuning workflows | `*/gha-summary-workflows` | P3.1 | ⬜ Planned | — |
+| **P3.1** | CI pipeline subcommands (`plan`, `explore`, `fit`, `confirm`, `emit`) | `antigravity/gha-pipeline-cmds` | P2.4 | 🔄 In Progress | [#16](https://github.com/vicaya/tokio-tune/pull/16) |
+| **P3.2** | Summary renderer (`summary`) and GitHub Actions tuning workflows | `antigravity/gha-summary-workflows` | P3.1 | 🔄 In Progress | [#17](https://github.com/vicaya/tokio-tune/pull/17) |
 
 #### P3.1 — CI pipeline subcommands (`cargo-tokio-tune`)
 - **Deliverables:**
@@ -338,9 +338,9 @@ Every implementation PR should satisfy the following before merge:
 | Tokio 1.x builder APIs (`global_queue_interval` adaptive default, `max_io_events_per_tick`, `tokio_unstable` `disable_lifo_slot` & `RuntimeMetrics`) | P0.4 / P2.1 | ✅ Verified | Verified against `tokio 1.54.1`: builder APIs + `#[cfg(tokio_unstable)] disable_lifo_slot` (P0.4), and `RuntimeMetrics` stable (`num_workers`, `num_alive_tasks`, `global_queue_depth`, 64-bit atomic `worker_total_busy_duration`/`worker_park_count`/`worker_park_unpark_count`) plus `#[cfg(tokio_unstable)]` (`num_blocking_threads`, `blocking_queue_depth`, `spawned_tasks_count`, `remote_schedule_count`, `budget_forced_yield_count`, worker poll/steal/overflow/mean_poll_time, and `io_driver_*`) verified in both default and `--cfg tokio_unstable` builds (P2.1) |
 | `quinn` 0.11 `TransportConfig` (`ack_frequency`, BBR controller, `EndpointConfig`) | P1.1 | ✅ Verified | Verified against `quinn 0.11.12` / `quinn-proto 0.11.19`: `BbrConfig`/`CubicConfig`/`NewRenoConfig`, `AckFrequencyConfig` (`ack_eliciting_threshold`, `max_ack_delay`), `MtuDiscoveryConfig` (`upper_bound` raised when `initial_mtu > 1452`), `EndpointConfig` (`max_udp_payload_size` default 1472, raised when `initial_mtu > 1472`) |
 | Kubernetes safe sysctl allowlist for the target cluster version (vs namespaced-but-unsafe settings requiring `allowedUnsafeSysctls`) | P1.3 | ✅ Verified | Verified against Kubernetes official docs (`sysctl-cluster`): safe set is version-gated (`ip_local_port_range` always safe; `tcp_rmem`/`tcp_wmem` since 1.32 / kernel ≥ 4.15; `tcp_slow_start_after_idle` & `tcp_notsent_lowat` since 1.37); `net.core.somaxconn` & `tcp_congestion_control` remain unsafe namespaced; `rmem_max`/`wmem_max`/`default_qdisc`/`netdev_*`/`udp_mem` are host-only. Enforced with 3-bucket YAML split & `serde_yaml_ng` validation tests. |
-| `sch_netem` availability (`linux-modules-extra-$(uname -r)`) and passwordless `sudo` netns/tc on GitHub-hosted `ubuntu-24.04` & `ubuntu-24.04-arm` | P2.4 / P3.2 | ⬜ Pending | Verify during live GHA smoke run |
-| `ubuntu-24.04-arm` availability under repo visibility/plan | P3.2 | ⬜ Pending | Already ran on PR #1 CI (`Format, lint, test, docs (aarch64)` succeeded); confirm `sudo` + netns/netem there |
-| Mermaid chart rendering in `GITHUB_STEP_SUMMARY` vs `report.md` | P3.2 | ⬜ Pending | Fall back to tables + `<details>` in step summary if unsupported (§9.6) |
+| `sch_netem` availability (`linux-modules-extra-$(uname -r)`) and passwordless `sudo` netns/tc on GitHub-hosted `ubuntu-24.04` & `ubuntu-24.04-arm` | P2.4 / P3.2 | ✅ Verified | Verified live on PR #17 GHA runs (`ubuntu-24.04` x86_64 and `ubuntu-24.04-arm` aarch64): `linux-modules-extra-$(uname -r)` + `modprobe sch_netem`, passwordless `sudo`, 3-netns `LocalNetns` topology, `tc qdisc replace`, and `nstat -az` cross-check all succeeded |
+| `ubuntu-24.04-arm` availability under repo visibility/plan | P3.2 | ✅ Verified | Verified live on PR #17 GHA runs (`Build generic binaries` + `Confirm` shards on `arm-neoverse-n2-aarch64-2vcpu` with passwordless `sudo`, 3-netns, and `tc netem`) |
+| Mermaid chart rendering in `GITHUB_STEP_SUMMARY` vs `report.md` | P3.2 | ✅ Verified | Step summaries render clean Markdown tables + `<details>` (`cargo tokio-tune summary` §9.6) without relying on Mermaid chart support |
 | Lightsail IAM condition keys (`aws:ResourceTag` populated during `CreateInstances` tag-on-create; tag-condition support per Lightsail action; lack of bundle/count/spend condition keys) | P5.1 | ⬜ Pending | If `aws:ResourceTag` is not populated on create, dedicated account is mandatory (§10.5) |
 | Lightsail non-burstable bundle types and ARM bundle availability per region | P5.1 | ⬜ Pending | Inspect via `aws lightsail get-bundles` |
 

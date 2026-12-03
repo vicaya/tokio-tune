@@ -35,14 +35,17 @@ use crate::netns_runner::{
 };
 use crate::pipeline::{
     ConfirmOptions, DEFAULT_CONFIRM_REPLICATES, DEFAULT_MIN_SHARDS_PER_CLASS, DEFAULT_TOP_K,
-    EmitOptions, ExploreOptions, FitOptions, FitResult, GhaRunner, GhaRunnerMetadata,
-    LocalNetnsExecutor, PipelineError, PipelineMode, PlanManifest, PlanOptions, build_plan,
-    normalize_runner_arch, run_confirm, run_emit, run_explore, run_fit, validate_safe_identifier,
-    validate_shard_output_path,
+    EmitOptions, EmitReport, ExploreOptions, FitOptions, FitResult, GhaMatrix, GhaRunner,
+    GhaRunnerMetadata, LocalNetnsExecutor, PipelineError, PipelineMode, PlanManifest, PlanOptions,
+    ReportSummaryOptions, ShardSummaryOptions, build_plan, format_pr_ref, normalize_runner_arch,
+    render_missing_shard_summary_md, render_report_summary_md, render_shard_summary_md,
+    run_confirm, run_emit, run_explore, run_fit, validate_safe_identifier,
+    validate_shard_output_path, write_regular_file_nofollow,
 };
 use crate::provider::{DEFAULT_NETNS_PREFIX, Provider, ProviderError, TopologySpec};
 use crate::stats::{
     Regime, StatsError, append_trial_jsonl_to_writer, open_trial_jsonl_append_nofollow,
+    read_trials_jsonl,
 };
 use crate::sysctl::{
     DEFAULT_EXPECTED_CONNECTIONS, Error as SysctlError, HostKernelCaps, K8sVersion,
@@ -155,6 +158,10 @@ pub enum Command {
     /// emitting `tuning/<svc>/` (`tune` mode) or gating CI on regressions
     /// without emitting a replacement profile (`verify` mode, §9.4, §9.6).
     Emit(EmitArgs),
+    /// Render §9.6 GitHub-Flavored Markdown summaries for `GITHUB_STEP_SUMMARY`
+    /// from a per-shard JSONL file (`--shard`) or a full `emit-report.json`
+    /// (`--report`).
+    Summary(SummaryArgs),
     /// Internal readiness probe helper invoked inside `netns: server`.
     #[command(name = "internal-probe-ready", hide = true)]
     InternalProbeReady(InternalProbeReadyArgs),
@@ -862,6 +869,46 @@ pub struct EmitArgs {
     pub json: bool,
 }
 
+/// Arguments for `cargo tokio-tune summary` (`docs/design.md` §9.6).
+#[derive(Debug, Args)]
+pub struct SummaryArgs {
+    /// Per-shard `trials-<shard>-<arch>.jsonl` or `confirm-<shard>-<arch>.jsonl`
+    /// file produced by `explore` or `confirm` (mutually exclusive with `--report`).
+    #[arg(long)]
+    pub shard: Option<PathBuf>,
+
+    /// Emit a diagnostic missing-artifact Markdown summary instead of failing
+    /// when `--shard` or `--report` does not exist (for `if: always()` CI steps).
+    #[arg(long)]
+    pub allow_missing: bool,
+
+    /// Path to `emit-report.json` emitted by `cargo tokio-tune emit` (mutually
+    /// exclusive with `--shard`).
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+
+    /// Optional `fit.json` artifact for empirical top knob effect bars and
+    /// explore-stage rejected candidates (`--report` mode only).
+    #[arg(long)]
+    pub fit: Option<PathBuf>,
+
+    /// Optional pull request reference (`"482"`, `"#482"`, or
+    /// `https://<host>/<owner>/<repo>/pull/482`) rendered in the summary footer
+    /// (`--report` mode only).
+    #[arg(long)]
+    pub pr: Option<String>,
+
+    /// Artifact names displayed in the summary footer (repeatable; `--report`
+    /// mode only).
+    #[arg(long = "artifact")]
+    pub artifacts: Vec<String>,
+
+    /// Optional output path to write Markdown safely (defaults to stdout for
+    /// `>> "$GITHUB_STEP_SUMMARY"`).
+    #[arg(short, long)]
+    pub out: Option<PathBuf>,
+}
+
 /// Hidden helper arguments for `cargo-tokio-tune internal-probe-ready`.
 #[derive(Debug, Args)]
 pub struct InternalProbeReadyArgs {
@@ -1017,6 +1064,7 @@ where
         Command::Fit(args) => run_fit_cmd(args, stdout, stderr),
         Command::Confirm(args) => run_confirm_cmd(args, stdout, stderr),
         Command::Emit(args) => run_emit_cmd(args, stdout, stderr),
+        Command::Summary(args) => run_summary_cmd(args, stdout),
         Command::InternalProbeReady(args) => run_internal_probe_ready(args),
         Command::InternalProbeSnapshot(args) => run_internal_probe_snapshot(args, stdout),
         Command::InternalProbeSocketCleanup(args) => {
@@ -1813,7 +1861,15 @@ fn run_plan_cmd<W: Write>(args: PlanArgs, stdout: &mut W) -> Result<(), CliError
     manifest.write_to_file(&args.out)?;
     if args.gha_output {
         let matrix_json = serde_json::to_string(&manifest.matrix)?;
+        let confirm_matrix = GhaMatrix {
+            shard: (0..manifest.confirm_shard_count).collect(),
+            runner: manifest.runners.clone(),
+        };
+        let confirm_matrix_json = serde_json::to_string(&confirm_matrix)?;
         writeln!(stdout, "matrix={matrix_json}")?;
+        writeln!(stdout, "confirm_matrix={confirm_matrix_json}")?;
+        writeln!(stdout, "mode={}", manifest.mode)?;
+        writeln!(stdout, "run_id={}", manifest.run_id)?;
     } else {
         writeln!(stdout, "{}", serde_json::to_string_pretty(&manifest)?)?;
     }
@@ -2249,6 +2305,105 @@ fn run_emit_cmd<W1: Write, W2: Write>(
             parts.join("; ")
         };
         return Err(CliError::VerifyFailed { reason });
+    }
+    Ok(())
+}
+
+fn run_summary_cmd<W: Write>(args: SummaryArgs, stdout: &mut W) -> Result<(), CliError> {
+    let markdown = match (args.shard, args.report) {
+        (Some(_), Some(_)) => {
+            return Err(CliError::Pipeline(PipelineError::InvalidInput {
+                field: "summary".to_owned(),
+                reason:
+                    "specify either `--shard <jsonl>` or `--report <emit-report.json>`, not both"
+                        .to_owned(),
+            }));
+        }
+        (None, None) => {
+            return Err(CliError::Pipeline(PipelineError::InvalidInput {
+                field: "summary".to_owned(),
+                reason: "specify either `--shard <jsonl>` or `--report <emit-report.json>`"
+                    .to_owned(),
+            }));
+        }
+        (Some(shard_path), None) => {
+            if args.fit.is_some() || args.pr.is_some() || !args.artifacts.is_empty() {
+                return Err(CliError::Pipeline(PipelineError::InvalidInput {
+                    field: "summary".to_owned(),
+                    reason: "`--fit`, `--pr`, and `--artifact` are only valid with `--report`"
+                        .to_owned(),
+                }));
+            }
+            match read_trials_jsonl(&shard_path) {
+                Ok(records) => {
+                    let source_label = shard_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToOwned::to_owned);
+                    render_shard_summary_md(&records, &ShardSummaryOptions { source_label })
+                }
+                Err(StatsError::Io { ref source, .. })
+                    if args.allow_missing && source.kind() == io::ErrorKind::NotFound =>
+                {
+                    render_missing_shard_summary_md(&shard_path)
+                }
+                Err(err) => return Err(CliError::Stats(err)),
+            }
+        }
+        (None, Some(report_path)) => {
+            if let Some(ref pr) = args.pr
+                && format_pr_ref(pr).is_none()
+            {
+                return Err(CliError::Pipeline(PipelineError::InvalidInput {
+                    field: "pr".to_owned(),
+                    reason: format!(
+                        "invalid `--pr` reference `{pr}`; expected a positive PR number (e.g. `482` or `#482`) or an `https://<host>/<owner>/<repo>/pull/<number>` URL"
+                    ),
+                }));
+            }
+            let report = match EmitReport::from_file(&report_path) {
+                Ok(r) => r,
+                Err(PipelineError::Io { ref source, .. })
+                    if args.allow_missing && source.kind() == io::ErrorKind::NotFound =>
+                {
+                    let label = report_path.display().to_string();
+                    let safe_label = crate::pipeline::sanitize_md_inline(&label);
+                    let md = format!(
+                        "## 🎛️ tokio-tune · missing emit report\n\n\
+                         - **Report file:** `{safe_label}` (not found)\n\
+                         - **Overall status:** ❌ FAIL (emit did not produce a report artifact)\n"
+                    );
+                    return emit_summary_output(&md, args.out.as_deref(), stdout);
+                }
+                Err(err) => return Err(CliError::Pipeline(err)),
+            };
+            let fit_opt = match args.fit {
+                Some(ref fit_path) => Some(FitResult::from_file(fit_path)?),
+                None => None,
+            };
+            render_report_summary_md(
+                &report,
+                &ReportSummaryOptions {
+                    fit: fit_opt.as_ref(),
+                    pr_ref: args.pr.as_deref(),
+                    artifacts: &args.artifacts,
+                },
+            )
+        }
+    };
+
+    emit_summary_output(&markdown, args.out.as_deref(), stdout)
+}
+
+fn emit_summary_output<W: Write>(
+    markdown: &str,
+    out_path: Option<&Path>,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    if let Some(path) = out_path {
+        write_regular_file_nofollow(path, markdown.as_bytes())?;
+    } else {
+        write!(stdout, "{markdown}")?;
     }
     Ok(())
 }

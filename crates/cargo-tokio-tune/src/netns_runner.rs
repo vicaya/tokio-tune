@@ -500,6 +500,43 @@ pub fn build_netem_tc_args(dev: &str, netem: &NetemConfig, mtu: u16) -> Option<V
     Some(args)
 }
 
+/// Compute how long to wait after a loadgen barrier (and, at trial end, after
+/// worker exit) so in-flight `tc netem` packets, trailing ACKs, closing TCP
+/// FIN/FIN-ACK/ACK waves, and (on lossy paths) a first Linux `TCP_RTO_MIN`
+/// retransmit drain completely before taking paired `probe`/`/proc/net` and
+/// `nstat -az` snapshots.
+#[must_use]
+pub fn netem_quiesce_delay(netem: &NetemConfig, after_worker_exit: bool) -> Duration {
+    const MAX_QUIESCE: Duration = Duration::from_millis(1_500);
+
+    let has_delay = netem.delay.is_some_and(|d| !d.is_zero());
+    let has_loss = netem.loss.is_some_and(|l| l.as_f64() > 0.0);
+    if !has_delay && !has_loss {
+        return if after_worker_exit {
+            Duration::from_millis(25)
+        } else {
+            Duration::ZERO
+        };
+    }
+
+    let rtt = netem.nominal_rtt();
+    let jitter = netem.jitter.map_or(Duration::ZERO, |j| j.as_duration());
+    let base = rtt
+        .saturating_mul(2)
+        .saturating_add(jitter.saturating_mul(4))
+        .saturating_add(Duration::from_millis(100));
+    let raw = if has_loss {
+        let rto_drain = rtt
+            .saturating_mul(3)
+            .saturating_add(jitter.saturating_mul(4))
+            .saturating_add(Duration::from_millis(250));
+        base.max(rto_drain)
+    } else {
+        base
+    };
+    raw.min(MAX_QUIESCE)
+}
+
 // ============================================================================
 // `/proc/stat` steal time, `/proc/self/status` affinity, & contamination (§8)
 // ============================================================================
@@ -2381,6 +2418,32 @@ fn resolve_lock_helper_exe() -> PathBuf {
                 .is_some_and(|n| n == "cargo-tokio-tune" || n == "cargo-tokio-tune.exe")
         })
         .unwrap_or_else(|| PathBuf::from("cargo-tokio-tune"))
+}
+
+/// Convert an absolute helper/binary path located inside the current working
+/// directory into a CWD-relative `./...` path so dropped-privilege workloads
+/// (such as UID `65534:65534` under non-root `--sudo`) can execute it via the
+/// inherited CWD file descriptor without traversing restrictive ancestor home
+/// directories (for example, Ubuntu 24.04's `0750` `/home/<user>`).
+#[must_use]
+pub fn relativize_path_for_workload_uid(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Ok(rel) = path.strip_prefix(&cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            return Path::new(".").join(rel);
+        }
+        if let (Ok(canon_cwd), Ok(canon_path)) = (fs::canonicalize(&cwd), fs::canonicalize(path))
+            && let Ok(rel) = canon_path.strip_prefix(&canon_cwd)
+            && !rel.as_os_str().is_empty()
+        {
+            return Path::new(".").join(rel);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn run_sudo_lock_helper(
@@ -5004,9 +5067,11 @@ pub fn cleanup_stale_unix_socket_for_workload_with_runner(
                 }
             }
 
-            let exe = helper_override
-                .map(Path::to_path_buf)
-                .unwrap_or_else(resolve_lock_helper_exe);
+            let exe = relativize_path_for_workload_uid(
+                &helper_override
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(resolve_lock_helper_exe),
+            );
             let mut helper_args = vec![
                 "__internal-probe-socket-cleanup".to_owned(),
                 "--socket".to_owned(),
@@ -5511,9 +5576,11 @@ pub fn fetch_probe_snapshot_unix_for_workload_with_runner(
     if !needs_uid_switch {
         return fetch_probe_snapshot_unix(path);
     }
-    let exe = helper_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(resolve_lock_helper_exe);
+    let exe = relativize_path_for_workload_uid(
+        &helper_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(resolve_lock_helper_exe),
+    );
     let req = build_workload_helper_request(
         &exe.display().to_string(),
         vec![
@@ -5870,6 +5937,10 @@ pub fn evaluate_trial_observation(
         error_rate: lg.error_rate,
         latency,
         server_cpu_secs,
+        host_steal_pct: contam
+            .steal_ratio
+            .map(|r| (r * 100.0).clamp(0.0, 100.0))
+            .filter(|p| p.is_finite()),
         completed_requests: lg.completed_requests,
         server_netns,
         client_netns,
@@ -6589,13 +6660,14 @@ pub fn run_local_netns_trial(
     let byte_allocs = spec
         .max_bytes
         .map(|total| allocate_byte_budget(total, &shares));
-    let resolved_loadgen_bin = if let Some(ref helper) = spec.probe_ready_helper
+    let resolved_loadgen_bin = relativize_path_for_workload_uid(&if let Some(ref helper) =
+        spec.probe_ready_helper
         && spec.loadgen_bin.is_none()
     {
         resolve_loadgen_bin_with_exe(None, Some(helper))
     } else {
         resolve_loadgen_bin(spec.loadgen_bin.as_deref())
-    };
+    });
     let loadgen_program = resolved_loadgen_bin.display().to_string();
     let load_timeout = spec.warmup + spec.duration + Duration::from_secs(60);
     let mut base_loadgen_args = Vec::with_capacity(harness.workloads.len());
@@ -6766,16 +6838,19 @@ pub fn run_local_netns_trial(
             });
         }
 
-        // Capture aligned `before` snapshots; any `?` drops `worker_pool`
-        // cleanly (writing `"abort\n"`, cancelling & joining all workers)
-        // before `barrier_dir`, `target_guard`, and `sysctl_tx` unwind.
+        // Let trailing warmup ACKs/retransmits drain through `tc netem` so
+        // paired `probe`/`/proc/net` and `nstat -az` snapshots see a quiescent
+        // link, then capture each endpoint's pair back-to-back. Any `?` drops
+        // `worker_pool` cleanly (writing `"abort\n"`, cancelling & joining all
+        // workers) before `barrier_dir`, `target_guard`, and `sysctl_tx` unwind.
+        let before_quiesce = netem_quiesce_delay(&scenario.netem, false);
+        if !before_quiesce.is_zero() {
+            thread::sleep(before_quiesce);
+        }
         let (qdisc_server_before, qdisc_client_before) =
             provider.read_endpoint_qdisc_stats(&prefix)?;
         let proc_stat_before = read_host_proc_stat_cpu().ok();
-        let nstat_server_before = provider.snapshot_nstat(server_ns).ok();
-        let nstat_client_before = provider.snapshot_nstat(client_ns).ok();
-        let server_proc_before = provider.snapshot_netns_proc(server_ns).ok();
-        let client_proc_before = provider.snapshot_netns_proc(client_ns).ok();
+        let has_probe = harness.target.probe_socket.is_some();
         #[cfg(unix)]
         let probe_before = harness.target.probe_socket.as_deref().map(|p| {
             fetch_probe_snapshot_unix_for_workload(
@@ -6792,6 +6867,14 @@ pub fn run_local_netns_trial(
             .probe_socket
             .as_ref()
             .map(|_| Err("Unix domain sockets are unsupported on this platform".to_owned()));
+        let server_proc_before = if has_probe {
+            None
+        } else {
+            provider.snapshot_netns_proc(server_ns).ok()
+        };
+        let nstat_server_before = provider.snapshot_nstat(server_ns).ok();
+        let client_proc_before = provider.snapshot_netns_proc(client_ns).ok();
+        let nstat_client_before = provider.snapshot_nstat(client_ns).ok();
 
         // Atomically release `measure.go` inside the controller-owned gate_dir.
         worker_pool.release_gate_go()?;
@@ -6824,6 +6907,25 @@ pub fn run_local_netns_trial(
             });
         }
 
+        // Join all loadgen workers first so closing TCP FINs / QUIC close
+        // frames are emitted before quiescing `tc netem`; otherwise a delayed
+        // FIN wave from worker exit lands right between `probe_after` and
+        // `nstat_server_after` on high-RTT scenarios.
+        let (worker_outputs, first_load_err) = worker_pool.join_all();
+        drop(barrier_dir);
+        if let Some(err) = first_load_err {
+            target_guard.stop();
+            drop(probe_socket_cleanup);
+            let _ = sysctl_tx.restore();
+            return Err(err);
+        }
+        let after_quiesce = netem_quiesce_delay(&scenario.netem, true);
+        if !after_quiesce.is_zero() {
+            thread::sleep(after_quiesce);
+        }
+
+        // Capture each endpoint's `probe`/`/proc/net` and `nstat -az` snapshots
+        // immediately back-to-back on the now-quiescent link.
         #[cfg(unix)]
         let probe_after = harness.target.probe_socket.as_deref().map(|p| {
             fetch_probe_snapshot_unix_for_workload(
@@ -6840,25 +6942,20 @@ pub fn run_local_netns_trial(
             .probe_socket
             .as_ref()
             .map(|_| Err("Unix domain sockets are unsupported on this platform".to_owned()));
-        let server_proc_after = provider.snapshot_netns_proc(server_ns).ok();
-        let client_proc_after = provider.snapshot_netns_proc(client_ns).ok();
+        let server_proc_after = if has_probe {
+            None
+        } else {
+            provider.snapshot_netns_proc(server_ns).ok()
+        };
         let nstat_server_after = provider.snapshot_nstat(server_ns).ok();
+        let client_proc_after = provider.snapshot_netns_proc(client_ns).ok();
         let nstat_client_after = provider.snapshot_nstat(client_ns).ok();
         let proc_stat_after = read_host_proc_stat_cpu().ok();
         let qdisc_after_res = provider.read_endpoint_qdisc_stats(&prefix);
 
-        // Always join every worker thread before propagating any snapshot or
-        // worker error so no background loadgen child outlives the trial.
-        let (worker_outputs, first_load_err) = worker_pool.join_all();
-        drop(barrier_dir);
-
         // 8. Stop server process tree, clean stale probe socket, and restore sysctls.
         target_guard.stop();
         drop(probe_socket_cleanup);
-        if let Some(err) = first_load_err {
-            let _ = sysctl_tx.restore();
-            return Err(err);
-        }
         let (qdisc_server_after, qdisc_client_after) = match qdisc_after_res {
             Ok(pair) => pair,
             Err(err) => {
@@ -6932,13 +7029,17 @@ fn wait_for_target_ready(
     validate_supported_ready_probe(ready)?;
     let deadline = Instant::now() + timeout;
     let poll_timeout = Duration::from_millis(250);
-    let helper_exe = helper_override.map(Path::to_path_buf).or_else(|| {
-        std::env::current_exe().ok().filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "cargo-tokio-tune" || n == "cargo-tokio-tune.exe")
+    let helper_exe = helper_override
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::current_exe().ok().filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "cargo-tokio-tune" || n == "cargo-tokio-tune.exe")
+            })
         })
-    });
+        .map(|p| relativize_path_for_workload_uid(&p));
+    let mut last_probe_err: Option<String> = None;
 
     loop {
         if let Some(code) = target_guard.has_exited() {
@@ -6966,12 +7067,26 @@ fn wait_for_target_ready(
                         ])
                         .timeout(Duration::from_secs(2));
                     match provider.exec(server_node, &req) {
-                        Ok(out) => check_ready_helper_output(&out)?,
+                        Ok(out) => {
+                            let ok = check_ready_helper_output(&out)?;
+                            if !ok {
+                                let msg = out.stderr.trim();
+                                last_probe_err = Some(if msg.is_empty() {
+                                    format!("exit {:?}", out.exit_code)
+                                } else {
+                                    msg.to_owned()
+                                });
+                            }
+                            ok
+                        }
                         Err(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 } else {
                     match probe_ready_once(ready, poll_timeout) {
@@ -6980,7 +7095,10 @@ fn wait_for_target_ready(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 }
             }
@@ -6990,12 +7108,26 @@ fn wait_for_target_ready(
                         .args(["internal-probe-ready", "--tcp", addr])
                         .timeout(Duration::from_secs(2));
                     match provider.exec(server_node, &req) {
-                        Ok(out) => check_ready_helper_output(&out)?,
+                        Ok(out) => {
+                            let ok = check_ready_helper_output(&out)?;
+                            if !ok {
+                                let msg = out.stderr.trim();
+                                last_probe_err = Some(if msg.is_empty() {
+                                    format!("exit {:?}", out.exit_code)
+                                } else {
+                                    msg.to_owned()
+                                });
+                            }
+                            ok
+                        }
                         Err(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 } else {
                     match probe_ready_once(ready, poll_timeout) {
@@ -7004,7 +7136,10 @@ fn wait_for_target_ready(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 }
             }
@@ -7014,12 +7149,26 @@ fn wait_for_target_ready(
                         .args(["internal-probe-ready", "--http", url])
                         .timeout(Duration::from_secs(2));
                     match provider.exec(server_node, &req) {
-                        Ok(out) => check_ready_helper_output(&out)?,
+                        Ok(out) => {
+                            let ok = check_ready_helper_output(&out)?;
+                            if !ok {
+                                let msg = out.stderr.trim();
+                                last_probe_err = Some(if msg.is_empty() {
+                                    format!("exit {:?}", out.exit_code)
+                                } else {
+                                    msg.to_owned()
+                                });
+                            }
+                            ok
+                        }
                         Err(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 } else {
                     match probe_ready_once(ready, poll_timeout) {
@@ -7028,7 +7177,10 @@ fn wait_for_target_ready(
                             e @ (ProviderError::Unsupported { .. }
                             | ProviderError::InvalidInput { .. }),
                         ) => return Err(e),
-                        Err(_) => false,
+                        Err(err) => {
+                            last_probe_err = Some(err.to_string());
+                            false
+                        }
                     }
                 }
             }
@@ -7037,8 +7189,21 @@ fn wait_for_target_ready(
             return Ok(());
         }
         if Instant::now() >= deadline {
+            let mut detail_parts = Vec::new();
+            if let Some(ref probe_err) = last_probe_err {
+                detail_parts.push(format!("last probe: {probe_err}"));
+            }
+            let target_stderr = target_guard.captured_stderr();
+            if !target_stderr.is_empty() {
+                detail_parts.push(format!("target stderr: {target_stderr}"));
+            }
+            let detail = if detail_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", detail_parts.join("; "))
+            };
             return Err(ProviderError::Timeout {
-                command: format!("target readiness probe ({ready:?})"),
+                command: format!("target readiness probe ({ready:?}){detail}"),
                 timeout,
             });
         }

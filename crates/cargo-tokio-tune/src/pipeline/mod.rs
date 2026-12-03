@@ -21,6 +21,7 @@
 
 pub mod sobol;
 pub mod stages;
+pub mod summary;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -58,6 +59,11 @@ pub use stages::{
     baseline_defaults_profile_for_host, build_plan, default_base_profile_for_harness,
     derive_trial_sysctls_for_profile, load_committed_searched_sysctls, render_emit_report_md,
     run_confirm, run_emit, run_explore, run_fit, validate_shard_output_path,
+};
+pub use summary::{
+    KnobEffect, ReportSummaryOptions, ShardSummaryOptions, compute_knob_effects, escape_html_text,
+    format_pr_ref, render_missing_shard_summary_md, render_report_summary_md,
+    render_shard_summary_md, sanitize_https_url, sanitize_md_cell, sanitize_md_inline,
 };
 
 /// Schema version stamped on `plan.json`, `fit.json`, and `emit-report.json`.

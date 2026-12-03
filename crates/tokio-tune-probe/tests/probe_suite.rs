@@ -909,3 +909,132 @@ send_buffer = "32KiB"
     );
     assert!(!empty_report.is_ok());
 }
+
+#[test]
+fn per_thread_schedstat_refines_cpu_delta_to_nanoseconds_and_falls_back_on_exit() {
+    let dir_b = TempDir::new().unwrap();
+    let dir_a = TempDir::new().unwrap();
+
+    // 2 threads (`num_threads = 2`), coarse `/proc/self/stat` shows 30ms -> 40ms
+    // (10ms delta), while `/proc/self/task/*/schedstat` records exact 12_345_678 ns.
+    let stat_b = "100 (srv) S 1 100 100 0 -1 4194304 0 0 0 0 2 1 0 0 20 0 2 0 5000 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0";
+    let stat_a = "100 (srv) S 1 100 100 0 -1 4194304 0 0 0 0 3 1 0 0 20 0 2 0 5000 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0";
+    let status_b = "voluntary_ctxt_switches:\t10\nnonvoluntary_ctxt_switches:\t1\n";
+    let status_a = "voluntary_ctxt_switches:\t25\nnonvoluntary_ctxt_switches:\t2\n";
+
+    write_mock_proc(
+        dir_b.path(),
+        None,
+        None,
+        None,
+        None,
+        Some(stat_b),
+        Some(status_b),
+        &[(100, status_b, 5000), (101, status_b, 5001)],
+        Some(100),
+    );
+    write_mock_proc(
+        dir_a.path(),
+        None,
+        None,
+        None,
+        None,
+        Some(stat_a),
+        Some(status_a),
+        &[(100, status_a, 5000), (101, status_a, 5001)],
+        Some(100),
+    );
+    fs::write(
+        dir_b.path().join("proc/self/task/100/schedstat"),
+        "10000000 500 10\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_b.path().join("proc/self/task/101/schedstat"),
+        "20000000 800 20\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_a.path().join("proc/self/task/100/schedstat"),
+        "14000000 600 15\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_a.path().join("proc/self/task/101/schedstat"),
+        "28345678 900 30\n",
+    )
+    .unwrap();
+
+    let cpu_b = read_process_cpu_from_sysroot(dir_b.path());
+    let cpu_a = read_process_cpu_from_sysroot(dir_a.path());
+    let delta = tokio_tune_probe::ProcessCpuDelta::between(&cpu_b, &cpu_a, 1_000_000_000).unwrap();
+    // Exact nanosecond sum: (14_000_000 - 10_000_000) + (28_345_678 - 20_000_000) = 12_345_678 ns.
+    assert_eq!(delta.total_ns, 12_345_678);
+    assert_eq!(delta.user_ns, 10_000_000);
+    assert_eq!(delta.system_ns, 0);
+
+    // If any thread exited mid-interval, fall back safely to `/proc/self/stat` (`user_ns + system_ns`).
+    let mut cpu_a_exited = cpu_a.clone();
+    cpu_a_exited.thread_ctxt_switches.remove(&101);
+    cpu_a_exited.num_threads = Some(1);
+    let fallback =
+        tokio_tune_probe::ProcessCpuDelta::between(&cpu_b, &cpu_a_exited, 1_000_000_000).unwrap();
+    assert_eq!(fallback.exited_threads_during_interval, 1);
+    assert_eq!(fallback.total_ns, 10_000_000);
+
+    // If an ephemeral thread spawned, burned 70ms, and exited strictly between
+    // `before` and `after`, `/proc/self/stat` captures the extra CPU while
+    // surviving per-thread `schedstat` deltas under-report it; fall back safely.
+    let mut cpu_a_ephemeral = cpu_a.clone();
+    cpu_a_ephemeral.user_ns += 70_000_000;
+    let ephemeral_fallback =
+        tokio_tune_probe::ProcessCpuDelta::between(&cpu_b, &cpu_a_ephemeral, 1_000_000_000)
+            .unwrap();
+    assert_eq!(ephemeral_fallback.total_ns, 80_000_000);
+
+    // When `sched_info_on()` is disabled, Linux prints `"0 0 0\n"` in `schedstat`.
+    // Without `sched`, fall back cleanly to `/proc/self/stat` instead of zeroing `total_ns`.
+    for dir in [dir_b.path(), dir_a.path()] {
+        for tid in [100, 101] {
+            fs::write(
+                dir.join(format!("proc/self/task/{tid}/schedstat")),
+                "0 0 0\n",
+            )
+            .unwrap();
+        }
+    }
+    let disabled_b = read_process_cpu_from_sysroot(dir_b.path());
+    let disabled_a = read_process_cpu_from_sysroot(dir_a.path());
+    let disabled_delta =
+        tokio_tune_probe::ProcessCpuDelta::between(&disabled_b, &disabled_a, 1_000_000_000)
+            .unwrap();
+    assert_eq!(disabled_delta.total_ns, 10_000_000);
+
+    // When `schedstat` is disabled (`"0 0 0\n"`) but `/proc/self/task/<tid>/sched`
+    // exposes `se.sum_exec_runtime`, parse its nanosecond total instead.
+    fs::write(
+        dir_b.path().join("proc/self/task/100/sched"),
+        "srv (100, #threads: 2)\nse.sum_exec_runtime                          :            10.000000\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_b.path().join("proc/self/task/101/sched"),
+        "srv (101, #threads: 2)\nse.sum_exec_runtime                          :            20.000000\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_a.path().join("proc/self/task/100/sched"),
+        "srv (100, #threads: 2)\nse.sum_exec_runtime                          :            14.000000\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_a.path().join("proc/self/task/101/sched"),
+        "srv (101, #threads: 2)\nse.sum_exec_runtime                          :            28.345678\n",
+    )
+    .unwrap();
+    let sched_b = read_process_cpu_from_sysroot(dir_b.path());
+    let sched_a = read_process_cpu_from_sysroot(dir_a.path());
+    let sched_delta =
+        tokio_tune_probe::ProcessCpuDelta::between(&sched_b, &sched_a, 1_000_000_000).unwrap();
+    assert_eq!(sched_delta.total_ns, 12_345_678);
+}

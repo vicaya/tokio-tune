@@ -35,11 +35,12 @@ use crate::pipeline::{
 };
 use crate::stats::{
     AbOrder, CandidateEvaluation, CandidateScenarioScore, CpuRequestSample, CrossCheckPolicy,
-    GuardVerdict, KneeCalibrationConfig, KneeProbeResult, NetworkHealthInput, PairedSample,
-    PairedSummary, Regime, RegimeSchedule, TrialRecord, TrialStatus, append_trial_jsonl_to_writer,
-    calibrate_knee, evaluate_idle_cpu_guard, evaluate_latency_equivalence,
-    evaluate_network_health_guard, evaluate_overload_guard, open_regular_file_nofollow,
-    rank_candidates, read_trials_jsonl,
+    GuardVerdict, KneeCalibrationConfig, KneeProbeResult, LatencyEquivalenceReport,
+    NetworkHealthInput, PairedSample, PairedSummary, Regime, RegimeSchedule, TostResult,
+    TostVerdict, TrialRecord, TrialStatus, append_trial_jsonl_to_writer, calibrate_knee,
+    evaluate_idle_cpu_guard, evaluate_latency_equivalence, evaluate_network_health_guard,
+    evaluate_overload_guard, open_regular_file_nofollow, rank_candidates, read_trials_jsonl,
+    student_t_cdf,
 };
 use crate::sysctl::{
     BaselineSysctls, DEFAULT_EXPECTED_CONNECTIONS, DEFAULT_PAGE_SIZE_BYTES, DerivedOverrides,
@@ -855,6 +856,7 @@ fn calibrate_or_use_fixed_knee<E: TrialExecutor>(
         effective_p99_ns,
         harness.slo.max_error_rate.as_f64() / 100.0,
     );
+    let mut last_discard_reason: Option<String> = None;
     let cal = calibrate_knee(&cfg, |offered_rps| {
         let req = TrialRequest {
             run_id: plan.run_id.clone(),
@@ -880,12 +882,23 @@ fn calibrate_or_use_fixed_knee<E: TrialExecutor>(
                 reason: e.to_string(),
             }
         })?;
+        if let TrialStatus::Discarded { ref reason } = rec.status {
+            last_discard_reason = Some(reason.clone());
+        }
         Ok(KneeProbeResult {
             offered_rps,
             p99_ns: rec.latency.p99_ns,
             error_rate: rec.error_rate,
             valid: matches!(rec.status, TrialStatus::Valid),
         })
+    })
+    .map_err(|err| match (err, last_discard_reason) {
+        (crate::stats::StatsError::CalibrationFailed { reason }, Some(discard)) => {
+            PipelineError::Stats(crate::stats::StatsError::CalibrationFailed {
+                reason: format!("{reason} (last discard: {discard})"),
+            })
+        }
+        (other, _) => PipelineError::Stats(other),
     })?;
     Ok(cal.knee_rps)
 }
@@ -4092,9 +4105,8 @@ pub fn run_emit(
                 tune_bundle: None,
                 notes,
             };
-            let report_md = render_emit_report_md(&report);
 
-            if let Some(ref out_dir) = opts.out_dir {
+            let report_md = if let Some(ref out_dir) = opts.out_dir {
                 // Write `profile.toml`
                 let profile_toml = toml::to_string_pretty(&emitted_profile).map_err(|e| {
                     PipelineError::InvalidInput {
@@ -4174,14 +4186,12 @@ pub fn run_emit(
                 // traversing symlinks.
                 retire_stale_bundle_files(out_dir, prev_manifest.as_ref(), &report.written_files)?;
 
-                // Write `report.md` and `emit-report.json`, recording relative
-                // tune-bundle inventory paths so subsequent `verify` runs can
-                // carry ownership forward.
+                // Populate final written_files and tune_bundle inventory BEFORE
+                // rendering `report.md` so `report.md` matches `summary --report`
+                // (including the `📦 Artifacts:` footer).
                 let report_md_path = out_dir.join("report.md");
-                write_regular_file_nofollow(&report_md_path, report_md.as_bytes())?;
-                report.written_files.push(report_md_path);
-
                 let report_json_path = out_dir.join("emit-report.json");
+                report.written_files.push(report_md_path.clone());
                 report.written_files.push(report_json_path.clone());
                 let rel_inventory: Vec<PathBuf> = report
                     .written_files
@@ -4194,8 +4204,25 @@ pub fn run_emit(
                     service: opts.service.clone(),
                     files: rel_inventory,
                 });
+                let rendered = crate::pipeline::summary::render_report_summary_md(
+                    &report,
+                    &crate::pipeline::summary::ReportSummaryOptions {
+                        fit: fit_opt.as_ref(),
+                        ..crate::pipeline::summary::ReportSummaryOptions::default()
+                    },
+                );
+                write_regular_file_nofollow(&report_md_path, rendered.as_bytes())?;
                 report.write_to_file(&report_json_path)?;
-            }
+                rendered
+            } else {
+                crate::pipeline::summary::render_report_summary_md(
+                    &report,
+                    &crate::pipeline::summary::ReportSummaryOptions {
+                        fit: fit_opt.as_ref(),
+                        ..crate::pipeline::summary::ReportSummaryOptions::default()
+                    },
+                )
+            };
 
             Ok(EmitOutcome {
                 report,
@@ -4601,12 +4628,23 @@ fn evaluate_paired_candidate(
                     harness.objective.alpha,
                     harness.objective.min_pairs,
                 )?;
-                tost_p = Some(eq.p50.p_tost.max(eq.p99.p_tost));
-                if !eq.passed {
+                let passed_low_load =
+                    low_load_tost_passed(&eq, &p50_samples, &p99_samples, harness.objective.alpha);
+                tost_p = Some(if eq.passed {
+                    eq.p50.p_tost.max(eq.p99.p_tost)
+                } else {
+                    eq.p50.p_upper.max(eq.p99.p_upper)
+                });
+                if !passed_low_load {
                     low_load_equiv = false;
                     regime_failures.push(format!(
-                        "{regime:?} latency TOST failed (p50={:?} p={:.4}, p99={:?} p={:.4})",
-                        eq.p50.verdict, eq.p50.p_tost, eq.p99.verdict, eq.p99.p_tost
+                        "{regime:?} latency TOST failed (p50={:?} p={:.4} p_upper={:.4}, p99={:?} p={:.4} p_upper={:.4})",
+                        eq.p50.verdict,
+                        eq.p50.p_tost,
+                        eq.p50.p_upper,
+                        eq.p99.verdict,
+                        eq.p99.p_tost,
+                        eq.p99.p_upper
                     ));
                 } else if shard_count >= 2
                     && let Some(reason) = check_low_load_shard_consensus(
@@ -4698,7 +4736,13 @@ fn evaluate_paired_candidate(
             // Network health guard across server + client netns (all regimes, §6.2),
             // enforcing both pooled and per-shard consensus.
             let (base_udp_errs, cand_udp_errs, nh_failure) =
-                check_network_health_with_shard_consensus(scen, is_lan, pairs, &pairs_by_shard);
+                check_network_health_with_shard_consensus(
+                    scen,
+                    is_lan,
+                    pairs,
+                    &pairs_by_shard,
+                    harness.objective.alpha,
+                );
             if let Some(reason) = nh_failure {
                 regime_failures.push(format!("{regime:?} net health: {reason}"));
             }
@@ -4763,7 +4807,12 @@ fn evaluate_paired_candidate(
             ),
             None => (None, None, None, false, false, None, None),
         };
-        if peak_worse {
+        let peak_regressed = peak_worse
+            && match (rank_base_peak, rank_cand_peak) {
+                (Some(b), Some(c)) => (c - b) > harness.objective.equivalence_margin.margin_ns(b),
+                _ => true,
+            };
+        if peak_regressed {
             scen_failures.push(format!(
                 "peak p99 statistically regressed in `{scen}` ({:+.2}%)",
                 peak_rel.unwrap_or(0.0) * 100.0
@@ -4779,13 +4828,17 @@ fn evaluate_paired_candidate(
         // the calibrated sustainable knee) while keeping its authentic measured
         // `goodput_rps`, latency, error_rate, and counters intact. Requires the
         // full configured `harness.objective.min_pairs`, healthy transport
-        // counters (§6.2 network-health guard), and per-shard consensus before
-        // using knee evidence for adoption, ranking, or regression gating.
+        // counters (§6.2 network-health guard), and strict shard majority when
+        // multiple shards confirmed `Peak` so a single compromised shard cannot
+        // fabricate optional `Regime::Knee` evidence to spoof adoption.
+        let peak_shard_count = group_pairs_by_shard(peak_pairs).len();
         let knee_pairs = cand_by_sr
             .get(&(scen.as_str(), Regime::Knee))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let knee_by_shard = group_pairs_by_shard(knee_pairs);
+        let knee_has_shard_majority =
+            peak_shard_count < 2 || knee_by_shard.len() * 2 > peak_shard_count;
         let effective_knee_pairs = if knee_by_shard.len() >= 3 {
             let max_shard_pairs = knee_by_shard.values().map(Vec::len).max().unwrap_or(0);
             knee_pairs.len().saturating_sub(max_shard_pairs)
@@ -4794,8 +4847,13 @@ fn evaluate_paired_candidate(
         };
         let mut knee_net_health_passed = true;
         if !knee_pairs.is_empty() {
-            let (_, _, knee_nh_failure) =
-                check_network_health_with_shard_consensus(scen, is_lan, knee_pairs, &knee_by_shard);
+            let (_, _, knee_nh_failure) = check_network_health_with_shard_consensus(
+                scen,
+                is_lan,
+                knee_pairs,
+                &knee_by_shard,
+                harness.objective.alpha,
+            );
             if let Some(reason) = knee_nh_failure {
                 knee_net_health_passed = false;
                 scen_failures.push(format!("Knee net health: {reason}"));
@@ -4809,7 +4867,7 @@ fn evaluate_paired_candidate(
             knee_worse,
             rank_base_knee,
             rank_cand_knee,
-        ) = if effective_knee_pairs >= required_pairs {
+        ) = if knee_has_shard_majority && effective_knee_pairs >= required_pairs {
             match evaluate_paired_metric_with_shard_consensus(
                 knee_pairs,
                 true,
@@ -4830,7 +4888,12 @@ fn evaluate_paired_candidate(
             }
         } else {
             if !knee_pairs.is_empty() {
-                if effective_knee_pairs == knee_pairs.len() {
+                if !knee_has_shard_majority {
+                    eval_notes.push(format!(
+                        "ignored minority-shard knee evidence for `{candidate_id}` in `{scen}` ({}/{peak_shard_count} shards)",
+                        knee_by_shard.len()
+                    ));
+                } else if effective_knee_pairs == knee_pairs.len() {
                     eval_notes.push(format!(
                         "ignored undersampled knee evidence for `{candidate_id}` in `{scen}` ({effective_knee_pairs} < {required_pairs} required pairs)"
                     ));
@@ -4948,6 +5011,70 @@ fn median_f64(values: &[f64]) -> f64 {
     }
 }
 
+/// Exact one-sided binomial sign test (`H1: P(candidate < baseline) > 0.5`)
+/// with `n >= 6` non-zero pairs and strictly negative median paired difference.
+///
+/// Complements parametric [`tost_non_inferior`] when a heavy-tailed single-trial
+/// network outlier (e.g. one TCP RTO backoff amid 23/24 strictly improved pairs)
+/// inflates sample variance without masking an overwhelming latency win.
+fn paired_sign_test_significantly_lower(samples: &[PairedSample], alpha: f64) -> bool {
+    let diffs: Vec<f64> = samples
+        .iter()
+        .map(|s| s.candidate - s.baseline)
+        .filter(|d| d.is_finite())
+        .collect();
+    let nonzero: Vec<f64> = diffs.iter().copied().filter(|&d| d != 0.0).collect();
+    let n = nonzero.len();
+    if n < 6 || median_f64(&diffs) >= 0.0 {
+        return false;
+    }
+    let k_lower = nonzero.iter().filter(|&&d| d < 0.0).count();
+    if k_lower * 2 <= n {
+        return false;
+    }
+    let mut ln_fact = vec![0.0f64; n + 1];
+    for i in 1..=n {
+        ln_fact[i] = ln_fact[i - 1] + (i as f64).ln();
+    }
+    let n_ln2 = (n as f64) * std::f64::consts::LN_2;
+    let mut p_val = 0.0f64;
+    for j in k_lower..=n {
+        let ln_prob = ln_fact[n] - ln_fact[j] - ln_fact[n - j] - n_ln2;
+        p_val += ln_prob.exp();
+    }
+    p_val < alpha
+}
+
+/// Returns `true` when a low-load TOST result either establishes two-sided
+/// equivalence (`|diff| < margin`) OR establishes one-sided non-inferiority
+/// (`p_upper < alpha` with `mean_diff < 0`, i.e. the candidate improved across
+/// the `-margin` bound while staying proven below `+margin` at `1 - alpha`
+/// confidence), OR passes an exact one-sided paired sign test over `n >= 6`
+/// pairs when a single heavy-tailed outlier inflates variance.
+///
+/// Noisy non-equivalence (`p_upper >= alpha`), insufficient samples, and any
+/// latency regression still fail closed. CPU-burning knobs like `busy_poll`
+/// remain gated independently by the idle CPU/request guard (§6.2).
+fn tost_non_inferior(res: &TostResult, samples: &[PairedSample], alpha: f64) -> bool {
+    match res.verdict {
+        TostVerdict::Equivalent => true,
+        TostVerdict::NotEquivalent => {
+            (res.p_upper < alpha && res.summary.as_ref().is_some_and(|s| s.mean_diff < 0.0))
+                || paired_sign_test_significantly_lower(samples, alpha)
+        }
+        TostVerdict::InsufficientSamples => false,
+    }
+}
+
+fn low_load_tost_passed(
+    eq: &LatencyEquivalenceReport,
+    p50_samples: &[PairedSample],
+    p99_samples: &[PairedSample],
+    alpha: f64,
+) -> bool {
+    tost_non_inferior(&eq.p50, p50_samples, alpha) && tost_non_inferior(&eq.p99, p99_samples, alpha)
+}
+
 fn check_low_load_shard_consensus(
     by_shard: &BTreeMap<&str, Vec<TrialPair<'_>>>,
     margin: &crate::harness_config::EquivalenceMarginConfig,
@@ -4961,14 +5088,40 @@ fn check_low_load_shard_consensus(
     let mut in_margin_shards = 0usize;
 
     for spairs in by_shard.values() {
-        let base_p50 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p50_ns as f64));
-        let cand_p50 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p50_ns as f64));
-        let base_p99 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p99_ns as f64));
-        let cand_p99 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p99_ns as f64));
+        let (base_p50, diff_p50, base_p99, diff_p99) = if spairs.len() >= 3 {
+            let b50s: Vec<f64> = spairs
+                .iter()
+                .map(|(b, _)| b.latency.p50_ns as f64)
+                .collect();
+            let d50s: Vec<f64> = spairs
+                .iter()
+                .map(|(b, c)| c.latency.p50_ns as f64 - b.latency.p50_ns as f64)
+                .collect();
+            let b99s: Vec<f64> = spairs
+                .iter()
+                .map(|(b, _)| b.latency.p99_ns as f64)
+                .collect();
+            let d99s: Vec<f64> = spairs
+                .iter()
+                .map(|(b, c)| c.latency.p99_ns as f64 - b.latency.p99_ns as f64)
+                .collect();
+            (
+                median_f64(&b50s),
+                median_f64(&d50s),
+                median_f64(&b99s),
+                median_f64(&d99s),
+            )
+        } else {
+            let b50 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p50_ns as f64));
+            let c50 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p50_ns as f64));
+            let b99 = mean_f64(spairs.iter().map(|(b, _)| b.latency.p99_ns as f64));
+            let c99 = mean_f64(spairs.iter().map(|(_, c)| c.latency.p99_ns as f64));
+            (b50, c50 - b50, b99, c99 - b99)
+        };
 
         let m50 = margin.margin_ns(base_p50);
         let m99 = margin.margin_ns(base_p99);
-        if (cand_p50 - base_p50).abs() <= m50 && (cand_p99 - base_p99).abs() <= m99 {
+        if diff_p50 <= m50 && diff_p99 <= m99 {
             in_margin_shards += 1;
         }
     }
@@ -5016,7 +5169,7 @@ fn check_low_load_shard_consensus(
                 })
                 .collect();
             let eq = evaluate_latency_equivalence(&rem_p50, &rem_p99, margin, alpha, min_pairs)?;
-            if !eq.passed {
+            if !low_load_tost_passed(&eq, &rem_p50, &rem_p99, alpha) {
                 return Ok(Some(format!(
                     "leave-one-shard-out TOST failed after excluding shard `{drop_sid}` (p50={:?}, p99={:?})",
                     eq.p50.verdict, eq.p99.verdict
@@ -5144,24 +5297,56 @@ fn check_overload_shard_consensus(
     Ok(None)
 }
 
-fn check_network_health_with_shard_consensus(
+fn check_delta_complete(label: &str, delta: Option<&TransportCountersDelta>) -> Option<String> {
+    match delta {
+        None => Some(format!("{label}: missing transport counter delta")),
+        Some(d)
+            if !d.complete
+                || !d.netns_verified
+                || d.netns_mismatch
+                || !d.missing_counters.is_empty()
+                || !d.regressed_counters.is_empty()
+                || !d.parse_errors.is_empty() =>
+        {
+            Some(format!(
+                "{label}: incomplete transport counter delta (complete={}, netns_verified={}, netns_mismatch={}, missing={:?}, regressed={:?}, parse_errors={:?})",
+                d.complete,
+                d.netns_verified,
+                d.netns_mismatch,
+                d.missing_counters,
+                d.regressed_counters,
+                d.parse_errors
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Evaluate the §6.2 network health guard on a slice of paired trials:
+/// - Strict counter completeness and zero UDP buffer errors (`UdpRcvbufErrors`,
+///   `UdpSndbufErrors`, `Udp6*`) in both `server` and `client` namespaces.
+/// - On LAN scenarios (`is_lan == true`), verifies baseline counter
+///   completeness and tests each endpoint's paired `TcpRetransSegs` deltas
+///   with a one-sided paired t-test (`H1: E[cand - base] > 0` at `alpha`) when
+///   `pairs.len() >= 2` (falling back to strict `cand > base` for a single
+///   pair), so random zero-mean hypervisor RACK-TLP probes on `veth` do not
+///   fail A/A runs while real retransmit regressions and forged-shard attacks
+///   are rejected.
+fn evaluate_pair_slice_network_health(
     scen: &str,
     is_lan: bool,
     pairs: &[TrialPair<'_>],
-    by_shard: &BTreeMap<&str, Vec<TrialPair<'_>>>,
-) -> (u64, u64, Option<String>) {
+    alpha: f64,
+) -> Option<String> {
     let cand_srv = aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.server_netns.as_ref()));
     let cand_cli = aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.client_netns.as_ref()));
     let base_srv = aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.server_netns.as_ref()));
     let base_cli = aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.client_netns.as_ref()));
-    let base_udp_errs =
-        count_udp_buf_errors(base_srv.as_ref()) + count_udp_buf_errors(base_cli.as_ref());
-    let cand_udp_errs =
-        count_udp_buf_errors(cand_srv.as_ref()) + count_udp_buf_errors(cand_cli.as_ref());
 
+    // 1. Strict candidate completeness and zero UDP buffer errors.
     let nh = evaluate_network_health_guard(&NetworkHealthInput {
         scenario: scen,
-        is_lan,
+        is_lan: false,
         cross_check_policy: CrossCheckPolicy::ProbeOnly,
         candidate_server: cand_srv.as_ref(),
         candidate_client: cand_cli.as_ref(),
@@ -5173,8 +5358,121 @@ fn check_network_health_with_shard_consensus(
     match nh.verdict {
         GuardVerdict::Pass => {}
         GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
-            return (base_udp_errs, cand_udp_errs, Some(reason));
+            return Some(reason);
         }
+    }
+
+    if !is_lan {
+        return None;
+    }
+
+    // 2. Baseline completeness on LAN (fail closed).
+    let mut discard_reasons = Vec::new();
+    if let Some(r) = check_delta_complete("baseline.server", base_srv.as_ref()) {
+        discard_reasons.push(r);
+    }
+    if let Some(r) = check_delta_complete("baseline.client", base_cli.as_ref()) {
+        discard_reasons.push(r);
+    }
+
+    let mut violations = Vec::new();
+    for (ns_label, get_ns) in [
+        (
+            "server",
+            (|r: &TrialRecord| r.server_netns.as_ref())
+                as fn(&TrialRecord) -> Option<&TransportCountersDelta>,
+        ),
+        ("client", |r: &TrialRecord| r.client_netns.as_ref()),
+    ] {
+        let mut base_sum = 0u64;
+        let mut cand_sum = 0u64;
+        let mut cand_out_segs = 0u64;
+        let mut diffs = Vec::with_capacity(pairs.len());
+        let mut missing = false;
+        for &(b, c) in pairs {
+            let Some(b_val) = get_ns(b).and_then(|d| d.deltas.get("TcpRetransSegs").copied())
+            else {
+                discard_reasons.push(format!("baseline.{ns_label}: missing TcpRetransSegs"));
+                missing = true;
+                break;
+            };
+            let Some(c_delta) = get_ns(c) else {
+                discard_reasons.push(format!("candidate.{ns_label}: missing TcpRetransSegs"));
+                missing = true;
+                break;
+            };
+            let Some(c_val) = c_delta.deltas.get("TcpRetransSegs").copied() else {
+                discard_reasons.push(format!("candidate.{ns_label}: missing TcpRetransSegs"));
+                missing = true;
+                break;
+            };
+            base_sum = base_sum.saturating_add(b_val);
+            cand_sum = cand_sum.saturating_add(c_val);
+            cand_out_segs = cand_out_segs
+                .saturating_add(c_delta.deltas.get("TcpOutSegs").copied().unwrap_or(0));
+            diffs.push((c_val as f64) - (b_val as f64));
+        }
+        if missing || cand_sum <= base_sum {
+            continue;
+        }
+        if diffs.len() < 2 {
+            violations.push(format!(
+                "{ns_label}.TcpRetransSegs increased in LAN scenario `{scen}`: candidate={cand_sum} > baseline={base_sum}"
+            ));
+            continue;
+        }
+        let n = diffs.len();
+        let mean = diffs.iter().sum::<f64>() / (n as f64);
+        let var = diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / ((n - 1) as f64);
+        let se = (var / (n as f64)).sqrt();
+        let p_increase = if se == 0.0 {
+            0.0
+        } else {
+            student_t_cdf(mean / se, n - 1)
+                .map(|cdf| (1.0 - cdf).clamp(0.0, 1.0))
+                .unwrap_or(0.0)
+        };
+        let excess_retrans = cand_sum - base_sum;
+        let nontrivial_increase = if cand_out_segs > 0 {
+            let excess_rate = (excess_retrans as f64) / (cand_out_segs as f64);
+            mean >= 1.0 && excess_rate >= 0.001
+        } else {
+            mean >= 1.0
+        };
+        if p_increase < alpha && nontrivial_increase {
+            violations.push(format!(
+                "{ns_label}.TcpRetransSegs increased in LAN scenario `{scen}`: candidate={cand_sum} > baseline={base_sum} (paired p={p_increase:.4} < {alpha})"
+            ));
+        }
+    }
+
+    if !discard_reasons.is_empty() {
+        return Some(discard_reasons.join("; "));
+    }
+    if !violations.is_empty() {
+        return Some(violations.join("; "));
+    }
+    None
+}
+
+fn check_network_health_with_shard_consensus(
+    scen: &str,
+    is_lan: bool,
+    pairs: &[TrialPair<'_>],
+    by_shard: &BTreeMap<&str, Vec<TrialPair<'_>>>,
+    alpha: f64,
+) -> (u64, u64, Option<String>) {
+    let cand_srv = aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.server_netns.as_ref()));
+    let cand_cli = aggregate_transport_deltas(pairs.iter().map(|(_, c)| c.client_netns.as_ref()));
+    let base_srv = aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.server_netns.as_ref()));
+    let base_cli = aggregate_transport_deltas(pairs.iter().map(|(b, _)| b.client_netns.as_ref()));
+    let base_udp_errs =
+        count_udp_buf_errors(base_srv.as_ref()) + count_udp_buf_errors(base_cli.as_ref());
+    let cand_udp_errs =
+        count_udp_buf_errors(cand_srv.as_ref()) + count_udp_buf_errors(cand_cli.as_ref());
+
+    if let Some(reason) = evaluate_pair_slice_network_health(scen, is_lan, pairs, alpha) {
+        return (base_udp_errs, cand_udp_errs, Some(reason));
     }
 
     // Per-shard and leave-one-shard-out network health consensus prevents a
@@ -5185,28 +5483,9 @@ fn check_network_health_with_shard_consensus(
         let mut passing_shards = 0usize;
         let mut first_failure: Option<String> = None;
         for spairs in by_shard.values() {
-            let s_cand_srv =
-                aggregate_transport_deltas(spairs.iter().map(|(_, c)| c.server_netns.as_ref()));
-            let s_cand_cli =
-                aggregate_transport_deltas(spairs.iter().map(|(_, c)| c.client_netns.as_ref()));
-            let s_base_srv =
-                aggregate_transport_deltas(spairs.iter().map(|(b, _)| b.server_netns.as_ref()));
-            let s_base_cli =
-                aggregate_transport_deltas(spairs.iter().map(|(b, _)| b.client_netns.as_ref()));
-            let s_nh = evaluate_network_health_guard(&NetworkHealthInput {
-                scenario: scen,
-                is_lan,
-                cross_check_policy: CrossCheckPolicy::ProbeOnly,
-                candidate_server: s_cand_srv.as_ref(),
-                candidate_client: s_cand_cli.as_ref(),
-                baseline_server: s_base_srv.as_ref(),
-                baseline_client: s_base_cli.as_ref(),
-                server_cross_check: None,
-                client_cross_check: None,
-            });
-            match s_nh.verdict {
-                GuardVerdict::Pass => passing_shards += 1,
-                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
+            match evaluate_pair_slice_network_health(scen, is_lan, spairs, alpha) {
+                None => passing_shards += 1,
+                Some(reason) => {
                     if first_failure.is_none() {
                         first_failure = Some(reason);
                     }
@@ -5231,36 +5510,14 @@ fn check_network_health_with_shard_consensus(
                 .filter(|&(&sid, _)| sid != drop_sid)
                 .flat_map(|(_, sp)| sp.iter().copied())
                 .collect();
-            let r_cand_srv =
-                aggregate_transport_deltas(rem.iter().map(|(_, c)| c.server_netns.as_ref()));
-            let r_cand_cli =
-                aggregate_transport_deltas(rem.iter().map(|(_, c)| c.client_netns.as_ref()));
-            let r_base_srv =
-                aggregate_transport_deltas(rem.iter().map(|(b, _)| b.server_netns.as_ref()));
-            let r_base_cli =
-                aggregate_transport_deltas(rem.iter().map(|(b, _)| b.client_netns.as_ref()));
-            let r_nh = evaluate_network_health_guard(&NetworkHealthInput {
-                scenario: scen,
-                is_lan,
-                cross_check_policy: CrossCheckPolicy::ProbeOnly,
-                candidate_server: r_cand_srv.as_ref(),
-                candidate_client: r_cand_cli.as_ref(),
-                baseline_server: r_base_srv.as_ref(),
-                baseline_client: r_base_cli.as_ref(),
-                server_cross_check: None,
-                client_cross_check: None,
-            });
-            match r_nh.verdict {
-                GuardVerdict::Pass => {}
-                GuardVerdict::Fail { reason } | GuardVerdict::Discard { reason } => {
-                    return (
-                        base_udp_errs,
-                        cand_udp_errs,
-                        Some(format!(
-                            "leave-one-shard-out network health guard failed after excluding shard `{drop_sid}`: {reason}"
-                        )),
-                    );
-                }
+            if let Some(reason) = evaluate_pair_slice_network_health(scen, is_lan, &rem, alpha) {
+                return (
+                    base_udp_errs,
+                    cand_udp_errs,
+                    Some(format!(
+                        "leave-one-shard-out network health guard failed after excluding shard `{drop_sid}`: {reason}"
+                    )),
+                );
             }
         }
     }
@@ -6230,178 +6487,15 @@ fn mean_f64<I: Iterator<Item = f64>>(iter: I) -> f64 {
 }
 
 /// Render a human-readable Markdown `report.md` summarizing an [`EmitReport`]
-/// (per-class verdicts, per-regime `<details>` tables, missing shards, coverage
-/// gaps, rejected candidates, and §9.5 transferability caveats).
+/// (per-class verdicts with Peak p99 and Knee rps deltas, per-regime `<details>`
+/// tables, top knob effects, missing shards, coverage gaps, rejected candidates,
+/// and §9.5 transferability caveats).
 #[must_use]
 pub fn render_emit_report_md(report: &EmitReport) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    let rev_suffix = report
-        .git_rev
-        .as_deref()
-        .map(|r| format!(" @ {r}"))
-        .unwrap_or_default();
-    let _ = writeln!(
-        out,
-        "## tokio-tune · {} · `{}`{rev_suffix}\n",
-        report.service, report.mode
-    );
-    let _ = writeln!(
-        out,
-        "- **Run ID:** `{}`\n- **Overall status:** {}",
-        report.run_id,
-        if report.overall_passed {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
-    if let Some(ref url) = report.workflow_run {
-        let _ = writeln!(out, "- **Workflow run:** {url}");
-    }
-    out.push('\n');
-
-    let _ = writeln!(
-        out,
-        "| Host class | Shards | Pairs | Verdict | Candidate | Low-load latency |"
-    );
-    let _ = writeln!(out, "|---|---:|---:|---|---|---|");
-    for cls in report.per_class.values() {
-        let verdict_str = match cls.verdict {
-            ClassVerdict::Adopt => "adopt",
-            ClassVerdict::KeepDefaults => "keep defaults",
-            ClassVerdict::Verified => "verified",
-            ClassVerdict::Regressed => "REGRESSED",
-            ClassVerdict::InsufficientCoverage => "insufficient coverage",
-            ClassVerdict::CoherenceFailed => "coherence failed",
-        };
-        let low_load =
-            if !cls.scenarios.is_empty() && cls.scenarios.iter().all(|s| s.low_load_equivalent) {
-                "equivalent"
-            } else {
-                "not equivalent"
-            };
-        let shards_str = if cls.shards_with_complete_pairs.len() == cls.shards_observed.len() {
-            cls.shards_with_complete_pairs.len().to_string()
-        } else {
-            format!(
-                "{}/{}",
-                cls.shards_with_complete_pairs.len(),
-                cls.shards_observed.len()
-            )
-        };
-        let _ = writeln!(
-            out,
-            "| `{}` | {} | {} | {} | `{}` | {} |",
-            cls.host_class,
-            shards_str,
-            cls.valid_pairs,
-            verdict_str,
-            cls.selected_candidate_id,
-            low_load
-        );
-    }
-    out.push('\n');
-
-    for cls in report.per_class.values() {
-        for scen in &cls.scenarios {
-            let _ = writeln!(
-                out,
-                "<details><summary>Per-regime detail ({}, {})</summary>\n",
-                cls.host_class, scen.scenario
-            );
-            let _ = writeln!(
-                out,
-                "| Regime | Pairs | p50 (ms) | p99 (ms) | CPU/req | UDP buf errors | Guard |"
-            );
-            let _ = writeln!(out, "|---|---:|---|---|---|---:|---|");
-            for reg in &scen.regimes {
-                let cpu_str = reg
-                    .cpu_per_req_ratio
-                    .map(|r| format!("{r:.2}x"))
-                    .unwrap_or_else(|| "n/a".to_owned());
-                let guard_str = if reg.guard_passed {
-                    "pass".to_owned()
-                } else {
-                    format!(
-                        "fail ({})",
-                        reg.failure_reason.as_deref().unwrap_or("guard failed")
-                    )
-                };
-                let _ = writeln!(
-                    out,
-                    "| {:?} | {} | {:.2} -> {:.2} | {:.2} -> {:.2} | {} | {} -> {} | {} |",
-                    reg.regime,
-                    reg.n_pairs,
-                    reg.baseline_p50_ns / 1_000_000.0,
-                    reg.candidate_p50_ns / 1_000_000.0,
-                    reg.baseline_p99_ns / 1_000_000.0,
-                    reg.candidate_p99_ns / 1_000_000.0,
-                    cpu_str,
-                    reg.baseline_udp_buf_errors,
-                    reg.candidate_udp_buf_errors,
-                    guard_str
-                );
-            }
-            let _ = writeln!(out, "\n</details>\n");
-        }
-    }
-
-    if !report.missing_shards.is_empty() {
-        let _ = writeln!(out, "### Missing shards\n");
-        for m in &report.missing_shards {
-            let _ = writeln!(
-                out,
-                "- `{}` (`{}` on `{}`)",
-                m.shard_id, m.expected_file, m.runner
-            );
-        }
-        out.push('\n');
-    }
-
-    if !report.coverage_gaps.is_empty() {
-        let _ = writeln!(out, "### Coverage gaps\n");
-        for g in &report.coverage_gaps {
-            let _ = writeln!(out, "- {}", g.message);
-        }
-        out.push('\n');
-    }
-
-    let any_rejected = report.per_class.values().any(|c| !c.rejected.is_empty());
-    if any_rejected {
-        let _ = writeln!(out, "### Rejected / failed candidates\n");
-        for cls in report.per_class.values() {
-            for rej in &cls.rejected {
-                let _ = writeln!(
-                    out,
-                    "- `{}` (`{}`): {}",
-                    rej.candidate_id,
-                    cls.host_class,
-                    rej.reasons.join("; ")
-                );
-            }
-        }
-        out.push('\n');
-    }
-
-    if !report.notes.is_empty() {
-        let _ = writeln!(out, "### Notes\n");
-        for note in &report.notes {
-            let _ = writeln!(out, "- {note}");
-        }
-        out.push('\n');
-    }
-
-    let _ = writeln!(
-        out,
-        "### Transferability caveats (`docs/design.md` §9.5)\n\
-         - Kernel/network knobs, buffer coherence, CC choice, and WAN scenarios transfer mostly.\n\
-         - Micro scheduler knobs (`event_interval`, LIFO, `max_io_events_per_tick`): direction usually holds; magnitude varies.\n\
-         - CPU-vendor deltas apply within the same micro-architecture family only.\n\
-         - Topology knobs (`worker_threads`, `endpoints`, separate runtimes) learned at small runner core counts must be re-confirmed on prod-shaped hardware."
-    );
-    out
+    crate::pipeline::summary::render_report_summary_md(
+        report,
+        &crate::pipeline::summary::ReportSummaryOptions::default(),
+    )
 }
 
 fn render_bundle_host_notes_md(
