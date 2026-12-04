@@ -231,8 +231,12 @@ for a reference setup). You can then:
 
   ```bash
   cargo build --release -p tokio-tune-ref-server -p tokio-tune-loadgen
-  mkdir -p bin .tokio-tune-work
+  mkdir -p bin
   cp target/release/ref-server target/release/tokio-tune-loadgen bin/
+  # `--sudo` drops workload privileges to UID 65534; own the scratch dir by 65534
+  # with invoking-group read/traverse permissions so the server can write ca.pem
+  # and probe.sock while you can inspect the files.
+  sudo install -d -o 65534 -g "$(id -g)" -m 0750 .tokio-tune-work
 
   cargo tokio-tune env setup --config tuning/ref-server/tokio-tune.toml --sudo
   cargo tokio-tune run \
