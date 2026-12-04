@@ -15,7 +15,7 @@ tokio-tune = { workspace = true, default-features = false }
 
 [dev-dependencies]
 rcgen.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 
 [lints]

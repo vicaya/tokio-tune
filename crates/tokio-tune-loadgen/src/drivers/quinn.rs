@@ -373,7 +373,7 @@ fn build_client_tls(ca_cert_pem: &[u8], alpn: &[u8]) -> Result<Arc<QuicClientCon
         ));
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| Error::Tls(format!("configure TLS 1.3: {e}")))?
