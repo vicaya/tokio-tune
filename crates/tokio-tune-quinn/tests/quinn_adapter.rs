@@ -14,7 +14,7 @@ use tokio_tune_quinn::{
 };
 
 fn make_test_tls() -> (Arc<QuicServerConfig>, Arc<QuicClientConfig>) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("generate cert");
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
