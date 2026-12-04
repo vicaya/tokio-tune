@@ -24,8 +24,9 @@ constants with a single validated `profile.toml` (`schema_version = 2`):
 - **Evidence-gated automated tuning:** Ships a local 3-namespace
   (`client` <-> `path` <-> `server`) runner, an open-loop load generator, an
   in-process runtime/socket probe, and GitHub Actions workflows that evaluate
-  candidates across regimes and network scenarios using paired A/B/A/B testing
-  before adopting changes.
+  candidates across regimes and network scenarios using paired trials with
+  alternating order (`AB` on even replicates, `BA` on odd replicates) before
+  adopting changes.
 
 ## Workspace Crates
 
@@ -184,7 +185,7 @@ let quic_endpoint_cfg = tokio_tune_quinn::endpoint_config(&profile, "public")?;
 
 // Tonic 0.14 (`tokio-tune-tonic`):
 let grpc_server = tokio_tune_tonic::server(&profile, "grpc")?;
-let grpc_incoming = tokio_tune_tonic::bind_tcp_incoming(&profile, "grpc", grpc_addr).await?;
+let grpc_incoming = tokio_tune_tonic::bind_tcp_incoming(&profile, "grpc", grpc_addr)?;
 
 // Hyper 1 (`tokio-tune-hyper`):
 let http1_builder = tokio_tune_hyper::http1(&profile, "rest")?;
@@ -223,8 +224,26 @@ in `tuning/<service>/tokio-tune.toml` (see
 [`tuning/ref-server/tokio-tune.toml`](https://github.com/vicaya/tokio-tune/blob/main/tuning/ref-server/tokio-tune.toml)
 for a reference setup). You can then:
 
-- **Run trials locally on Linux** (requires `CAP_NET_ADMIN` / `sudo`) using
-  `cargo tokio-tune env setup` and `cargo tokio-tune run`.
+- **Run trials locally on Linux** (requires `CAP_NET_ADMIN` / `sudo`) after
+  building and staging the target binary declared in `[target].run` (for
+  `tuning/ref-server/tokio-tune.toml`, `./bin/ref-server`) and
+  `tokio-tune-loadgen`:
+
+  ```bash
+  cargo build --release -p tokio-tune-ref-server -p tokio-tune-loadgen
+  mkdir -p bin .tokio-tune-work
+  cp target/release/ref-server target/release/tokio-tune-loadgen bin/
+
+  cargo tokio-tune env setup --config tuning/ref-server/tokio-tune.toml --sudo
+  cargo tokio-tune run \
+    --config tuning/ref-server/tokio-tune.toml \
+    --profile tuning/ref-server/profile.toml \
+    --loadgen-bin ./bin/tokio-tune-loadgen \
+    --ca-cert ./.tokio-tune-work/ca.pem \
+    --sudo
+  cargo tokio-tune env teardown --sudo
+  ```
+
 - **Gate PRs or discover updated profiles in GitHub Actions** via
   [`.github/workflows/tokio-tune.yml`](https://github.com/vicaya/tokio-tune/blob/main/.github/workflows/tokio-tune.yml)
   (`mode: verify` or `mode: tune`).
