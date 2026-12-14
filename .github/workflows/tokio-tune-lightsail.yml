@@ -117,7 +117,7 @@ jobs:
         run: tar --no-same-owner -xf bin.tar
 
       - name: Assume read-only Lightsail pricing role via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.LIGHTSAIL_PLAN_ROLE_ARN }}
           aws-region: ${{ vars.LIGHTSAIL_DEFAULT_REGION || 'us-east-1' }}
@@ -207,7 +207,7 @@ jobs:
         run: tar --no-same-owner -xf bin.tar
 
       - name: Assume tagged Lightsail runner role via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.LIGHTSAIL_RUNNER_ROLE_ARN }}
           aws-region: ${{ vars.LIGHTSAIL_DEFAULT_REGION || 'us-east-1' }}
